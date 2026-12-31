@@ -83,7 +83,9 @@ public:
      * Its size() must not be smaller than the tensor byte size.
      * @return A tensor instance which data() returns buffer->data().
      */
-    ov::SoPtr<ov::ITensor> create_host_tensor(ov::element::Type type, const ov::Shape& shape, const std::shared_ptr<ov::AlignedBuffer>& buffer) override;
+    ov::SoPtr<ov::ITensor> create_host_tensor_from_buffer(ov::element::Type type,
+                                                          const ov::Shape& shape,
+                                                          const std::shared_ptr<ov::AlignedBuffer>& buffer) override;
     ov::SoPtr<ov::IRemoteTensor> create_tensor(const ov::element::Type& type, const ov::Shape& shape, const ov::AnyMap& params) override;
 
     cldnn::engine& get_engine();

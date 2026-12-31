@@ -330,7 +330,7 @@ TEST(convert_and_copy_test, host_tensor_from_aligned_buffer_wraps_buffer) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(buffer_size, host_buffer_alignment);
 
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor(ov::element::f32, shape, buffer));
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
     ASSERT_TRUE(tensor);
 
     auto host_tensor = std::dynamic_pointer_cast<USMHostTensor>(tensor._ptr);
@@ -380,7 +380,7 @@ TEST(convert_and_copy_test, host_tensor_from_shared_buffer_keeps_user_memory_ali
     void* user_data = buffer->data();
 
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor(ov::element::f32, shape, buffer));
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
     ASSERT_NE(std::dynamic_pointer_cast<UserMemoryHostTensor>(tensor._ptr), nullptr);
     EXPECT_EQ(tensor->data(), user_data);
 
@@ -412,7 +412,7 @@ TEST(convert_and_copy_test, host_tensor_from_shared_buffer_is_accessible_by_devi
     }
 
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor(ov::element::f32, shape, buffer));
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
     auto host_tensor = std::dynamic_pointer_cast<USMHostTensor>(tensor._ptr);
     ASSERT_NE(host_tensor, nullptr);
 
@@ -456,7 +456,7 @@ TEST(convert_and_copy_test, host_tensor_from_shared_buffer_over_part_of_aligned_
         std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(second_half, buffer_size, owner);
 
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor(ov::element::f32, shape, buffer));
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
     ASSERT_NE(std::dynamic_pointer_cast<UserMemoryHostTensor>(tensor._ptr), nullptr);
     EXPECT_EQ(tensor->data(), static_cast<void*>(second_half));
 
@@ -475,7 +475,7 @@ TEST(convert_and_copy_test, host_tensor_from_buffer_smaller_size_throws) {
     const ov::Shape shape{1, 2048};
     auto buffer = std::make_shared<ov::AlignedBuffer>(ov::shape_size(shape) * sizeof(float) / 2, host_buffer_alignment);
 
-    ASSERT_THROW(context->create_host_tensor(ov::element::f32, shape, buffer), ov::Exception);
+    ASSERT_THROW(context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer), ov::Exception);
 }
 
 TEST(convert_and_copy_test, host_tensor_from_null_buffer_throws) {
@@ -483,8 +483,8 @@ TEST(convert_and_copy_test, host_tensor_from_null_buffer_throws) {
     auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
 
     const ov::Shape shape{1, 1024};
-    ASSERT_THROW(context->create_host_tensor(ov::element::f32, shape, nullptr), ov::Exception);
-    ASSERT_THROW(context->create_host_tensor(ov::element::f32, shape, std::make_shared<ov::AlignedBuffer>()), ov::Exception);
+    ASSERT_THROW(context->create_host_tensor_from_buffer(ov::element::f32, shape, nullptr), ov::Exception);
+    ASSERT_THROW(context->create_host_tensor_from_buffer(ov::element::f32, shape, std::make_shared<ov::AlignedBuffer>()), ov::Exception);
 }
 
 TEST(convert_and_copy_test, string_host_tensor_from_shared_buffer_is_wrapped) {
@@ -497,7 +497,7 @@ TEST(convert_and_copy_test, string_host_tensor_from_shared_buffer_is_wrapped) {
                                                                            2 * sizeof(std::string),
                                                                            strings);
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor(ov::element::string, ov::Shape{2}, buffer));
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::string, ov::Shape{2}, buffer));
     ASSERT_TRUE(tensor);
     ASSERT_FALSE(std::dynamic_pointer_cast<USMHostTensor>(tensor._ptr));
     EXPECT_EQ(tensor->data(), static_cast<void*>(strings.get()));

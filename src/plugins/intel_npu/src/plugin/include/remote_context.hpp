@@ -83,9 +83,9 @@ public:
      * Its size() must not be smaller than the tensor byte size.
      * @return A tensor instance with device friendly memory.
      */
-    ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type,
-                                              const ov::Shape& shape,
-                                              const std::shared_ptr<ov::AlignedBuffer>& buffer) override;
+    ov::SoPtr<ov::ITensor> create_host_tensor_from_buffer(const ov::element::Type type,
+                                                          const ov::Shape& shape,
+                                                          const std::shared_ptr<ov::AlignedBuffer>& buffer) override;
 
 private:
     std::shared_ptr<ov::IRemoteContext> get_this_shared_ptr();

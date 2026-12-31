@@ -1298,7 +1298,7 @@ TEST_P(RemoteRunTests, CreateHostTensorFromAlignedBuffer) {
         auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
         ov::SoPtr<ov::ITensor> host_tensor;
-        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, buffer));
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
 
         auto zero_host_tensor = std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr);
         ASSERT_NE(zero_host_tensor, nullptr);
@@ -1341,7 +1341,7 @@ TEST_P(RemoteRunTests, CreateHostTensorFromAlignedBufferBiggerThanTensor) {
         auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
         ov::SoPtr<ov::ITensor> host_tensor;
-        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, buffer));
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
         ASSERT_NE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr), nullptr);
         EXPECT_EQ(host_tensor->data(), buffer->data());
         EXPECT_EQ(host_tensor->get_shape(), shape);
@@ -1375,7 +1375,7 @@ TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferOverUserMemory) {
         auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
         ov::SoPtr<ov::ITensor> host_tensor;
-        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, buffer));
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
         ASSERT_NE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr), nullptr);
         EXPECT_EQ(host_tensor->data(), user_data);
         EXPECT_EQ(host_tensor->get_shape(), shape);
@@ -1414,7 +1414,7 @@ TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferOverPartOfAlignedBuffer) 
         auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
         ov::SoPtr<ov::ITensor> host_tensor;
-        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, buffer));
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
         ASSERT_NE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr), nullptr);
         EXPECT_EQ(host_tensor->data(), static_cast<void*>(second_half));
         EXPECT_EQ(host_tensor->get_byte_size(), byte_size);
@@ -1438,7 +1438,8 @@ TEST_P(RemoteRunTests, CreateHostTensorFromBufferExpectedErrorSmallerSize) {
     std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
-    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, buffer), ov::Exception);
+    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer),
+                 ov::Exception);
 }
 
 TEST_P(RemoteRunTests, CreateHostTensorFromBufferExpectedErrorNullBuffer) {
@@ -1450,9 +1451,11 @@ TEST_P(RemoteRunTests, CreateHostTensorFromBufferExpectedErrorNullBuffer) {
     std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
-    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, nullptr), ov::Exception);
-    ASSERT_THROW(auto host_tensor =
-                     zero_context->create_host_tensor(ov::element::f32, shape, std::make_shared<ov::AlignedBuffer>()),
+    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, nullptr),
+                 ov::Exception);
+    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32,
+                                                                                 shape,
+                                                                                 std::make_shared<ov::AlignedBuffer>()),
                  ov::Exception);
 }
 
@@ -1473,7 +1476,7 @@ TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferExpectedErrorUnalignedAdd
             std::make_shared<::intel_npu::ZeroEngineBackend>();
         auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
-        ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor(ov::element::f32, shape, buffer),
+        ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer),
                      std::exception);
     } else {
         GTEST_SKIP() << "Standard allocation is not supported by the driver";
@@ -1493,7 +1496,8 @@ TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferStringElementsAreWrapped)
                                                                            2 * sizeof(std::string),
                                                                            strings);
     ov::SoPtr<ov::ITensor> host_tensor;
-    OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor(ov::element::string, ov::Shape{2}, buffer));
+    OV_ASSERT_NO_THROW(host_tensor =
+                           zero_context->create_host_tensor_from_buffer(ov::element::string, ov::Shape{2}, buffer));
     ASSERT_FALSE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr));
     EXPECT_EQ(host_tensor->data(), static_cast<void*>(strings.get()));
     EXPECT_EQ(host_tensor->get_shape(), (ov::Shape{2}));
@@ -1539,10 +1543,10 @@ TEST_P(RemoteRunTests, CheckOutputDataFromTwoRunsInOutHostTensorsFromAlignedAndS
         OV_ASSERT_NO_THROW(inference_request = compiled_model.create_infer_request());
 
         ov::Tensor input_host_tensor, output_host_tensor;
-        OV_ASSERT_NO_THROW(input_host_tensor =
-                               make_tensor(zero_context->create_host_tensor(element::f32, shape, input_buffer)));
-        OV_ASSERT_NO_THROW(output_host_tensor =
-                               make_tensor(zero_context->create_host_tensor(element::f32, shape, output_buffer)));
+        OV_ASSERT_NO_THROW(input_host_tensor = make_tensor(
+                               zero_context->create_host_tensor_from_buffer(element::f32, shape, input_buffer)));
+        OV_ASSERT_NO_THROW(output_host_tensor = make_tensor(
+                               zero_context->create_host_tensor_from_buffer(element::f32, shape, output_buffer)));
         EXPECT_EQ(input_host_tensor.data(), input_data);
         EXPECT_EQ(output_host_tensor.data(), output_data);
 

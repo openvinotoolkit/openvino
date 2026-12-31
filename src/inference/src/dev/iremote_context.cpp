@@ -66,9 +66,10 @@ ov::SoPtr<ov::ITensor> ov::IRemoteContext::create_host_tensor(const ov::element:
     return ov::SoPtr<ov::ITensor>(ov::make_tensor(type, shape), nullptr);
 }
 
-ov::SoPtr<ov::ITensor> ov::IRemoteContext::create_host_tensor(const ov::element::Type type,
-                                                              const ov::Shape& shape,
-                                                              const std::shared_ptr<ov::AlignedBuffer>& buffer) {
+ov::SoPtr<ov::ITensor> ov::IRemoteContext::create_host_tensor_from_buffer(
+    const ov::element::Type type,
+    const ov::Shape& shape,
+    const std::shared_ptr<ov::AlignedBuffer>& buffer) {
     OPENVINO_ASSERT(buffer != nullptr, "Host memory buffer must not be null");
     OPENVINO_ASSERT(buffer->data() != nullptr, "Host memory buffer data must not be null");
     const auto byte_size = ov::util::get_memory_size_safe(type, shape);

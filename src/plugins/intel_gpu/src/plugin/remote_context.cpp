@@ -177,12 +177,13 @@ ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::
     return {ov::make_tensor(type, shape), nullptr};
 }
 
-ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::Type type,
-                                                             const ov::Shape& shape,
-                                                             const std::shared_ptr<ov::AlignedBuffer>& buffer) {
-    OPENVINO_ASSERT(m_is_initialized, "[GPU] create_host_tensor() called on uninitialized context. Please initialize the context before use");
+ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor_from_buffer(const ov::element::Type type,
+                                                                         const ov::Shape& shape,
+                                                                         const std::shared_ptr<ov::AlignedBuffer>& buffer) {
+    OPENVINO_ASSERT(m_is_initialized,
+                    "[GPU] create_host_tensor_from_buffer() called on uninitialized context. Please initialize the context before use");
     if (type == ov::element::string) {
-        return ov::IRemoteContext::create_host_tensor(type, shape, buffer);
+        return ov::IRemoteContext::create_host_tensor_from_buffer(type, shape, buffer);
     }
     OPENVINO_ASSERT(buffer != nullptr && buffer->data() != nullptr, "[GPU] Host memory buffer must not be null");
     void* host_ptr = buffer->data();

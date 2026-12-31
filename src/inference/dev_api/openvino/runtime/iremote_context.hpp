@@ -91,14 +91,20 @@ public:
      *  - Remote context implementations which do not override this method (e.g. the proxy plugin context, which
      *    doesn't forward the call to the hardware plugin) use the default implementation, so the memory is only
      *    wrapped and not imported into the device context.
+     * @note Binary compatibility: the method is intentionally not an overload of create_host_tensor() and is declared
+     * as the last virtual method of the class. So the vtable slots of the existing virtual methods are not changed on
+     * any compiler (MSVC groups overloaded virtual methods together in the vtable, so adding an overload would shift
+     * the slot of the existing create_host_tensor()). Nevertheless the method must not be called on a remote context
+     * of a plugin built against an OpenVINO version without this method: such a plugin doesn't have the vtable slot.
+     * New virtual methods must be added after this one.
      * @param type Tensor element type.
      * @param shape Tensor shape.
      * @param buffer Buffer with the host memory: ov::AlignedBuffer or a derived class like ov::SharedBuffer<T>.
      * @return A tensor instance with device friendly memory.
      */
-    virtual ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type,
-                                                      const ov::Shape& shape,
-                                                      const std::shared_ptr<ov::AlignedBuffer>& buffer);
+    virtual ov::SoPtr<ov::ITensor> create_host_tensor_from_buffer(const ov::element::Type type,
+                                                                  const ov::Shape& shape,
+                                                                  const std::shared_ptr<ov::AlignedBuffer>& buffer);
 };
 
 }  // namespace ov
