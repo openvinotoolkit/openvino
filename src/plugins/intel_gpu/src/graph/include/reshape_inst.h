@@ -200,12 +200,52 @@ public:
         return matched_trailing_dims != 0 || output_pshape.size() >= input_pshape.size();
     }
 
-    /// Whether `node` feeds a QSA op (indexer or sparse attention), directly or through reshapes, which keep any padding
-    /// they propagate.
+    /// Whether the padding of an in-place crop that reaches `node` (the crop, or a reshape after it) can only be on the
+    /// innermost axis: the crop cuts its innermost axis, and every reshape on the way keeps the innermost dimension.
+    static bool keeps_crop_padding_innermost(const program_node& node) {
+        const auto& in_ps = node.get_input_pshape(0);
+        const auto out_ps = node.get_output_pshape();
+        if (in_ps.rank().is_dynamic() || out_ps.rank().is_dynamic() || in_ps.size() == 0 || out_ps.size() == 0) {
+            return false;
+        }
+        if (node.is_type<crop>()) {
+            const auto axis = node.as<crop>().get_primitive()->axis;
+            return axis >= 0 && static_cast<size_t>(axis) + 1 == in_ps.size();
+        }
+        if (node.is_type<reshape>()) {
+            const auto& in_last = in_ps[in_ps.size() - 1];
+            return in_last.is_static() && in_last == out_ps[out_ps.size() - 1] && keeps_crop_padding_innermost(node.get_dependency(0));
+        }
+        return false;
+    }
+
+    /// Whether `user` reads the output of `producer` as a dense array. The QSA kernels of the opaque ops (qsa_indexer,
+    /// sparse_sdpa) do, so a padded sub-view (e.g. a split of a fused projection) must not reach them. The paged ops take
+    /// a row pitch and a base offset for their token-major activations (the sparse_pa query / key / value, the
+    /// paged_qsa_indexer index query / raw index keys), so those inputs can read a view padded on the innermost axis in
+    /// place.
+    static bool qsa_op_needs_dense_input(const program_node& user, const program_node& producer) {
+        if (user.is_type<qsa_indexer>() || user.is_type<sparse_sdpa>()) {
+            return true;
+        }
+        if (user.is_type<sparse_pa>()) {
+            using In = sparse_pa::InputIdx;
+            const auto port = user.get_dependency_index(producer);
+            return (port != In::QUERY && port != In::KEY && port != In::VALUE) || !keeps_crop_padding_innermost(producer);
+        }
+        if (user.is_type<paged_qsa_indexer>()) {
+            using In = paged_qsa_indexer::InputIdx;
+            const auto port = user.get_dependency_index(producer);
+            return (port != In::INDEX_QUERY && port != In::RAW_INDEX_KEYS) || !keeps_crop_padding_innermost(producer);
+        }
+        return false;
+    }
+
+    /// Whether `node` feeds a QSA input that needs dense data, directly or through reshapes, which keep any padding they
+    /// propagate.
     static bool feeds_qsa_op(const program_node& node) {
-        return std::any_of(node.get_users().begin(), node.get_users().end(), [](const program_node* user) {
-            return user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>() ||
-                   (user->is_type<reshape>() && feeds_qsa_op(*user));
+        return std::any_of(node.get_users().begin(), node.get_users().end(), [&node](const program_node* user) {
+            return qsa_op_needs_dense_input(*user, node) || (user->is_type<reshape>() && feeds_qsa_op(*user));
         });
     }
 
