@@ -60,6 +60,8 @@ const std::vector<MatMulDecompressionShapeParams> input_shapes_basic = {
     {{{}, {{5, 40, 496}}}, {1, 496, 240}},
     {{{}, {{1, 4, 48}}}, {48, 256}},
     {{{}, {{1, 11, 154}}}, {154, 77}, 154ul},
+    // K tail that ends inside a packed byte, with enough rows for the prepack path
+    {{{}, {{1, 8, 77}}}, {77, 123}},
     {{{-1, -1, -1}, {{10, 40, 480}, {11, 40, 480}}}, {1, 480, 256}},
 };
 const std::vector<MatMulDecompressionShapeParams> input_shapes_basic_u2 = {
@@ -69,6 +71,7 @@ const std::vector<MatMulDecompressionShapeParams> input_shapes_basic_u2 = {
     {{{}, {{1, 4, 16}}}, {1, 16, 32}},
     {{{}, {{5, 40, 496}}}, {1, 496, 240}},
     {{{}, {{1, 4, 48}}}, {48, 256}},
+    {{{}, {{1, 8, 77}}}, {77, 123}},
     {{{-1, -1, -1}, {{10, 40, 480}, {11, 40, 480}}}, {1, 480, 256}},
 };
 // Cover blocked-B layouts (N = 64/48/32/16), N/K tails, M == 1, dynamic M and LLM-sized shapes.

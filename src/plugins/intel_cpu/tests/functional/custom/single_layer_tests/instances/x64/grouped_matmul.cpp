@@ -55,6 +55,7 @@ const std::vector<ov::element::Type> weights_precisions = {ov::element::u8,
                                                            ov::element::i8,
                                                            ov::element::u4,
                                                            ov::element::i4,
+                                                           ov::element::u2,
                                                            ov::element::u3};
 
 const std::vector<ov::element::Type> decompression_precisions = {ov::element::f32};
