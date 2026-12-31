@@ -61,4 +61,29 @@ INSTANTIATE_TEST_SUITE_P(ARM_nightly_2,
                                             ::testing::Values(additionalConfigARM[1])),
                          GridSampleLayerTestCPU::getTestCaseName);
 
+// 5D is not decomposed and must run the f32 reference under both the f32 and the f16 inference hint.
+const auto params5D = [](const ov::AnyMap& config) {
+    return ::testing::Combine(
+        ::testing::Values(std::vector<InputShape>{{{}, {{1, 2, 3, 4, 5}}}, {{}, {{1, 3, 4, 2, 3}}}},
+                          std::vector<InputShape>{{{}, {{2, 3, 4, 5, 6}}}, {{}, {{2, 6, 2, 3, 3}}}}),
+        ::testing::Values(ov::op::v9::GridSample::InterpolationMode::BILINEAR,
+                          ov::op::v9::GridSample::InterpolationMode::NEAREST),
+        ::testing::ValuesIn(allPaddingModes()),
+        ::testing::ValuesIn(alignCornersValues()),
+        ::testing::Values(ElementType::f32),
+        ::testing::Values(ElementType::f32),
+        ::testing::ValuesIn(getCPUInfoARM()),
+        ::testing::Values(config));
+};
+
+INSTANTIATE_TEST_SUITE_P(ARM_smoke_5D,
+                         GridSampleLayerTestCPU,
+                         params5D(additionalConfigARM[0]),
+                         GridSampleLayerTestCPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(ARM_smoke_5D_FP16,
+                         GridSampleLayerTestCPU,
+                         params5D(additionalConfigARM[1]),
+                         GridSampleLayerTestCPU::getTestCaseName);
+
 }  // namespace ov::test

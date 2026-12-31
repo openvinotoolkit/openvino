@@ -104,7 +104,7 @@ bool GridSample::evaluate(TensorVector& outputs, const TensorVector& inputs) con
 
     using namespace ov::element;
     return IF_TYPE_OF(v9_GridSample_evaluate,
-                      OV_PP_ET_LIST(f32),
+                      OV_PP_ET_LIST(f32, i32),
                       Evaluate,
                       inputs[0].get_element_type(),
                       outputs[0],
@@ -116,7 +116,8 @@ bool GridSample::evaluate(TensorVector& outputs, const TensorVector& inputs) con
 }
 
 bool GridSample::has_evaluate() const {
-    return get_input_element_type(0) == element::f32 && get_input_element_type(1) == element::f32;
+    return (get_input_element_type(0) == element::f32 || get_input_element_type(0) == element::i32) &&
+           get_input_element_type(1) == element::f32;
 }
 }  // namespace v9
 }  // namespace op

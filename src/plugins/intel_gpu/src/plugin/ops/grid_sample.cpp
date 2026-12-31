@@ -13,6 +13,7 @@ namespace {
 
 void CreateGridSampleOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v9::GridSample>& op) {
     validate_inputs_count(op, {2});
+    OPENVINO_ASSERT(op->get_input_partial_shape(0).rank().compatible(4), "[GPU] GridSample supports only 4D input, got ", op->get_input_partial_shape(0));
 
     const cldnn::grid_sample grid_sample_prim(layer_type_name_ID(op), p.GetInputInfo(op), op->get_attributes());
 
