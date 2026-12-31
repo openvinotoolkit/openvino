@@ -61,6 +61,23 @@ class TestShapesParsing(UnitTestWithMockedTelemetry):
                       _InputCutInfo(shape=PartialShape([-1, -1]))]
         self.assertEqual(inputs, inputs_ref)
 
+    def test_get_shapes_names_with_spaces_after_comma(self):
+        argv_input = "inp1[1,2], inp2[3], inp3"
+        argv_input = parse_inputs(argv_input)
+        inputs = input_to_input_cut_info(argv_input)
+        inputs_ref = [_InputCutInfo(name='inp1', shape=PartialShape([1,2])),
+                      _InputCutInfo(name='inp2', shape=PartialShape([3])),
+                      _InputCutInfo(name='inp3')]
+        self.assertEqual(inputs, inputs_ref)
+
+    def test_get_shapes_unnamed_with_spaces_after_comma(self):
+        argv_input = "[1,2], [?,3]"
+        argv_input = parse_inputs(argv_input)
+        inputs = input_to_input_cut_info(argv_input)
+        inputs_ref = [_InputCutInfo(shape=PartialShape([1,2])),
+                      _InputCutInfo(shape=PartialShape([-1,3]))]
+        self.assertEqual(inputs, inputs_ref)
+
     def test_get_shapes_and_freezing_with_scalar_and_without_shapes_in_input(self):
         # shapes and value for freezing specified using --input command line parameter
         argv_input = "inp1,inp2"

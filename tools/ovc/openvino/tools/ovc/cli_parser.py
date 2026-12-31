@@ -479,7 +479,8 @@ def parse_input_value(input_value: str):
         Node name, shape, value, data type
         E.g. 'node_name:0', '4', [1.0 2.0 3.0 4.0], np.float32
     """
-    node_name = get_node_name_with_port_from_input_value(input_value)
+    # Whitespace around a name is not part of it: "a[1,2], b[3]" names "b", and "[1,2], [3]" leaves both unnamed.
+    node_name = get_node_name_with_port_from_input_value(input_value).strip()
     shape = get_shape_from_input_value(input_value)
 
     return node_name if node_name else None, shape
