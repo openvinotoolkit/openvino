@@ -43,6 +43,7 @@ namespace intel_npu {
 void registerNPUWOptions(OptionsDesc& desc);
 void registerNPUWLLMOptions(OptionsDesc& desc);
 void registerNPUWKokoroOptions(OptionsDesc& desc);
+void registerNPUWBagelOptions(OptionsDesc& desc);
 
 // Environment variables that mirror NPUW options. They are applied by Config::parseEnvVars() and an explicitly set
 // property takes precedence over them. Options not listed here have no environment variable.
@@ -112,7 +113,7 @@ enum class MoEHint { DENSE, HOST_ROUTED, DEVICE_ROUTED, FUSED };
 }  // namespace llm
 }  // namespace npuw
 
-enum class NPUWOptionGroup { ROOT, LLM, KOKORO };
+enum class NPUWOptionGroup { ROOT, LLM, KOKORO, BAGEL };
 enum class NPUWOptionSurface { EXPOSED, HIDDEN };
 enum class NPUWOptionCaching { CACHED, UNCACHED };
 enum class NPUWOptionBuild { ALL, DEV };

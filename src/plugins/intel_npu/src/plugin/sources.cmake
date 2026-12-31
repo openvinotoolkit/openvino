@@ -282,6 +282,20 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_split.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_compiled_model.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/convert_index_copy_to_scatter_update.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/convert_index_copy_to_scatter_update.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/fold_key_padding_mask.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/fold_key_padding_mask.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/output_new_kv_only.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/output_new_kv_only.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/remove_result_by_name.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/remove_result_by_name.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.cpp
