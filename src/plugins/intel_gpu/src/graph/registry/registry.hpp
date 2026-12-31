@@ -164,6 +164,7 @@ REGISTER_IMPLS(paged_gated_delta_net);
 REGISTER_IMPLS(paged_selective_ssm);
 REGISTER_IMPLS(pa_kv_reorder);
 REGISTER_IMPLS(paged_causal_conv1d);
+REGISTER_IMPLS(dsv4);
 REGISTER_IMPLS(pooling);
 REGISTER_IMPLS(reduce);
 REGISTER_IMPLS(reorder);

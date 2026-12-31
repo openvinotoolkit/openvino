@@ -445,6 +445,7 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
                 { "fully_connected", "FullyConnected" },
                 { "gated_delta_net", "GatedDeltaNet" },
                 { "paged_causal_conv1d", "PagedCausalConv1D" },
+                { "dsv4", "DSV4" },
                 { "paged_selective_ssm", "PagedSelectiveSSM" },
                 { "gather", "Gather" },
                 { "gemm", "Gemm" },

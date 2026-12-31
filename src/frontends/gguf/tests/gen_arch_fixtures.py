@@ -43,7 +43,7 @@ import tempfile
 
 # Pinned llama.cpp revision.  MUST be a commit on ggml-org/llama.cpp master: --fetch clones from
 # there, so a SHA that only exists in a fork makes CI fail with "couldn't find remote ref".
-LLAMA_CPP_COMMIT = "86a9c79f866799eb0e7e89c03578ccfbcc5d808e"
+LLAMA_CPP_COMMIT = "9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe"
 LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp.git"
 # The generator's own default seed is std::random_device, i.e. non-reproducible.  Pin it: it does not
 # affect the header bytes, but it keeps the whole run deterministic.

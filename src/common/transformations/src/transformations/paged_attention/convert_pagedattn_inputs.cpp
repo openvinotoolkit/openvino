@@ -11,6 +11,10 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/dsv4_attention.hpp"
+#include "openvino/op/dsv4_compressor.hpp"
+#include "openvino/op/dsv4_indexer.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_causal_conv1d.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
@@ -41,7 +45,10 @@ ConvertPagedAttnInputs::ConvertPagedAttnInputs(const KVCacheConfig& config,
                                        ov::op::internal::PagedCausalConv1D,
                                        ov::op::internal::PagedGatedDeltaNet,
                                        ov::op::internal::PagedSelectiveSSM,
-                                       ov::op::internal::PagedQSAIndexer>();
+                                       ov::op::internal::PagedQSAIndexer,
+                                       ov::op::internal::PagedDSV4Compressor,
+                                       ov::op::internal::PagedDSV4Indexer,
+                                       ov::op::internal::PagedDSV4Attention>();
     ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto root = m.get_match_root();
         // A backend can lay out the caches of some paged ops itself.
@@ -200,6 +207,51 @@ ConvertPagedAttnInputs::ConvertPagedAttnInputs(const KVCacheConfig& config,
             enable_keep_const_precision(ssm_state_table);
             ssm_state_table->validate_and_infer_types();
             return true;
+        }
+
+        // DeepSeek-V4 caches [N_phys, 1, page, width] share the main KV page table: raw and compressor caches hold
+        // a row per token, compressed-row caches a row per `ratio` tokens.
+        if (ov::is_type_any_of<ov::op::internal::PagedDSV4Compressor,
+                               ov::op::internal::PagedDSV4Indexer,
+                               ov::op::internal::PagedDSV4Attention>(root)) {
+            const size_t page_size = m_config.keyCacheBlockSize;
+            std::vector<std::pair<size_t, int64_t>> caches;
+            if (const auto op = ov::as_type_ptr<ov::op::internal::PagedDSV4Compressor>(root)) {
+                caches = {{6, 1}};
+            } else if (const auto op = ov::as_type_ptr<ov::op::internal::PagedDSV4Indexer>(root)) {
+                caches = {{6, op->get_config().ratio}};
+            } else if (const auto op = ov::as_type_ptr<ov::op::internal::PagedDSV4Attention>(root)) {
+                caches = {{6, 1}, {7, std::max<int64_t>(op->get_config().ratio, 1)}};
+            }
+            bool changed = false;
+            for (const auto& [idx, ratio] : caches) {
+                auto source = root->get_input_node_shared_ptr(idx);
+                const auto convert = ov::as_type_ptr<v0::Convert>(source);
+                const auto cache =
+                    ov::as_type_ptr<v0::Parameter>(convert ? convert->get_input_node_shared_ptr(0) : source);
+                if (!cache) {
+                    continue;
+                }
+                OPENVINO_ASSERT(page_size % static_cast<size_t>(ratio) == 0,
+                                root->get_friendly_name(),
+                                ": the KV cache block size ",
+                                page_size,
+                                " must be a multiple of the compression ratio ",
+                                ratio);
+                auto cache_shape = cache->get_partial_shape();
+                if (cache_shape.rank().is_static() && cache_shape.size() == 4) {
+                    cache_shape[2] = static_cast<ov::Dimension::value_type>(page_size / static_cast<size_t>(ratio));
+                    cache->set_partial_shape(cache_shape);
+                    // The op updates the cache in place, so it must read the Parameter, not a converted copy.
+                    if (convert) {
+                        cache->set_element_type(convert->get_destination_type());
+                        convert->output(0).replace(cache->output(0));
+                    }
+                    cache->validate_and_infer_types();
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         if (const auto paged_qsa = ov::as_type_ptr<ov::op::internal::PagedQSAIndexer>(root)) {

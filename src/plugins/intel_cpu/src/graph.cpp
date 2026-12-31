@@ -51,6 +51,7 @@
 #include "node.h"
 #include "nodes/common/cpu_memcpy.h"
 #include "nodes/convert.h"
+#include "nodes/dsv4.h"
 #include "nodes/input.h"
 #include "nodes/memory.hpp"
 #include "nodes/paged_attn.h"
@@ -2204,6 +2205,9 @@ void Graph::EnforceInferencePrecision() const {
                     if (inPort == 11U) {
                         return false;
                     }
+                }
+                if (node::DSV4::is_cache_port(node->getType(), inPort)) {
+                    return true;
                 }
                 // PagedQSAIndexer writes its caches directly and the op needs one element type on all float inputs.
                 if (node->getType() == Type::PagedQSAIndexer) {

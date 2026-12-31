@@ -33,6 +33,7 @@ per-layer embeddings and shared KV layers that omit unused K/V weights (`gemma4-
 | `qwen35-mtp` | Upstream `5047748f114564fcf271e6a648f60e2d2eae6264` |
 | `qwen4exp-mtp` | Upstream `0ec4027a2a0183de87c007069adddc06e665f7de` |
 | `inkling2`, `inkling2-loop`, `inkling2-loop-varying` | Upstream `a6ac41c757c066941766164439f6876f2deaab04` |
+| `deepseek41`, `deepseek41-csa` | Upstream `9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe` (2026-12-26) |
 
 The cases use distinct nonzero weights and nonuniform norm scales, four query heads,
 grouped-query attention (single KV head for Gemma), and token batches `[1,2,3]`, `[4]`,
@@ -67,6 +68,15 @@ All three run state-reset replay. Regenerate only these cases with their pinned 
 PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_arch_accuracy.py \
     --oracle ./architecture_oracle --architectures inkling2 inkling2-loop inkling2-loop-varying
 ```
+
+DeepSeek-V4.1 fixtures cover hyper-connection streams with Sinkhorn mixing, a sliding raw window,
+ratio-2 and ratio-1 compressed rows shared by kv-source layers, lightning-indexer top-2 selection
+with candidate blocks, Engram n-gram rows with a token map, and sqrt-softplus MoE with clamped SwiGLU.
+They store a `schedule` array (`[count, ids...]` per step) instead of the default three batches, so
+decode crosses the window, the ratio-2 carry and both selection levels. The generator rejects a
+reference with a top-k near tie, because llama.cpp orders tied scores arbitrarily. Both cases keep
+every row in llama.cpp: its prompt row pruning after the last kv-source layer is not exact once two
+or more layers follow, since kept rows then attend to window rows that were never written.
 
 Devstral adds three configurations under the existing `llama` and `mistral3` families.
 Small models use unequal embedding/query widths. Devstral Small 2 crosses reduced original-context

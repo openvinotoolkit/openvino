@@ -23,6 +23,9 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/nf4.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/collective_all_reduce.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/collective_gather.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/dsv4_attention.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/dsv4_compressor.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/dsv4_indexer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_residual.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/group_query_attention.hpp

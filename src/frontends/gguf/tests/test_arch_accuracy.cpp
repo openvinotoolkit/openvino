@@ -1884,12 +1884,22 @@ struct NgramStep {
 
 // Runs prefill and two decode steps through `reference` (token inputs) and, via `feed`, the request
 // under test, which takes the n-gram rows from `ngram_lookup`. Returns the final n-gram history.
+bool has_input(ov::InferRequest& request, const std::string& name) {
+    const auto inputs = request.get_compiled_model().inputs();
+    return std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<const ov::Node>& input) {
+        return input.get_names().count(name) != 0;
+    });
+}
+
 ov::Tensor expect_ngram_steps_match(ov::InferRequest& reference,
                                     ov::InferRequest& ngram_lookup,
                                     ov::InferRequest& tested,
-                                    const std::function<void(const NgramStep&)>& feed) {
-    // EOS starts the history of a new sequence.
-    ov::Tensor history = i64_tensor({1, 2}, {31, 31});
+                                    const std::function<void(const NgramStep&)>& feed,
+                                    int64_t padding_token = 31) {
+    // The padding token starts the history of a new sequence.
+    const auto context = ngram_lookup.get_compiled_model().input("ngram_history").get_partial_shape()[1].get_length();
+    ov::Tensor history = i64_tensor({1, static_cast<size_t>(context)},
+                                    std::vector<int64_t>(static_cast<size_t>(context), padding_token));
     size_t past = 0;
     for (const std::vector<int64_t>& tokens : {std::vector<int64_t>{1, 2, 3}, {4}, {5, 6}}) {
         const auto count = tokens.size();
@@ -1903,7 +1913,8 @@ ov::Tensor expect_ngram_steps_match(ov::InferRequest& reference,
         reference.set_tensor("input_ids", step.ids);
         reference.set_tensor("attention_mask", step.mask);
         reference.set_tensor("position_ids", i64_tensor({1, count}, step.positions));
-        reference.set_tensor("beam_idx", step.beam);
+        if (has_input(reference, "beam_idx"))
+            reference.set_tensor("beam_idx", step.beam);
         reference.infer();
 
         ngram_lookup.set_tensor("input_ids", step.ids);
@@ -1974,6 +1985,213 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpNgramLookupModelMatchesTokenInput
         });
     EXPECT_EQ(history.data<int64_t>()[0], 5);
     EXPECT_EQ(history.data<int64_t>()[1], 6);
+}
+
+// The paged DeepSeek-V4 model serves two interleaved sequences, with prompts crossing pages and
+// non-contiguous page tables, with the logits of the stateful model run on each sequence alone.
+// Engram rows come from the split lookup model, with one history per sequence.
+void expect_paged_deepseek41_matches_stateful(const std::string& fixture) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + fixture + ".npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto convert = [&](bool split) {
+        ov::frontend::gguf::FrontEnd frontend;
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.split_ngram_embeddings = split;
+        return ov::frontend::gguf::adapt_to_genai(frontend.convert(frontend.load(temporary.path)), options);
+    };
+    const auto stateful = convert(false).at("language");
+    const auto split = convert(true);
+    const bool engram = split.count("text_embeddings_ngram") != 0;
+    auto paged = split.at("language")->clone();
+    ASSERT_NO_THROW(ov::pass::SDPAToPagedAttention().run_on_model(paged));
+    for (const auto& node : paged->get_ops())
+        ASSERT_EQ(std::string(node->get_type_name()).rfind("DSV4", 0), std::string::npos) << node;
+
+    ov::Core core;
+    const auto config = ov::AnyMap{ov::hint::inference_precision(ov::element::f32)};
+    auto dense = core.compile_model(stateful, "CPU", config).create_infer_request();
+    auto paged_compiled = core.compile_model(paged, "CPU", config);
+    auto request = paged_compiled.create_infer_request();
+    ov::InferRequest lookup;
+    if (engram)
+        lookup = core.compile_model(split.at("text_embeddings_ngram"), "CPU", config).create_infer_request();
+
+    const std::vector<std::vector<int64_t>> prompts{
+        {3,  7,  1,  9,  4,  12, 30, 2,  5,  8,  11, 13, 17, 19, 23, 29, 6,  10, 14, 18,
+         22, 26, 27, 25, 24, 21, 20, 16, 15, 12, 9,  6,  3,  1,  4,  7,  10, 13, 16, 19},
+        {5, 6, 7, 8, 9, 10, 11, 12, 13}};
+    // Tokens of each sequence per step.
+    const std::vector<std::vector<size_t>> schedule{{17, 5}, {23, 1}, {0, 3}, {0, 0}};
+    const std::vector<std::vector<int32_t>> tables{{3, 0}, {1, 2}};
+    constexpr size_t blocks = 4;
+
+    // Dense reference: logits of the last token of each chunk.
+    std::vector<std::vector<std::vector<float>>> expected(prompts.size());
+    for (size_t s = 0; s < prompts.size(); ++s) {
+        dense.reset_state();
+        size_t past = 0;
+        for (const auto& step : schedule) {
+            if (!step[s])
+                continue;
+            std::vector<int64_t> ids(prompts[s].begin() + past, prompts[s].begin() + past + step[s]);
+            std::vector<int64_t> positions(step[s]);
+            std::iota(positions.begin(), positions.end(), static_cast<int64_t>(past));
+            dense.set_tensor("input_ids", i64_tensor({1, ids.size()}, ids));
+            dense.set_tensor("attention_mask",
+                             i64_tensor({1, past + ids.size()}, std::vector<int64_t>(past + ids.size(), 1)));
+            dense.set_tensor("position_ids", i64_tensor({1, ids.size()}, positions));
+            for (const auto& input : stateful->inputs())
+                if (input.get_names().count("beam_idx"))
+                    dense.set_tensor("beam_idx", ov::Tensor(ov::element::i32, {1}, std::vector<int32_t>{0}.data()));
+            dense.infer();
+            const auto logits = dense.get_tensor("logits");
+            const size_t vocab = logits.get_shape().back();
+            const float* last = logits.data<float>() + (logits.get_size() - vocab);
+            expected[s].emplace_back(last, last + vocab);
+            past += step[s];
+        }
+    }
+
+    for (const auto& input : paged_compiled.inputs()) {
+        const auto name = input.get_any_name();
+        if (name.rfind("dsv4_", 0) != 0)
+            continue;
+        auto shape = input.get_partial_shape();
+        shape[0] = blocks;
+        ov::Tensor cache(input.get_element_type(), shape.to_shape());
+        std::memset(cache.data(), 0xff, cache.get_byte_size());
+        request.set_tensor(name, cache);
+    }
+    std::vector<size_t> past(prompts.size(), 0), seen(prompts.size(), 0);
+    std::vector<ov::Tensor> histories;
+    if (engram) {
+        const auto padding = split.at("text_embeddings_ngram")->get_rt_info<int64_t>("ngram_padding_token_id");
+        const auto context =
+            static_cast<size_t>(lookup.get_compiled_model().input("ngram_history").get_partial_shape()[1].get_length());
+        for (size_t s = 0; s < prompts.size(); ++s)
+            histories.push_back(i64_tensor({1, context}, std::vector<int64_t>(context, padding)));
+    }
+    for (const auto& step : schedule) {
+        std::vector<int64_t> ids, positions;
+        std::vector<float> ngram_rows;
+        ov::Shape ngram_shape;
+        std::vector<int32_t> past_lens, begins{0}, block_indices, block_begins{0};
+        for (size_t s = 0; s < prompts.size(); ++s) {
+            if (!step[s])
+                continue;
+            for (size_t t = 0; t < step[s]; ++t) {
+                ids.push_back(prompts[s][past[s] + t]);
+                positions.push_back(static_cast<int64_t>(past[s] + t));
+            }
+            if (engram) {
+                lookup.set_tensor("input_ids",
+                                  i64_tensor({1, step[s]},
+                                             std::vector<int64_t>(prompts[s].begin() + past[s],
+                                                                  prompts[s].begin() + past[s] + step[s])));
+                lookup.set_tensor("ngram_history", histories[s]);
+                lookup.infer();
+                const auto rows = lookup.get_tensor("ngram_embeddings");
+                ngram_shape = rows.get_shape();
+                ngram_rows.insert(ngram_rows.end(), rows.data<float>(), rows.data<float>() + rows.get_size());
+                const auto next = lookup.get_tensor("new_ngram_history");
+                histories[s] = ov::Tensor(next.get_element_type(), next.get_shape());
+                next.copy_to(histories[s]);
+            }
+            past_lens.push_back(static_cast<int32_t>(past[s]));
+            begins.push_back(static_cast<int32_t>(ids.size()));
+            block_indices.insert(block_indices.end(), tables[s].begin(), tables[s].end());
+            block_begins.push_back(static_cast<int32_t>(block_indices.size()));
+        }
+        if (ids.empty())
+            continue;
+        const auto i32 = [](const std::vector<int32_t>& v) {
+            ov::Tensor t(ov::element::i32, {v.size()});
+            std::copy(v.begin(), v.end(), t.data<int32_t>());
+            return t;
+        };
+        request.set_tensor("input_ids", i64_tensor({ids.size()}, ids));
+        if (engram) {
+            ov::Tensor embeddings(ov::element::f32, {ids.size(), 1, ngram_shape[2], ngram_shape[3]});
+            std::copy(ngram_rows.begin(), ngram_rows.end(), embeddings.data<float>());
+            request.set_tensor("ngram_embeddings", embeddings);
+        }
+        request.set_tensor("position_ids", i64_tensor({positions.size()}, positions));
+        request.set_tensor("past_lens", i32(past_lens));
+        request.set_tensor("subsequence_begins", i32(begins));
+        request.set_tensor("block_indices", i32(block_indices));
+        request.set_tensor("block_indices_begins", i32(block_begins));
+        ov::Tensor max_context(ov::element::i32, {});
+        max_context.data<int32_t>()[0] = 64;
+        request.set_tensor("max_context_len", max_context);
+        request.infer();
+        const auto logits = request.get_tensor("logits");
+        const size_t vocab = logits.get_shape().back();
+        size_t sequence = 0;
+        for (size_t s = 0; s < prompts.size(); ++s) {
+            if (!step[s])
+                continue;
+            const auto rows = logits.get_size() / vocab;
+            // One row per token or one per sequence.
+            const size_t row = rows == ids.size() ? static_cast<size_t>(begins[sequence + 1] - 1) : sequence;
+            const float* actual = logits.data<float>() + row * vocab;
+            const auto& reference = expected[s][seen[s]++];
+            double error = 0.0, norm = 0.0;
+            for (size_t v = 0; v < vocab; ++v) {
+                error += std::pow(actual[v] - reference[v], 2);
+                norm += std::pow(reference[v], 2);
+            }
+            EXPECT_LT(error / std::max(norm, 1e-30), 1e-6) << "sequence " << s << " step " << seen[s];
+            past[s] += step[s];
+            ++sequence;
+        }
+    }
+}
+
+TEST(GGUFMultimodalBackboneAdaptation, DeepSeek41PagedMatchesStatefulPerSequence) {
+    expect_paged_deepseek41_matches_stateful("deepseek41");
+}
+
+TEST(GGUFMultimodalBackboneAdaptation, DeepSeek41CsaPagedMatchesStatefulPerSequence) {
+    expect_paged_deepseek41_matches_stateful("deepseek41-csa");
+}
+
+// Both Engram lookups share one history, so the lookup model returns one slot per lookup.
+TEST(GGUFMultimodalBackboneAdaptation, DeepSeek41SplitNgramLookupsMatchTokenInputs) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/deepseek41.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto convert = [&](bool split) {
+        ov::frontend::gguf::FrontEnd frontend;
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.split_ngram_embeddings = split;
+        return ov::frontend::gguf::adapt_to_genai(frontend.convert(frontend.load(temporary.path)), options);
+    };
+    const auto whole = convert(false);
+    const auto split = convert(true);
+    ASSERT_TRUE(split.count("text_embeddings_ngram"));
+    const auto& language = split.at("language");
+    const auto& lookup_model = split.at("text_embeddings_ngram");
+    EXPECT_EQ(language->input("ngram_embeddings").get_partial_shape()[2], 2);
+    const auto padding = lookup_model->get_rt_info<int64_t>("ngram_padding_token_id");
+    for (const auto& variable : language->get_variables())
+        EXPECT_NE(variable->get_info().variable_id, "ngram_history");
+
+    ov::Core core;
+    const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
+        return core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    };
+    auto whole_request = compile(whole.at("language")), split_request = compile(language);
+    auto ngram_lookup = compile(lookup_model);
+    expect_ngram_steps_match(
+        whole_request,
+        ngram_lookup,
+        split_request,
+        [&](const NgramStep& step) {
+            split_request.set_tensor("input_ids", step.ids);
+            split_request.set_tensor("attention_mask", step.mask);
+            split_request.set_tensor("position_ids", i64_tensor({1, step.positions.size()}, step.positions));
+            split_request.set_tensor("ngram_embeddings", step.ngram_embeddings);
+        },
+        padding);
 }
 
 TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSplitNgramLookupMatchesTokenInputs) {
@@ -3312,12 +3530,27 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         const auto array = [&](const std::string& name) -> const cnpy::NpyArray& {
             return ov_gguf_test::npz_array(arrays, name);
         };
+        // An optional "schedule" stores [count, ids...] per step.
+        if (std::any_of(arrays.begin(), arrays.end(), [](const auto& item) {
+                return item.first == "schedule";
+            })) {
+            const auto& packed = array("schedule");
+            const auto* data = packed.data<int64_t>();
+            schedule.clear();
+            for (size_t i = 0; i < packed.num_vals;) {
+                const auto count = static_cast<size_t>(data[i++]);
+                ASSERT_GT(count, 0u);
+                ASSERT_LE(i + count, packed.num_vals);
+                schedule.emplace_back(data + i, data + i + count);
+                i += count;
+            }
+        }
         const auto& logits = array("logits");
         ASSERT_EQ(logits.shape.size(), 2);
-        ASSERT_EQ(logits.shape[0], 3);
+        ASSERT_EQ(logits.shape[0], schedule.size());
         vocab = static_cast<int32_t>(logits.shape[1]);
         const auto* values = logits.data<float>();
-        reference.assign(values, values + 3 * vocab);
+        reference.assign(values, values + schedule.size() * vocab);
         if (const auto it = std::find_if(arrays.begin(),
                                          arrays.end(),
                                          [](const auto& item) {
@@ -3533,7 +3766,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         }
         past += tokens.size();
     }
-    if (mamba || std::string(GetParam()) == "afmoe" || std::string(GetParam()).find("qwen4exp") == 0) {
+    if (mamba || std::string(GetParam()) == "afmoe" || std::string(GetParam()).find("qwen4exp") == 0 ||
+        std::string(GetParam()).find("deepseek41") == 0) {
         const auto states = request.query_state();
         ASSERT_FALSE(states.empty());
         for (auto state : states)
@@ -3562,6 +3796,8 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "qwen35",
                                            "qwen4exp",
                                            "qwen4exp-tied",
+                                           "deepseek41",
+                                           "deepseek41-csa",
                                            "qwen3next",
                                            "qwen3next-legacy",
                                            "qwen3next-legacy-hadamard",

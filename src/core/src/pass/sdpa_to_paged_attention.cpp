@@ -8,6 +8,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/dsv4_attention.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -23,6 +24,7 @@
 #include "transformations/paged_attention/eliminate_conv_padding_mask_gating.hpp"
 #include "transformations/paged_attention/gemma4_mtp_state_management_pattern.hpp"
 #include "transformations/paged_attention/paged_causal_conv1d_fusion.hpp"
+#include "transformations/paged_attention/paged_dsv4_fusion.hpp"
 #include "transformations/paged_attention/paged_gated_delta_net_fusion.hpp"
 #include "transformations/paged_attention/paged_qsa_indexer_fusion.hpp"
 #include "transformations/paged_attention/paged_selective_ssm_fusion.hpp"
@@ -86,11 +88,12 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
                     "For proper conversion run: optimum-cli export openvino --task text-generation-with-past instead "
                     "of --task text-generation");
 
-    const bool has_attention =
-        ov::op::util::has_op_with_type<ov::op::v13::ScaledDotProductAttention, ov::op::v17::SparseAttention>(model);
+    const bool has_attention = ov::op::util::has_op_with_type<ov::op::v13::ScaledDotProductAttention,
+                                                              ov::op::v17::SparseAttention,
+                                                              ov::op::internal::DSV4Attention>(model);
     OPENVINO_ASSERT(has_attention,
-                    "No ScaledDotProductAttention or SparseAttention operation observed in the graph, cannot perform "
-                    "the SDPAToPagedAttention transformation.");
+                    "No ScaledDotProductAttention, SparseAttention or DSV4Attention operation observed in the graph, "
+                    "cannot perform the SDPAToPagedAttention transformation.");
 
     m_params = PaParams{model->get_parameters()};
     m_results = PaResults{model->get_results()};
@@ -175,6 +178,7 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     // The dense block-key cache is replaced by the paged one, so it is not padded.
     manager.register_pass<FuseQSAIndexer>(false);
     manager.register_pass<PagedQSAIndexerFusion>(m_params, var_ids_to_remove);
+    manager.register_pass<PagedDSV4Fusion>(m_params, var_ids_to_remove);
     if (m_options.is_draft_model) {
         manager.register_pass<Gemma4MTPStateManagementPattern>(m_params, params_to_remove, m_options);
     } else {

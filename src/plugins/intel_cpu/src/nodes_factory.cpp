@@ -25,6 +25,7 @@
 #include "nodes/depth_to_space.h"
 #include "nodes/detection_output.h"
 #include "nodes/dft.h"
+#include "nodes/dsv4.h"
 #include "nodes/eltwise.h"
 #include "nodes/embedding_bag_offsets.h"
 #include "nodes/embedding_bag_packed.h"
@@ -267,6 +268,12 @@ Node::NodesFactory::NodesFactory() : Factory("NodesFactory") {
     INTEL_CPU_NODE(SelectiveSSM, Type::SelectiveSSM);
     INTEL_CPU_NODE(PagedSelectiveSSM, Type::PagedSelectiveSSM);
     INTEL_CPU_NODE(PagedCausalConv1D, Type::PagedCausalConv1D);
+    INTEL_CPU_NODE(DSV4, Type::DSV4Compressor);
+    INTEL_CPU_NODE(DSV4, Type::PagedDSV4Compressor);
+    INTEL_CPU_NODE(DSV4, Type::DSV4Indexer);
+    INTEL_CPU_NODE(DSV4, Type::PagedDSV4Indexer);
+    INTEL_CPU_NODE(DSV4, Type::DSV4Attention);
+    INTEL_CPU_NODE(DSV4, Type::PagedDSV4Attention);
 
 #if defined(OPENVINO_ARCH_X86_64)
     INTEL_CPU_NODE(FakeQuantize, Type::FakeQuantize);

@@ -34,6 +34,9 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
     using namespace ov::op;
     return {
         {"GGUF_OP_ATTENTION_KEY_LENGTH", op::translate_attention_key_length},
+        {"GGUF_OP_DSV4_COMPRESS", op::translate_dsv4_compress},
+        {"GGUF_OP_DSV4_INDEXER", op::translate_dsv4_indexer},
+        {"GGUF_OP_DSV4_ATTENTION", op::translate_dsv4_attention},
         {"GGUF_OP_NGRAM_HASH", op::translate_ngram_hash},
         {"GGUF_OP_QSA_INDEXER", op::translate_qsa_indexer},
         {"GGUF_OP_ROPE_CACHE", op::translate_rope_cache},
