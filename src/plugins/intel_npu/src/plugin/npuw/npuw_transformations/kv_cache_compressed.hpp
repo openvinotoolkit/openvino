@@ -15,6 +15,8 @@ struct KVCacheCompressionConfig {
 
     QuantizationType quantization_type = QuantizationType::Asymmetric;
     ov::element::Type quantization_dt = ov::element::u8;
+    // Keep ov::op::internal::DynamicQuantize in the model for the NPU compiler instead of decomposing it.
+    bool fused_op = false;
 };
 
 /// Independent compression parameters for key and value caches.
@@ -27,7 +29,8 @@ struct KVCacheCompressionParams {
 // insert ov::op::internal::DynamicQuantize nodes on the concat outputs, redirected to result
 // and Dequantize nodes for past.key.values
 // Then decompose those DynamicQuantize nodes into
-// subgraphs that expose quantization parameters as Results.
+// subgraphs that expose quantization parameters as Results. A cache configured with fused_op keeps its
+// DynamicQuantize nodes, their scale / zero-point outputs are exposed the same way.
 // The added extra results like scale/zeropoints coefficients will be named
 // "DynamicQuantize/{kv_index}/present/{key|value}/scale"
 // "DynamicQuantize/{kv_index}/present/{key|value}/zp"

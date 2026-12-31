@@ -254,6 +254,102 @@ TEST(KVCacheCompressionPassRegressionTest, NonTransposedValueAuxUsesTokenAxis) {
     EXPECT_TRUE(found_value_scale) << "Value scale parameter was not added";
 }
 
+// A fused_op cache keeps ov::op::internal::DynamicQuantize for the compiler, the other cache is decomposed.
+// The kept op has to reduce the embedding axis itself and still expose its scale / zero-point.
+TEST(KVCacheCompressionPassFusedOpTest, FusedKeyKeepsDynamicQuantizeAndValueIsDecomposed) {
+    auto model = build_sdpa_model(2);
+    ov::npuw::KVCacheCompressionParams params;
+    params.key = {QuantizationType::Asymmetric, element::i8, true};
+    params.value = {QuantizationType::Asymmetric, element::i8};
+
+    ASSERT_NO_THROW(ov::npuw::run_kv_cache_dynamic_quantization_passes(model, params, false));
+
+    constexpr auto whole_dim = std::numeric_limits<uint64_t>::max();
+    size_t kept = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        const auto dq = ov::as_type_ptr<ov::op::internal::DynamicQuantize>(op);
+        if (!dq) {
+            continue;
+        }
+        ++kept;
+        EXPECT_NE(dq->get_friendly_name().find("/key"), std::string::npos) << dq->get_friendly_name();
+        EXPECT_EQ(dq->get_group_sizes(), (std::vector<uint64_t>{1, 1, 1, whole_dim}));
+        // i8 asymmetric is quantized as u8 by the op (compiler WA) and shifted to i8 afterwards
+        EXPECT_EQ(dq->get_output_element_type(0), element::u8);
+        EXPECT_EQ(dq->get_output_element_type(2), element::u8);
+    }
+    EXPECT_EQ(kept, 2u);
+
+    for (const auto& output : model->outputs()) {
+        const auto& name = output.get_any_name();
+        if (name.find("present") != std::string::npos && name.find("key") != std::string::npos &&
+            name.find("scale") == std::string::npos) {
+            EXPECT_EQ(output.get_element_type(), element::i8) << name;
+        }
+    }
+
+    for (const auto* name : {"DynamicQuantize/0/present/key/scale",
+                             "DynamicQuantize/0/present/key/zp",
+                             "DynamicQuantize/1/present/value/scale",
+                             "DynamicQuantize/1/present/value/zp"}) {
+        bool found = false;
+        for (const auto& output : model->outputs()) {
+            if (output.get_any_name() == name) {
+                EXPECT_EQ(output.get_partial_shape(), (PartialShape{1, 4, 9, 1})) << name;
+                found = true;
+            }
+        }
+        EXPECT_TRUE(found) << name;
+    }
+}
+
+TEST(KVCacheCompressionPassFusedOpTest, FusedTransposedValueReducesTheEmbeddingAxis) {
+    auto model = build_sdpa_model(1);
+    ov::npuw::KVCacheCompressionParams params;
+    params.key = {QuantizationType::Asymmetric, element::i8};
+    params.value = {QuantizationType::Asymmetric, element::i8, true};
+
+    ASSERT_NO_THROW(ov::npuw::run_kv_cache_dynamic_quantization_passes(model, params, true));
+
+    constexpr auto whole_dim = std::numeric_limits<uint64_t>::max();
+    size_t kept = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (const auto dq = ov::as_type_ptr<ov::op::internal::DynamicQuantize>(op)) {
+            ++kept;
+            EXPECT_EQ(dq->get_group_sizes(), (std::vector<uint64_t>{1, 1, whole_dim, 1}));
+        }
+    }
+    EXPECT_EQ(kept, 1u);
+}
+
+TEST(KVCacheCompressionPassFusedOpTest, FusedSymmetricKeepsI8DynamicQuantizeWithoutZeroPoint) {
+    auto model = build_sdpa_model(1);
+    ov::npuw::KVCacheCompressionParams params;
+    params.key = {QuantizationType::Symmetric, element::i8, true};
+    params.value = {QuantizationType::Symmetric, element::i8, true};
+
+    ASSERT_NO_THROW(ov::npuw::run_kv_cache_dynamic_quantization_passes(model, params, false));
+
+    size_t kept = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (const auto dq = ov::as_type_ptr<ov::op::internal::DynamicQuantize>(op)) {
+            ++kept;
+            EXPECT_EQ(dq->get_quantization_type(), ov::op::internal::DynamicQuantize::QuantizationType::Symmetric);
+            EXPECT_EQ(dq->get_output_size(), 2u);
+            EXPECT_EQ(dq->get_output_element_type(0), element::i8);
+        }
+    }
+    EXPECT_EQ(kept, 2u);
+
+    bool found_scale = false;
+    for (const auto& output : model->outputs()) {
+        const auto& name = output.get_any_name();
+        EXPECT_EQ(name.find("/zp"), std::string::npos) << name;
+        found_scale |= name == "DynamicQuantize/0/present/value/scale";
+    }
+    EXPECT_TRUE(found_scale);
+}
+
 TEST(KVCacheCompressionPassRegressionTest, NonTransposedValueUsesEmbeddingReductionAxis) {
     auto model = build_sdpa_model(1);
     ov::npuw::KVCacheCompressionParams params;
