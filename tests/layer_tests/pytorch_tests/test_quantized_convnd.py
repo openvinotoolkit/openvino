@@ -86,3 +86,29 @@ class TestQuantizedConv2D(PytorchLayerTest):
                                scale=scale, zero_point=zero_point),
             ie_device, precision, ir_version, trace_model=True, freeze_model=False, quantized_ops=True, quant_size=scale
         )
+
+
+class TestQuantizedConv2DReused(PytorchLayerTest):
+
+    def _prepare_input(self):
+        return (np.round(self.random.rand(2, 3, 5, 5), 4),)
+
+    @pytest.mark.parametrize("bias", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.xfail(condition=platform.system() == 'Darwin' and platform.machine() == 'arm64',
+                       reason='Ticket - 122715')
+    def test_quantized_conv2d_reused(self, bias, ie_device, precision, ir_version):
+        class quantized_conv2d_reused(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.ao.nn.quantized.Conv2d(3, 3, 1, bias=bias)
+                if bias:
+                    torch.nn.init.normal_(self.conv.bias())
+
+            def forward(self, x):
+                x_quantized = torch.quantize_per_tensor(x, 1.0, 0, torch.quint8)
+                return torch.dequantize(self.conv(self.conv(x_quantized)))
+
+        self._test(quantized_conv2d_reused(), "quantized::conv2d", ie_device, precision, ir_version,
+                   trace_model=True, freeze_model=False, quantized_ops=True, quant_size=1.0)
