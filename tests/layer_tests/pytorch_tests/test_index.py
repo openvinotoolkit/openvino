@@ -338,3 +338,22 @@ class TestIndexNonZeroNonTrailing(PytorchLayerTest):
         op_types = {op.get_type_name() for op in converted.get_ops()}
         assert "NonZero" in op_types
         assert not op_types & {"Less", "Select"}
+
+
+class TestIndexNarrowedNonZeroNonTrailing(PytorchLayerTest):
+    def _prepare_input(self):
+        mask = np.zeros((2, 129), dtype=bool)
+        mask[1, 128] = True
+        return (self.random.randn(2, 129, 3), mask)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_index_narrowed_non_zero_non_trailing(self, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x, mask):
+                rows, columns = torch.where(mask)
+                # Position 128 becomes -128 in int8, so it has to be wrapped like any other negative index.
+                return x[rows, columns.to(torch.int8).long()]
+
+        self._test(Model(), "aten::index", ie_device, precision, ir_version, trace_model=True)

@@ -1192,9 +1192,13 @@ Output<Node> flatten(ov::pass::NodeRegistry& rg, const Output<Node>& value, size
 }
 
 namespace {
-// Checks whether the values are positions found by NonZero, which are never negative.
+// Checks whether the values are positions found by NonZero, which are never negative. Only i32 and i64 values are
+// followed, because a conversion to a smaller type can make a position negative: 128 becomes -128 in i8.
 bool is_non_zero_result(Output<Node> value) {
     while (ov::is_type_any_of<v0::Convert, v0::Squeeze, v1::Split>(value.get_node_shared_ptr())) {
+        if (value.get_element_type() != element::i32 && value.get_element_type() != element::i64) {
+            return false;
+        }
         value = value.get_node_shared_ptr()->input_value(0);
     }
     return ov::is_type<v3::NonZero>(value.get_node_shared_ptr());
