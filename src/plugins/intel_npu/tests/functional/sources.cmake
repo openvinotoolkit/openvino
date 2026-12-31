@@ -4,6 +4,7 @@
 
 set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/behavior/batched_tensors_tests/batched_run.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/behavior/compilation_device_descriptor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/compiled_model/blob_compatibility.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/compiled_model/compatibility_string.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/compiled_model/import_export.cpp

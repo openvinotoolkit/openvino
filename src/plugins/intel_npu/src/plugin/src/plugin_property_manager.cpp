@@ -285,6 +285,39 @@ ov::intel_npu::CompilerType PluginPropertyManager::determineCompilerType(const o
     return _config.get<COMPILER_TYPE>();
 }
 
+std::optional<IDevice::DeviceProperties> PluginPropertyManager::determineCompilationTargetDevice(
+    const ov::AnyMap& properties) const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto targetDevice = getCompilationTargetDeviceOrDefault(properties);
+    if (targetDevice.has_value()) {
+        const auto platform = getPlatformOrDefault(properties);
+        OPENVINO_ASSERT(platform == ov::intel_npu::Platform::AUTO_DETECT,
+                        ov::compilation_device_descriptor.name(),
+                        " cannot be combined with ",
+                        ov::intel_npu::platform.name(),
+                        " (set to '",
+                        platform,
+                        "'): the described device determines the platform.");
+    }
+    return targetDevice;
+}
+
+std::optional<IDevice::DeviceProperties> PluginPropertyManager::getCompilationTargetDeviceOrDefault(
+    const ov::AnyMap& arguments) const {
+    const auto descriptorIt = arguments.find(ov::compilation_device_descriptor.name());
+    std::string descriptor;
+    if (descriptorIt == arguments.end()) {
+        descriptor = _config.get<COMPILATION_DEVICE_DESCRIPTOR>();
+    } else if (!descriptorIt->second.empty()) {
+        descriptor = descriptorIt->second.as<std::string>();
+    }
+
+    if (descriptor.empty()) {
+        return std::nullopt;
+    }
+    return utils::parseDeviceDescriptor(descriptor);
+}
+
 std::string PluginPropertyManager::getDeviceIdOrDefault(const ov::AnyMap& arguments) const {
     const auto deviceIdIt = arguments.find(std::string(ov::device::id.name()));
     return deviceIdIt != arguments.end() ? deviceIdIt->second.as<std::string>() : _config.get<DEVICE_ID>();
@@ -332,11 +365,22 @@ std::optional<IDevice::DeviceProperties> PluginPropertyManager::resolveOnlineDev
 std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::resolveCompilerType(
     const ov::AnyMap& arguments) const {
     auto compilerType = getCompilerTypeOrDefault(arguments);
-    if (!compilerType.has_value() || compilerType.value() != ov::intel_npu::CompilerType::PREFER_PLUGIN) {
+    if (!compilerType.has_value()) {
         return compilerType;
     }
 
     try {
+        // A described device restricts every compiler type, see
+        // CompilerAdapterFactory::decideCompilerTypeForDescribedDevice()
+        if (const auto targetDevice = getCompilationTargetDeviceOrDefault(arguments); targetDevice.has_value()) {
+            _compilerAdapterFactory->decideCompilerTypeForDescribedDevice(compilerType.value(), targetDevice.value());
+            return compilerType;
+        }
+
+        if (compilerType.value() != ov::intel_npu::CompilerType::PREFER_PLUGIN) {
+            return compilerType;
+        }
+
         if (const auto deviceProperties = resolveOnlineDeviceProperties(arguments); deviceProperties.has_value()) {
             _compilerAdapterFactory->decideCompilerType(compilerType.value(), deviceProperties.value());
         } else {
@@ -563,6 +607,22 @@ void PluginPropertyManager::registerProperties() {
         },
         [this](const ov::Any& value) {
             _config.update(ov::intel_npu::platform.name(), value);
+        }
+    );
+    register_property(ov::compilation_device_descriptor.name(), true, ov::PropertyMutability::RW,
+        [this](const ov::AnyMap&) {
+            return _config.hasOpt(ov::compilation_device_descriptor.name());
+        },
+        [this](const ov::AnyMap&) {
+            return _config.get<COMPILATION_DEVICE_DESCRIPTOR>();
+        },
+        [this](const ov::Any& value) {
+            // Reject a value the plugin did not write when it is set, not only when a model is compiled
+            const auto descriptor = value.as<std::string>();
+            if (!descriptor.empty()) {
+                utils::parseDeviceDescriptor(descriptor);
+            }
+            _config.update(ov::compilation_device_descriptor.name(), descriptor);
         }
     );
     register_property(ov::intel_npu::turbo.name(), true, ov::PropertyMutability::RW,
@@ -867,6 +927,9 @@ void PluginPropertyManager::registerProperties() {
     register_property(ov::device::luid.name(), _backend != nullptr && _backend->isLUIDExtSupported(), ov::PropertyMutability::RO, hasBackendAndValidDevice, [this](const ov::AnyMap& arguments) {
         return utils::getDeviceLUID(_backend, getDeviceIdOrDefault(arguments));
     }, readOnlySetter);
+    register_property(ov::current_device_descriptor.name(), true, ov::PropertyMutability::RO, hasBackendAndValidDevice, [this](const ov::AnyMap& arguments) {
+        return utils::getDeviceDescriptor(_backend, getDeviceIdOrDefault(arguments));
+    }, readOnlySetter);
 
     // Guarded by PluginPropertyManager::_mutex, held by all call sites that invoke this predicate.
     auto compatibilityCheckSupportCache = std::make_shared<std::optional<bool>>();
@@ -889,8 +952,12 @@ void PluginPropertyManager::registerProperties() {
     }, readOnlySetter);
 
     // An explicit compiler type reports the version of that compiler. PREFER_PLUGIN is resolved for the requested
-    // target.
+    // target. A described device accepts only the compiler-in-plugin, as for compilation.
     const auto createCompiler = [this](ov::intel_npu::CompilerType& compilerType, const ov::AnyMap& arguments) {
+        if (const auto targetDevice = getCompilationTargetDeviceOrDefault(arguments); targetDevice.has_value()) {
+            return _compilerAdapterFactory->getCompilerForDescribedDevice(compilerType, targetDevice.value());
+        }
+
         if (compilerType != ov::intel_npu::CompilerType::PREFER_PLUGIN) {
             return _compilerAdapterFactory->getCompiler(compilerType, std::nullopt);
         }

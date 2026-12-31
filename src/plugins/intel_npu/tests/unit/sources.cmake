@@ -6,6 +6,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/main.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/blob_format_importers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/blob_source.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/compilation_device_descriptor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/compiler_adapter_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/compiler_impl_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/fake_vcl.hpp
