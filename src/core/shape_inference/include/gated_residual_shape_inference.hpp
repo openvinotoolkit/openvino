@@ -49,6 +49,94 @@ bool has_single_element(const TShape& shape) {
     return count == 1;
 }
 
+/// Merges the leading (row) dimensions of `other` into `rows`; `other` has `extra` trailing dimensions after them.
+template <class TRShape, class TShape>
+bool merge_rows(TRShape& rows, const TShape& other, size_t extra) {
+    using TDim = typename TShape::value_type;
+    if (other.rank().is_dynamic()) {
+        return true;
+    }
+    if (other.size() != rows.size() + extra) {
+        return false;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (!TDim::merge(rows[i], rows[i], other[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// MANIFOLD WRITE: residual [.., C*D], Y [.., D], post [.., C], comb [.., C, C] -> [.., C*D].
+template <class T, class TRShape>
+std::vector<TRShape> manifold_write_shape_infer(const GatedResidual* op, const std::vector<T>& input_shapes) {
+    using TDim = typename T::value_type;
+    using Input = GatedResidual::ManifoldWriteInput;
+    const auto& config = op->get_config();
+    const size_t c = config.hc_count;
+    const size_t cd = c * config.hidden_size;
+    NODE_VALIDATION_CHECK(op, input_shapes.size() == 4, "GatedResidual (MANIFOLD WRITE) expects 4 inputs.");
+    const auto& residual = input_shapes[Input::RESIDUAL];
+    const auto& y = input_shapes[Input::SUBLAYER_Y];
+    const auto& post = input_shapes[Input::POST];
+    const auto& comb = input_shapes[Input::COMB];
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           last_dim_matches(y, config.hidden_size),
+                           "GatedResidual (MANIFOLD WRITE) sub-layer output last dimension must be D = ",
+                           config.hidden_size);
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           last_dim_matches(post, c),
+                           "GatedResidual (MANIFOLD WRITE) post last dimension must be C = ",
+                           c);
+    NODE_SHAPE_INFER_CHECK(
+        op,
+        input_shapes,
+        comb.rank().is_dynamic() || (comb.size() >= 3 && comb[comb.size() - 2].compatible(make_dim<TDim>(c)) &&
+                                     comb[comb.size() - 1].compatible(make_dim<TDim>(c))),
+        "GatedResidual (MANIFOLD WRITE) comb must be [.., C, C] with C = ",
+        c,
+        ", got ",
+        comb);
+
+    // The row dimensions: every input but the last dimension (the last two of comb).
+    TRShape rows;
+    if (residual.rank().is_static()) {
+        rows = residual;
+    } else if (y.rank().is_static()) {
+        rows = y;
+    } else if (post.rank().is_static()) {
+        rows = post;
+    } else if (comb.rank().is_static()) {
+        rows = comb;
+        rows.resize(rows.size() - 1);
+    } else {
+        rows = PartialShape::dynamic();
+        return {std::move(rows)};
+    }
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           rows.size() >= 2,
+                           "GatedResidual (MANIFOLD WRITE) requires the residual, Y and post ranks to be at least 2.");
+    rows.resize(rows.size() - 1);
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           merge_rows(rows, residual, 1) && merge_rows(rows, y, 1) && merge_rows(rows, post, 1) &&
+                               merge_rows(rows, comb, 2),
+                           "GatedResidual (MANIFOLD WRITE) residual, sub-layer output, post and comb must have the "
+                           "same row dimensions, got ",
+                           residual,
+                           ", ",
+                           y,
+                           ", ",
+                           post,
+                           " and ",
+                           comb);
+    rows.push_back(make_dim<TDim>(cd));
+    return {std::move(rows)};
+}
+
 }  // namespace gated_residual_shape_inference
 
 /// Output shapes of GatedResidual and the validation of the input shapes. The element types are checked by the op.
@@ -74,6 +162,11 @@ std::vector<TRShape> shape_infer(const GatedResidual* op, const std::vector<T>& 
                            cd,
                            ", got ",
                            residual);
+
+    if (config.kind == GatedResidual::Kind::MANIFOLD) {
+        NODE_VALIDATION_CHECK(op, config.mode == Mode::WRITE, "GatedResidual (MANIFOLD) supports the WRITE mode only.");
+        return manifold_write_shape_infer<T, TRShape>(op, input_shapes);
+    }
 
     if (config.mode == Mode::WRITE) {
         NODE_VALIDATION_CHECK(op, input_shapes.size() == 3, "GatedResidual (WRITE) expects 3 inputs.");
