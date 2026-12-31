@@ -2044,6 +2044,31 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_as_0_dim_input) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_empty_name) {
+    // axes input given as "" means omitted, same as no axes input
+    auto model = convert_model("reduce_sum_13_axes_empty_name.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(
+        {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {16.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_mean_18_axes_empty_name_with_noop) {
+    // axes input given as "" with noop_with_empty_axes=1 returns the input unchanged
+    auto model = convert_model("reduce_mean_18_axes_empty_name_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f});
+
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 4, 4},
+        {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_input_dynamic) {
     auto model = convert_model("reduce_sum_13_input_dynamic.onnx");
 
@@ -2099,6 +2124,51 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_empty_without_noop)
 
     test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {16.0f});
     test_case.run();
+}
+
+// noop_with_empty_axes=1 with empty axes skips only the reduction step:
+// ReduceL1 still returns |x|, ReduceL2 sqrt(x * x) and ReduceLogSum log(x).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l1_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_l1_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {-2.0f, -1.0f, 0.5f, 1.0f, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {2.0f, 1.0f, 0.5f, 1.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l2_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_l2_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {-2.0f, -1.0f, 0.5f, 1.0f, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {2.0f, 1.0f, 0.5f, 1.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+// The square is computed in f32, so it overflows to infinity for 2^64 and underflows to zero for 2^-80.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l2_18_axes_empty_with_noop_boundary_values) {
+    auto model = convert_model("reduce_l2_18_axes_empty_with_noop.onnx");
+
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto large = std::ldexp(1.0f, 64);
+    const auto small = std::ldexp(1.0f, -80);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {large, -large, small, -small, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {inf, inf, 0.0f, 0.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_log_sum_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 0.25f});
+    test_case.add_expected_output<float>(
+        Shape{2, 3},
+        {std::log(0.5f), std::log(1.0f), std::log(2.0f), std::log(4.0f), std::log(8.0f), std::log(0.25f)});
+    test_case.run_with_tolerance_as_fp();
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize10_asymertic_last_dim) {
@@ -3622,6 +3692,34 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_argmin_select_last_index) {
     test_case.run();
 }
 
+namespace {
+void run_hardmax_ties_test(const std::string& model_name, const std::string& device) {
+    auto model = convert_model(model_name);
+
+    auto test_case = ov::test::TestCase(model, device);
+    // clang-format off
+    test_case.add_input<float>(Shape{3, 20},
+        {-1.f, -1.f, -0.f, -0.f, -0.f, -0.f, -0.f, -0.f, -1.f, -1.f, -2.f, -0.f, -2.f, -1.f, -1.f, -1.f, -2.f, -2.f, -0.f, -1.f,
+         -0.f, -0.f, -0.f, -0.f, -1.f, -2.f, -0.f, -2.f, -1.f, -0.f, -0.f, -2.f, -1.f, -0.f, -0.f, -1.f, -0.f, -0.f, -0.f, -1.f,
+         -0.f, -1.f, -1.f, -0.f, -2.f, -1.f, -1.f, -1.f, -1.f, -3.f, -0.f, -1.f, -0.f, -1.f, -0.f, -1.f, -1.f, -0.f, -1.f, -1.f});
+    // clang-format on
+    std::vector<float> expected(60, 0.f);
+    expected[2] = 1.f;
+    expected[20] = 1.f;
+    expected[40] = 1.f;
+    test_case.add_expected_output<float>(Shape{3, 20}, expected);
+    test_case.run();
+}
+}  // namespace
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_hardmax_ties_opset11) {
+    run_hardmax_ties_test("hardmax_ties_opset11.onnx", s_device);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_hardmax_ties_opset13) {
+    run_hardmax_ties_test("hardmax_ties_opset13.onnx", s_device);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_top_k) {
     auto model = convert_model("top_k.onnx");
 
@@ -3895,6 +3993,17 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shrink_float) {
     test_case.add_expected_output<float>(Shape{11},
                                          {-1.5f, -1.1f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.1f, 1.5f});
 
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shrink_nonfinite) {
+    const auto model = convert_model("shrink_float.onnx");
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({-inf, -2.f, -1.5f, -1.f, 0.f, nan, 1.f, 1.5f, 2.f, inf, 3.f});
+    test_case.add_expected_output<float>(Shape{11}, {-inf, -1.5f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.5f, inf, 2.5f});
     test_case.run();
 }
 

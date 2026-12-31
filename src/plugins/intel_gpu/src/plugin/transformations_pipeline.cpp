@@ -147,6 +147,7 @@
 #include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "plugin/transformations/optimize_subsequent_reshapes.hpp"
 #include "plugin/transformations/print_model_statistics.hpp"
+#include "plugin/transformations/qkv_split_matmul.hpp"
 #include "plugin/transformations/reduce_fc_dimensions.hpp"
 #include "plugin/transformations/remove_fq_before_dw_conv.hpp"
 #include "plugin/transformations/sink_reshape.hpp"
@@ -1191,6 +1192,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
+        manager.register_pass<ov::intel_gpu::QKVSplitMatMul>();
 
         // Without immad or oneDNN, GroupedMatMul has no native implementation and is decomposed into MatMuls.
         // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
@@ -2128,12 +2130,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
-#ifdef _WIN32
-            // CVS-200876
-            const bool evict_folded_weights = false;
-#else
             const bool evict_folded_weights = config.get_offload_ratio() == 0;
-#endif
             manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
 
             if (config.get_enable_lora_operation()) {
