@@ -230,9 +230,16 @@ std::vector<ov::DiscreteTypeInfo> ov::pass::MoveEltwiseUpThroughDataMov::get_def
 ov::pass::MoveEltwiseUpThroughDataMovScalar::MoveEltwiseUpThroughDataMovScalar(
     std::vector<DiscreteTypeInfo> allowed_data_movement_ops) {
     MATCHER_SCOPE(MoveEltwiseUpThroughDataMovScalar);
+    // The eltwise consumers are reconnected to its data input, so the eltwise must keep that input's shape.
+    // A single-element constant of a higher rank broadcasts the output to that rank.
+    const auto keeps_data_rank = ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& output) {
+            return output.get_partial_shape().rank() == output.get_node()->get_input_partial_shape(0).rank();
+        },
+        "keeps_data_rank");
     auto eltwise_pattern =
         wrap_type<op_util::UnaryElementwiseArithmetic, op_util::BinaryElementwiseArithmetic, v0::FakeQuantize>(
-            ov::pass::pattern::has_static_rank());
+            ov::pass::pattern::has_static_rank() && keeps_data_rank);
 
     ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();

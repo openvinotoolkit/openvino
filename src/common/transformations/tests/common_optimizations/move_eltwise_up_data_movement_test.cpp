@@ -1002,3 +1002,96 @@ TEST_F(MoveEltwiseUpThroughDataMovTest, FusableReshapeMultiConsumerNoOp) {
     model = std::make_shared<ov::Model>(ov::OutputVector{add, relu}, ov::ParameterVector{input, other});
     register_fusable_pass(*this);
 }
+
+// ---- Scalar eltwise with a single-element constant of a higher rank than the data ----
+
+namespace {
+
+struct HigherRankConstantParams {
+    std::string name;
+    Eltwise eltwise;
+    ov::PartialShape input_shape;
+    std::vector<int64_t> reshape_target;
+    ov::Shape const_shape;
+};
+
+class MoveEltwiseUpThroughDataMovHigherRankConstantTest : public testing::WithParamInterface<HigherRankConstantParams>,
+                                                          public TransformationTestsF {
+public:
+    static std::string get_test_name(const testing::TestParamInfo<HigherRankConstantParams>& obj) {
+        return obj.param.name;
+    }
+};
+
+// The constant broadcasts the eltwise output to the constant's rank, one or more ranks above the Reshape output.
+// Moving the eltwise above the Reshape would reconnect its consumers to the lower-rank Reshape output, so the model
+// has to stay unchanged.
+TEST_P(MoveEltwiseUpThroughDataMovHigherRankConstantTest, KeepsOutputRank) {
+    const auto& p = GetParam();
+    auto input = std::make_shared<v0::Parameter>(ov::element::f32, p.input_shape);
+    auto reshape_pattern = v0::Constant::create(ov::element::i64, ov::Shape{p.reshape_target.size()}, p.reshape_target);
+    auto reshape = std::make_shared<v1::Reshape>(input, reshape_pattern, false);
+    auto eltwise = make_eltwise(p.eltwise, reshape, v0::Constant::create(ov::element::f32, p.const_shape, {0.5f}));
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{eltwise}, ov::ParameterVector{input});
+    manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMov>();
+
+    ASSERT_EQ(eltwise->get_output_partial_shape(0).size(), p.const_shape.size());
+    ASSERT_GT(eltwise->get_output_partial_shape(0).size(), reshape->get_output_partial_shape(0).size());
+}
+
+// clang-format off
+const std::vector<HigherRankConstantParams> higher_rank_constant_params = {
+    // name                                     eltwise            input_shape   reshape_target const_shape
+    {"ReshapeAddRank4Constant",                 Eltwise::Add,      {8, 2, 4},    {2, 8, 4},     {1, 1, 1, 1}},
+    // The constant already has the rank of the Reshape input, so it is not replaced by a scalar
+    {"ReshapeAddConstantRankOfReshapeInput",    Eltwise::Add,      {1, 8, 2, 4}, {2, 8, 4},     {1, 1, 1, 1}},
+    {"ReshapeMultiplyRank4ConstantDynamicDim",  Eltwise::Multiply, {-1, 2, 4},   {2, -1, 4},    {1, 1, 1, 1}},
+    {"ReshapeSubtractRank5Constant",            Eltwise::Subtract, {8, 2, 4},    {2, 8, 4},     {1, 1, 1, 1, 1}},
+};
+// clang-format on
+
+INSTANTIATE_TEST_SUITE_P(MoveEltwiseUpThroughDataMovHigherRankConstant,
+                         MoveEltwiseUpThroughDataMovHigherRankConstantTest,
+                         testing::ValuesIn(higher_rank_constant_params),
+                         MoveEltwiseUpThroughDataMovHigherRankConstantTest::get_test_name);
+}  // namespace
+
+// FakeQuantize keeps the data shape whatever the rank of its bounds, so it is still moved and its bounds become scalars
+TEST_F(MoveEltwiseUpThroughDataMovTest, ReshapeFakeQuantizeRank4Bounds) {
+    const ov::Shape shape{8, 2, 4};
+    const std::vector<int64_t> target_shape{2, 8, 4};
+    const ov::Shape bounds_shape{1, 1, 1, 1};
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto reshape_pattern =
+            std::make_shared<v0::Constant>(ov::element::i64, ov::Shape{target_shape.size()}, target_shape);
+        auto reshape = std::make_shared<v1::Reshape>(input, reshape_pattern, false);
+        auto fakequantize =
+            std::make_shared<v0::FakeQuantize>(reshape,
+                                               v0::Constant::create(ov::element::f32, bounds_shape, {-8.5}),
+                                               v0::Constant::create(ov::element::f32, bounds_shape, {8.5}),
+                                               v0::Constant::create(ov::element::f32, bounds_shape, {-128}),
+                                               v0::Constant::create(ov::element::f32, bounds_shape, {127}),
+                                               255);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{fakequantize}, ov::ParameterVector{input});
+        manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMov>();
+    }
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto fakequantize =
+            std::make_shared<v0::FakeQuantize>(input,
+                                               v0::Constant::create(ov::element::f32, ov::Shape{}, {-8.5}),
+                                               v0::Constant::create(ov::element::f32, ov::Shape{}, {8.5}),
+                                               v0::Constant::create(ov::element::f32, ov::Shape{}, {-128}),
+                                               v0::Constant::create(ov::element::f32, ov::Shape{}, {127}),
+                                               255);
+        auto reshape_pattern =
+            std::make_shared<v0::Constant>(ov::element::i64, ov::Shape{target_shape.size()}, target_shape);
+        auto reshape = std::make_shared<v1::Reshape>(fakequantize, reshape_pattern, false);
+
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{reshape}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
