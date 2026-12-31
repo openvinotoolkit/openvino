@@ -177,14 +177,18 @@ KVCacheCompressionMatcher::KVCacheCompressionMatcher(ov::element::Type compressi
 
     auto input_attn_mask = any_input();
     auto input_scale = any_input();
+    auto input_sink = any_input();
     auto input_beam_table = any_input();
 
     auto sdpa_without_attn_mask_m = wrap_type<ov::intel_gpu::op::IndirectSDPA>({ query, key_cache, value_cache, input_beam_table });
     auto sdpa_with_attn_mask_m = wrap_type<ov::intel_gpu::op::IndirectSDPA>({ query, key_cache, value_cache, input_attn_mask, input_beam_table });
     auto sdpa_with_attn_mask_and_scale_m =
         wrap_type<ov::intel_gpu::op::IndirectSDPA>({ query, key_cache, value_cache, input_attn_mask, input_scale, input_beam_table });
+    auto sdpa_with_attn_mask_scale_and_sink_m =
+        wrap_type<ov::intel_gpu::op::IndirectSDPA>({query, key_cache, value_cache, input_attn_mask, input_scale, input_sink, input_beam_table});
 
-    auto sdpa = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m});
+    auto sdpa = std::make_shared<ov::pass::pattern::op::Or>(
+        OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m, sdpa_with_attn_mask_scale_and_sink_m});
 
     ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {

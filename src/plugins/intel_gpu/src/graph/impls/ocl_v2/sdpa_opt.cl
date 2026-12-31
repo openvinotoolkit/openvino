@@ -65,8 +65,8 @@ inline uint FUNC(get_input0_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 }
 
 inline uint FUNC(get_input1_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#ifdef DO_BROADCAST_KEY_VALUE
-    DO_BROADCAST_KEY_VALUE;
+#ifdef DO_BROADCAST_KEY
+    DO_BROADCAST_KEY;
 #endif
 #if INPUT1_SIMPLE
     return GET_DATA_INDEX_6D(INPUT1, b, f, w, z, y, x);
@@ -92,8 +92,8 @@ inline uint FUNC(get_input1_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 }
 
 inline uint FUNC(get_input2_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#ifdef DO_BROADCAST_KEY_VALUE
-    DO_BROADCAST_KEY_VALUE;
+#ifdef DO_BROADCAST_VALUE
+    DO_BROADCAST_VALUE;
 #endif
 #if INPUT2_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(INPUT2, b, f, w, z, y, x);
@@ -3170,13 +3170,19 @@ KERNEL(sdpa_opt_finalization_stage)(
     __global SOFTMAX_ACCUMULATOR_TYPE* cur_exp_sums = exp_sums + offset;
     __global SOFTMAX_ACCUMULATOR_TYPE* cur_max_logits = max_logits + offset;
     __local SOFTMAX_ACCUMULATOR_TYPE tmp_slm[SUBGROUPS_PER_WG];
+    // The rescaled exp sums of the first MAX_PARTITIONS_NUM partitions; a longer one-row decode recomputes those of the
+    // rest from the global buffers (same arithmetic), so any number of partitions is merged.
     __local SOFTMAX_ACCUMULATOR_TYPE max_logits_u_exp_sum[MAX_PARTITIONS_NUM];
 
     SOFTMAX_ACCUMULATOR_TYPE local_max_logit = SOFTMAX_ACCUMULATOR_VAL_MIN;
     const uint reduce_offset = V_HEAD_SIZE / SUBGROUP_SIZE > SUBGROUP_SIZE ? SUBGROUP_SIZE * SUBGROUP_SIZE : V_HEAD_SIZE;
-    for (uint i = local_id; i < num_of_partitions; i+= reduce_offset) {
+    const uint cached_partitions = min(num_of_partitions, (uint)MAX_PARTITIONS_NUM);
+    for (uint i = local_id; i < cached_partitions; i+= reduce_offset) {
         max_logits_u_exp_sum[i] = cur_max_logits[i];
         local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, max_logits_u_exp_sum[i]);
+    }
+    for (uint i = MAX_PARTITIONS_NUM + local_id; i < num_of_partitions; i += reduce_offset) {
+        local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, cur_max_logits[i]);
     }
     local_max_logit = sub_group_reduce_max(local_max_logit);
     if (sglid == 0) {
@@ -3195,13 +3201,18 @@ KERNEL(sdpa_opt_finalization_stage)(
         local_max_logit = folded_max;
     }
     SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
+    // Every subgroup has read tmp_slm before it is reused for the exp sums below.
+    barrier(CLK_LOCAL_MEM_FENCE);
 
     // Update exp_sum with respect to the global maximum
     SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
-    for (uint i = local_id; i < num_of_partitions; i+= reduce_offset) {
+    for (uint i = local_id; i < cached_partitions; i+= reduce_offset) {
          SOFTMAX_ACCUMULATOR_TYPE exp_sum_new = cur_exp_sums[i] * native_exp(max_logits_u_exp_sum[i] - global_max);
          max_logits_u_exp_sum[i] = exp_sum_new;
          local_exp_sum += exp_sum_new;
+    }
+    for (uint i = MAX_PARTITIONS_NUM + local_id; i < num_of_partitions; i += reduce_offset) {
+        local_exp_sum += cur_exp_sums[i] * native_exp(cur_max_logits[i] - global_max);
     }
     local_exp_sum = sub_group_reduce_add(local_exp_sum);
     if (sglid == 0) {
@@ -3221,7 +3232,7 @@ KERNEL(sdpa_opt_finalization_stage)(
 
     SOFTMAX_ACCUMULATOR_TYPE global_exp_sum = sub_group_reduce_add(local_exp_sum);
     SOFTMAX_ACCUMULATOR_TYPE acc = 0.0f;
-    for (uint partition_idx = 0; partition_idx < num_of_partitions; partition_idx++) {
+    for (uint partition_idx = 0; partition_idx < cached_partitions; partition_idx++) {
             const uint tmp_out_offset = b0_idx * (NUM_HEADS * TARGET_SEQ_LEN * num_of_partitions * V_HEAD_SIZE) +
                                         b1_idx * (TARGET_SEQ_LEN * num_of_partitions * V_HEAD_SIZE) +
                                         target_seq_idx * (num_of_partitions * V_HEAD_SIZE) +
@@ -3239,6 +3250,20 @@ KERNEL(sdpa_opt_finalization_stage)(
 #endif
             acc += out_val_f * TO_SOFTMAX_ACCUMULATOR_TYPE(max_logits_u_exp_sum[partition_idx]);
     }
+    // Partitions past the local memory take their weights from the global buffers.
+#if TMP_OUT_F32
+    #define TMP_OUT_VAL(off) tmp_out[off]
+#elif defined(INPUT0_IS_FP) && INPUT0_IS_FP
+    #define TMP_OUT_VAL(off) TO_SOFTMAX_ACCUMULATOR_TYPE(tmp_out[off])
+#else
+    #define TMP_OUT_VAL(off) _convert_as_bfloat16_float(tmp_out[off])
+#endif
+    const uint tmp_out_base = ((b0_idx * NUM_HEADS + b1_idx) * TARGET_SEQ_LEN + target_seq_idx) * num_of_partitions * V_HEAD_SIZE + local_id;
+    for (uint partition_idx = MAX_PARTITIONS_NUM; partition_idx < num_of_partitions; partition_idx++) {
+        const SOFTMAX_ACCUMULATOR_TYPE partition_weight = cur_exp_sums[partition_idx] * native_exp(cur_max_logits[partition_idx] - global_max);
+        acc += TMP_OUT_VAL(tmp_out_base + partition_idx * V_HEAD_SIZE) * partition_weight;
+    }
+    #undef TMP_OUT_VAL
     const uint out_offset = SDPA_OUTPUT_GET_INDEX(b0_idx, b1_idx, target_seq_idx, local_id);
 
     output[out_offset] = TO_OUTPUT_TYPE(acc / global_exp_sum);
