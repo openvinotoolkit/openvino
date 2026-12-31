@@ -283,4 +283,49 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData_3d_AutoPadding_output_paddi
                                 ::testing::Values(ov::test::utils::DEVICE_CPU)),
                         GroupConvBackpropLayerTest::getTestCaseName);
 
+/* ============= Single group (G = 1) ============= */
+// GroupConvolutionBackpropData with groups == 1 and more than one channel used to fail to compile
+// ("could not create a primitive descriptor"), because the group dimension of the weights was ignored.
+const auto groupConvBackpropData_1dParams_SingleGroup = ::testing::Combine(
+        ::testing::ValuesIn(kernels_1d),
+        ::testing::Values(std::vector<size_t>({1}), std::vector<size_t>({2})),
+        ::testing::ValuesIn(pad_begins_1d),
+        ::testing::ValuesIn(pad_ends_1d),
+        ::testing::ValuesIn(dilations_1d),
+        ::testing::ValuesIn(num_out_channels),
+        ::testing::Values(1),
+        ::testing::Values(ov::op::PadType::EXPLICIT),
+        ::testing::ValuesIn(empty_output_padding)
+);
+
+const auto groupConvBackpropData_2dParams_SingleGroup = ::testing::Combine(
+        ::testing::ValuesIn(kernels_2d),
+        ::testing::ValuesIn(strides_2d),
+        ::testing::ValuesIn(pad_begins_2d),
+        ::testing::ValuesIn(pad_ends_2d),
+        ::testing::ValuesIn(dilations_2d),
+        ::testing::ValuesIn(num_out_channels),
+        ::testing::Values(1),
+        ::testing::Values(ov::op::PadType::EXPLICIT),
+        ::testing::ValuesIn(empty_output_padding)
+);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData_1d_SingleGroup, GroupConvBackpropLayerTest,
+                        ::testing::Combine(
+                                groupConvBackpropData_1dParams_SingleGroup,
+                                ::testing::ValuesIn(model_types),
+                                ::testing::Values(ov::test::static_shapes_to_test_representation(input_shapes_1d)),
+                                ::testing::ValuesIn(empty_output_shape),
+                                ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                        GroupConvBackpropLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData_2d_SingleGroup, GroupConvBackpropLayerTest,
+                        ::testing::Combine(
+                                groupConvBackpropData_2dParams_SingleGroup,
+                                ::testing::ValuesIn(model_types),
+                                ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(input_shapes_2d)),
+                                ::testing::ValuesIn(empty_output_shape),
+                                ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                        GroupConvBackpropLayerTest::getTestCaseName);
+
 }  // namespace
