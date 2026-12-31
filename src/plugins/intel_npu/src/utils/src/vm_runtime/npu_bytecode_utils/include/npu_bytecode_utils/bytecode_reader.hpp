@@ -27,11 +27,6 @@ class BytecodeReader {
     SectionHeaderTable _sectionHeaderTable;  // Table of contents describing all sections in the file
     std::vector<Span<uint8_t>> _sections;    // Raw payload bytes for each section, indexed in header order
 
-    // Oldest bytecode version the VM still supports (backward compat floor)
-    static Version getMinSupportedVersion();
-    // Current VM version: the newest bytecode format the VM implements
-    static Version getMaxSupportedVersion();
-
     // Parses the file header fields (magic number, version, section header table) from the beginning of the bytecode
     // buffer. Returns false on malformed input.
     bool parseFileHeader();
@@ -51,6 +46,11 @@ public:
     BytecodeReader(Span<uint8_t> bytecode): _bytecode(bytecode), _sectionHeaderTable() {
     }
 
+    // Oldest bytecode version the VM still supports (backward compat floor)
+    static Version getMinSupportedVersion();
+    // Current VM version: the newest bytecode format the VM implements
+    static Version getMaxSupportedVersion();
+    
     // Returns a reference to the parsed section header table. Valid only after a successful parseFile() call.
     SectionHeaderTable& getSectionHeaderTable();
 
