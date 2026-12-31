@@ -102,6 +102,16 @@ def muse_glimmer_indices(height, width, window, merge=2):
             "window_mask": np.where(valid, 0, -np.inf).astype(np.float32).reshape(len(groups), 1, 1, slots)}
 
 
+def muse_glimmer_pool_indices(height, width, pool, merge=2):
+    """Muse Glimmer 1.5 pooling: four raster patches per pooled patch (all equal without pooling),
+    stored as four consecutive blocks, and pixel-shuffle order over the pooled grid."""
+    rows, cols = height // pool, width // pool
+    y, x = np.divmod(np.arange(rows * cols), cols)
+    corners = [((y * pool + dy) * width + x * pool + dx) for dy in (0, pool - 1) for dx in (0, pool - 1)]
+    return {"pool_indices": index_row(np.concatenate(corners)),
+            "merge_indices": index_row(merge_window_order(rows, cols, merge))}
+
+
 def inkling_vision_indices(rows, cols, merge):
     y, x = np.indices((rows, cols))
     return {"position_x": index_row(np.concatenate(([0], x.ravel() + 1))),
@@ -114,7 +124,7 @@ WHISPER_AUDIO = {"qwen2a", "ultravox", "voxtral", "musicflamingo", "meralion", "
 
 FIXED_VISION = {"gemma3", "idefics3", "internvl", "janus_pro", "mlp"}
 DYNAMIC_VISION = {"lfm2", "gemma4v", "gemma4uv", "pixtral", "qwen2vl_merger", "qwen2.5vl_merger", "qwen3vl_merger",
-                  "muse-glimmer", "inkling2v"}
+                  "muse-glimmer", "muse-glimmer-1.5", "inkling2v"}
 
 
 def lfm2_audio_positions(frames, width):

@@ -147,6 +147,13 @@ struct GGUF_FRONTEND_API DecoderDraft {
     bool norm_before_residual = false;
     std::vector<int32_t> target_layers;
     int mask_token_id = 0;
+    // DFlash-2: draft block length, block-local grouped convolutions and the gated candidate selector.
+    int block_size = 0;
+    int conv_kernel_size = 0;
+    int conv_group_size = 0;
+    int selector_rank = 0;
+    int selector_top_k = 0;
+    bool selector_softcap_after_correction = false;
 };
 
 struct GGUF_FRONTEND_API DecoderParameters {

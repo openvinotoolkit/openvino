@@ -17,32 +17,43 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/blocks/common.hpp"
 #include "builder/blocks/ffn.hpp"
 #include "builder/blocks/gated_delta_net.hpp"
+#include "model_contract.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gelu.hpp"
+#include "openvino/op/greater.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
+#include "openvino/op/topk.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 
@@ -138,6 +149,14 @@ DecoderParameters component_parameters(const BuildContext& context, DecoderParam
     parameters.model_contract.sequence_inputs = {"hidden_states"};
     return parameters;
 }
+
+std::shared_ptr<ov::op::v0::Constant> ints(const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
+}
+
+std::shared_ptr<ov::op::v0::Constant> scalar_index(int64_t value) {
+    return ov::op::v0::Constant::create(ov::element::i64, {}, {value});
+}
 }  // namespace
 
 DecoderBuilder::DecoderBuilder(const BuildContext& context, const DecoderParameters& parameters)
@@ -221,6 +240,15 @@ DecoderBuilder::DecoderBuilder(const BuildContext& context,
             info["target_layer_ids"] = layers;
             info["mask_token_id"] = std::to_string(m_cfg.draft_mask_token_id);
             info["candidate_position_offset"] = "0";
+            if (const auto& draft = m_cfg.dflash2) {
+                info["version"] = "2";
+                // The DFlash-2 block activations need this scale for GPU f16 execution.
+                info["gpu_min_activations_scale_factor"] = "32";
+                info["block_size"] = std::to_string(draft->block_size);
+                info["candidate_position_offset"] = "1";
+                info["markov_rank"] = std::to_string(draft->selector_rank);
+                info["markov_head_type"] = "dflash2";
+            }
             graph.model_rt_info["dflash"] = info;
         }
     }
@@ -263,7 +291,7 @@ std::string DecoderBuilder::build_embeddings() {
         weight->set_friendly_name("gguf.target_token_embedding");
         weight->output(0).set_names({"gguf.target_token_embedding"});
         m_emit.add_extra_input_node("token_embd.weight", weight);
-        if (auto& genai = m_emit.graph()->model_contract.genai)
+        if (auto& genai = m_emit.graph()->model_contract.genai; genai && !m_cfg.dflash2)
             genai->preserved_inputs.push_back("gguf.target_token_embedding");
     } else {
         // GET_ROWS(token_embd.weight, inp_tokens) -> "embd"
@@ -662,12 +690,14 @@ std::shared_ptr<GgufGraph> DecoderBuilder::build() {
     } else if (m_cfg.arch == "eagle3") {
         cur = build_eagle3(cur);
     } else if (m_cfg.arch == "dflash") {
-        cur = build_dflash(cur);
+        cur = m_cfg.dflash2 ? build_dflash2(cur) : build_dflash(cur);
     } else {
         const int first_layer = m_draft ? m_nextn_layer : 0;
         const int end_layer = m_draft ? m_nextn_layer + 1 : m_cfg.n_layer;
         for (int il = first_layer; il < end_layer; ++il) {
             cur = build_layer(il, cur);
+            if (!m_draft && !m_cfg.embedding_model && !m_cfg.classifier_head)
+                m_emit.value(cur).get_node_shared_ptr()->get_rt_info()[decoder_layer_output_key()] = int64_t(il);
             if (il < m_cfg.deepstack_layers) {
                 auto visual = m_emit.add_op("GGML_OP_VIEW",
                                             "blk." + std::to_string(il) + ".deepstack_slice",
@@ -679,6 +709,14 @@ std::shared_ptr<GgufGraph> DecoderBuilder::build() {
         }
     }
 
+    if (m_cfg.dflash2) {
+        // The draft returns hidden states only; the runtime grafts the target lm_head.
+        m_emit.validate_hadamard();
+        auto graph = m_emit.graph();
+        graph->model_output_names.insert(graph->model_output_names.begin(), cur);
+        build_dflash2_markov_head();
+        return graph;
+    }
     const std::string logits = build_head(cur);
     m_emit.validate_hadamard();
 
@@ -761,6 +799,229 @@ std::string DecoderBuilder::build_dflash(const std::string& embeddings) {
         }
     }
     return current;
+}
+
+// Row stream [context; block]: context rows supply K/V from target features; block rows run the layers
+// with block-local grouped convolutions. Context-row outputs are zeroed.
+std::string DecoderBuilder::build_dflash2(const std::string& embeddings) {
+    using namespace ov::op;
+    const auto& draft = *m_cfg.dflash2;
+    const int64_t width = m_cfg.n_embd;
+    const int64_t kernel = draft.conv_kernel_size;
+    const int64_t group = draft.conv_group_size;
+    OPENVINO_ASSERT(width % group == 0, "[GGUF] DFlash-2 hidden size must be divisible by conv_group_size");
+    const int64_t groups = width / group;
+    const auto zero = v0::Constant::create(f32, {}, {0.f});
+    const auto put = [&](const std::string& name, const ov::Output<ov::Node>& value) {
+        (*m_emit.graph()->values)[name] = value;
+        return name;
+    };
+
+    // Row types (0 context, 1 block) take the embeddings' shape with a unit feature axis, so
+    // they follow the activation layout of either attention backend.
+    auto types = m_emit.add_input("inp_token_types", i32, ps({1, 1, 1, D}));
+    auto embeddings_shape = std::make_shared<v3::ShapeOf>(m_emit.value(embeddings));
+    auto row_shape = std::make_shared<v0::Concat>(
+        ov::OutputVector{std::make_shared<v8::Slice>(embeddings_shape, ints({0}), ints({-1}), ints({1}), ints({0})),
+                         ints({1})},
+        0);
+    const auto block_rows =
+        put("dflash.block_rows",
+            std::make_shared<v1::Reshape>(std::make_shared<v0::Convert>(types, f32), row_shape, false));
+    const auto is_block =
+        std::make_shared<v1::Greater>(m_emit.value(block_rows), v0::Constant::create(f32, {}, {0.5f}));
+
+    // tap_masks[t]: the row and the t rows before it lie in one contiguous block run.
+    const auto rows_of = [&](const ov::Output<ov::Node>& x, int64_t columns) {
+        return std::make_shared<v1::Reshape>(x, ints({-1, columns}), false);
+    };
+    const auto shift = [&](const ov::Output<ov::Node>& rows, int64_t tap) -> ov::Output<ov::Node> {
+        auto padded = std::make_shared<v12::Pad>(rows, ints({tap, 0}), ints({0, 0}), zero, PadMode::CONSTANT);
+        auto count = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(rows), ints({0}), scalar_index(0));
+        return std::make_shared<v8::Slice>(padded, ints({0}), count, ints({1}), ints({0}));
+    };
+    const auto block_column = rows_of(m_emit.value(block_rows), 1);
+    std::vector<ov::Output<ov::Node>> tap_masks{block_column};
+    // inside[t]: Select condition for tap t, so a row of another block can never inject inf or NaN.
+    std::vector<ov::Output<ov::Node>> inside(1);
+    for (int64_t tap = 1; tap < kernel; ++tap) {
+        tap_masks.push_back(std::make_shared<v1::Multiply>(tap_masks.back(), shift(block_column, tap)));
+        inside.push_back(std::make_shared<v1::Greater>(tap_masks.back(), v0::Constant::create(f32, {}, {0.5f})));
+    }
+
+    // out[r] = sum_t (dynamic[r, side, t, g] + base[side, t, :]) * x[r - t], within the block.
+    const auto convolve = [&](const std::string& x,
+                              const std::string& dynamic,
+                              const std::string& base,
+                              int64_t side,
+                              const std::string& name) {
+        const auto& base_shape = m_emit.value(base).get_partial_shape();
+        OPENVINO_ASSERT(
+            base_shape.is_static() && base_shape.to_shape() == ov::Shape({2, size_t(kernel), size_t(width)}),
+            "[GGUF] unexpected DFlash-2 convolution base shape ",
+            base_shape);
+        auto rows = rows_of(m_emit.value(x), width);
+        auto coefficients = std::make_shared<v1::Reshape>(m_emit.value(dynamic), ints({-1, 2, kernel, groups}), false);
+        auto side_coefficients = std::make_shared<v8::Gather>(coefficients, scalar_index(side), scalar_index(1));
+        auto side_base = std::make_shared<v8::Gather>(m_emit.value(base), scalar_index(side), scalar_index(0));
+        ov::Output<ov::Node> result;
+        for (int64_t tap = 0; tap < kernel; ++tap) {
+            auto coefficient = std::make_shared<v0::Unsqueeze>(
+                std::make_shared<v8::Gather>(side_coefficients, scalar_index(tap), scalar_index(1)),
+                ints({-1}));
+            auto tap_base = std::make_shared<v1::Reshape>(
+                std::make_shared<v8::Gather>(side_base, scalar_index(tap), scalar_index(0)),
+                ints({groups, group}),
+                false);
+            auto weight = rows_of(std::make_shared<v1::Add>(coefficient, tap_base), width);
+            ov::Output<ov::Node> values = rows;
+            if (tap > 0)
+                values = std::make_shared<v1::Select>(inside[tap], shift(rows, tap), zero);
+            ov::Output<ov::Node> term = std::make_shared<v1::Multiply>(weight, values);
+            result = tap == 0 ? term : std::make_shared<v1::Add>(result, term)->output(0);
+        }
+        auto restored = std::make_shared<v1::Reshape>(result, std::make_shared<v3::ShapeOf>(m_emit.value(x)), false);
+        return put(name, restored);
+    };
+
+    // Context features: the captured target layers through the FC and the encoder norm.
+    OPENVINO_ASSERT(!m_emit.has_weight("fc_norm.weight") && !m_emit.has_weight("fc.scale"),
+                    "[GGUF] DFlash-2 per-layer feature norms and FC scales are not supported");
+    m_emit.add_weight("fc.weight");
+    const auto features = m_emit.value("fc.weight").get_partial_shape().rbegin()->get_length();
+    // The runtime moves this FC into the target, so the input feeds only its data input.
+    auto hidden = m_emit.add_input("hidden_states", f32, ps({D, D, features}));
+    auto projected = std::make_shared<v0::MatMul>(hidden, m_emit.value("fc.weight"), false, true);
+    auto fc = put("dflash.fc", std::make_shared<v0::Unsqueeze>(projected, ints({1})));
+    auto target = blocks::rms_norm(m_emit, fc, "enc.output_norm.weight", "dflash.target_features", m_cfg.rms_eps);
+
+    std::string current = embeddings;
+    for (int layer = 0; layer < m_cfg.n_layer; ++layer) {
+        const auto p = "blk." + std::to_string(layer) + ".";
+        for (const auto* weight : {"attn_conv_proj.weight", "attn_conv_base", "ffn_conv_proj.weight", "ffn_conv_base"})
+            m_emit.add_weight(p + weight);
+        auto normalized = blocks::rms_norm(m_emit, current, p + "attn_norm.weight", p + "attn_norm", m_cfg.rms_eps);
+        auto attention_dynamic =
+            m_emit.add_op("GGML_OP_MUL_MAT", p + "attn_conv_dynamic", {p + "attn_conv_proj.weight", normalized});
+        auto prepared = convolve(normalized, attention_dynamic, p + "attn_conv_base", 0, p + "attn_conv_in");
+        // Context rows attend through their target features; block rows through their own states.
+        put(p + "attention_input",
+            std::make_shared<v1::Select>(is_block, m_emit.value(prepared), m_emit.value(target)));
+        auto attended = blocks::attention(m_emit, m_cfg, m_kv, layer, p + "attention_input");
+        if (m_cfg.attention_value_scale != 0.f)
+            attended = blocks::scale(m_emit, attended, m_cfg.attention_value_scale, p + "attention_scaled");
+        attended = convolve(attended, attention_dynamic, p + "attn_conv_base", 1, p + "attn_conv_out");
+        if (m_cfg.has_attn_post_norm)
+            attended = blocks::rms_norm(m_emit,
+                                        attended,
+                                        p + m_cfg.attn_post_norm_key,
+                                        p + "post_attention_norm",
+                                        m_cfg.rms_eps);
+        current = m_emit.add_op("GGML_OP_ADD", p + "attn_residual", {current, attended});
+        normalized = blocks::rms_norm(m_emit, current, p + "ffn_norm.weight", p + "ffn_norm", m_cfg.rms_eps);
+        auto ffn_dynamic =
+            m_emit.add_op("GGML_OP_MUL_MAT", p + "ffn_conv_dynamic", {p + "ffn_conv_proj.weight", normalized});
+        prepared = convolve(normalized, ffn_dynamic, p + "ffn_conv_base", 0, p + "ffn_conv_in");
+        auto ffn = m_cfg.is_geglu ? blocks::geglu_ffn(m_emit, m_cfg, p, prepared)
+                                  : blocks::dense_ffn(m_emit, m_cfg, p, prepared);
+        ffn = convolve(ffn, ffn_dynamic, p + "ffn_conv_base", 1, p + "ffn_conv_out");
+        if (m_cfg.has_ffn_post_norm)
+            ffn = blocks::rms_norm(m_emit, ffn, p + m_cfg.ffn_post_norm_key, p + "post_ffw_norm", m_cfg.rms_eps);
+        current = m_emit.add_op("GGML_OP_ADD", p + "ffn_residual", {current, ffn});
+        if (m_emit.has_weight(p + "layer_output_scale.weight")) {
+            m_emit.add_weight(p + "layer_output_scale.weight");
+            current = m_emit.add_op("GGML_OP_MUL", p + "scaled_out", {current, p + "layer_output_scale.weight"});
+        }
+    }
+    current = blocks::rms_norm(m_emit, current, "output_norm.weight", "result_norm", m_cfg.rms_eps);
+    put("last_hidden_state", std::make_shared<v1::Select>(is_block, m_emit.value(current), zero));
+    m_emit.graph()->model_contract.sequence_outputs.push_back("last_hidden_state");
+    return "last_hidden_state";
+}
+
+// Detached DFlash-2 selector: edge_scores[t,i,j] = (predecessor[p_i] * (hidden[t] W)) . successor[c_j] + unary(c_j),
+// with predecessors from row t-1, or the block's anchor token on its first row.
+void DecoderBuilder::build_dflash2_markov_head() {
+    using namespace ov::op;
+    const auto& draft = *m_cfg.dflash2;
+    OPENVINO_ASSERT(!draft.selector_softcap_after_correction || m_cfg.final_logit_soft_cap <= 0.f,
+                    "[GGUF] DFlash-2 soft cap after the Markov correction is not supported");
+    for (const auto* name : {"selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight"})
+        m_emit.add_weight(name);
+    const auto& successor = m_emit.value("selector_successor.weight");
+    const auto vocab = successor.get_partial_shape()[0].get_length();
+    const auto parameter = [&](const std::string& name, ov::element::Type type, const ov::PartialShape& shape) {
+        auto node = std::make_shared<v0::Parameter>(type, shape);
+        node->set_friendly_name(name);
+        node->output(0).set_names({name});
+        m_emit.add_extra_input_node(name, node);
+        return node;
+    };
+    auto logits = parameter("draft_logits", f32, {-1, vocab});
+    auto hidden = parameter("draft_hidden_states", f32, {-1, m_cfg.n_embd});
+    auto anchors = parameter("anchor_token_ids", i64, {-1});
+    auto begins = parameter("subsequence_begins", i64, {-1});
+
+    const auto axis0 = scalar_index(0);
+    auto top_k = std::make_shared<v11::TopK>(logits,
+                                             v0::Constant::create(i64, {}, {draft.selector_top_k}),
+                                             -1,
+                                             v11::TopK::Mode::MAX,
+                                             v11::TopK::SortType::SORT_VALUES,
+                                             i64);
+    ov::Output<ov::Node> unary = top_k->output(0);
+    if (m_cfg.logit_scale != 1.f)
+        unary = std::make_shared<v1::Multiply>(unary, v0::Constant::create(f32, {}, {m_cfg.logit_scale}));
+    if (m_cfg.final_logit_soft_cap > 0.f) {
+        const auto cap = m_cfg.final_logit_soft_cap;
+        unary = std::make_shared<v1::Multiply>(
+            std::make_shared<v0::Tanh>(
+                std::make_shared<v1::Multiply>(unary, v0::Constant::create(f32, {}, {1.f / cap}))),
+            v0::Constant::create(f32, {}, {cap}));
+    }
+    const auto candidates = top_k->output(1);
+
+    auto rows = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(logits), ints({0}), axis0);
+    auto block_begins = std::make_shared<v8::Slice>(begins, ints({0}), ints({-1}), ints({1}), ints({0}));
+    const auto one = scalar_index(1);
+    auto zeros = std::make_shared<v3::Broadcast>(axis0, rows);
+    auto ones = std::make_shared<v3::Broadcast>(one, std::make_shared<v3::ShapeOf>(block_begins));
+    auto is_begin = std::make_shared<v12::ScatterElementsUpdate>(zeros, block_begins, ones, axis0);
+    auto block_index = std::make_shared<v1::Subtract>(std::make_shared<v0::CumSum>(is_begin, axis0), one);
+    auto row_anchor =
+        std::make_shared<v0::Unsqueeze>(std::make_shared<v8::Gather>(anchors, block_index, axis0), ints({1}));
+    auto previous = std::make_shared<v0::Concat>(
+        ov::OutputVector{std::make_shared<v8::Slice>(candidates, ints({0}), ints({1}), ints({1}), ints({0})),
+                         std::make_shared<v8::Slice>(candidates, ints({0}), ints({-1}), ints({1}), ints({0}))},
+        0);
+    auto first_row = std::make_shared<v0::Unsqueeze>(std::make_shared<v1::Equal>(is_begin, one), ints({1}));
+    auto predecessors = std::make_shared<v1::Select>(first_row, row_anchor, previous);
+
+    auto gate = std::make_shared<v0::MatMul>(hidden, m_emit.value("selector_hidden.weight"), false, true);
+    auto gated = std::make_shared<v1::Multiply>(
+        std::make_shared<v8::Gather>(m_emit.value("selector_predecessor.weight"), predecessors, axis0),
+        std::make_shared<v0::Unsqueeze>(gate, ints({1})));
+    auto successors = std::make_shared<v8::Gather>(successor, candidates, axis0);
+    auto transitions = std::make_shared<v0::MatMul>(gated, successors, false, true);
+    auto scores = std::make_shared<v1::Add>(transitions, std::make_shared<v0::Unsqueeze>(unary, ints({1})));
+    (*m_emit.graph()->values)["edge_scores"] = scores->output(0);
+    (*m_emit.graph()->values)["candidate_ids"] = candidates;
+    auto& graph = *m_emit.graph();
+    graph.model_output_names.push_back("edge_scores");
+    graph.model_output_names.push_back("candidate_ids");
+    graph.model_contract.component_groups.try_emplace(
+        "markov_head",
+        ModelComponentGroup{"markov_head", {{"markov_head", {{"edge_scores", "candidate_ids"}, ""}}}});
+    auto& info = graph.model_rt_info["dflash"].as<ov::AnyMap>();
+    info["top_k"] = std::to_string(draft.selector_top_k);
+    info["vocab_size"] = std::to_string(vocab);
+    const auto exact = [](float value) {
+        std::ostringstream stream;
+        stream << std::setprecision(std::numeric_limits<float>::max_digits10) << value;
+        return stream.str();
+    };
+    info["output_multiplier"] = exact(m_cfg.logit_scale);
+    info["final_logit_softcapping"] = exact(m_cfg.final_logit_soft_cap);
 }
 
 std::string DecoderBuilder::build_eagle3(const std::string& embeddings) {

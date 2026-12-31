@@ -83,11 +83,28 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
                             "[GGUF] unsupported DFlash auxiliary metadata '",
                             name,
                             "'; only the base DFlash architecture is supported");
-        for (const auto* suffix : {"conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"})
-            OPENVINO_ASSERT(integer(m, key(suffix), 0) == 0,
-                            "[GGUF] unsupported DFlash auxiliary metadata '",
-                            key(suffix),
-                            "'; only the base DFlash architecture is supported");
+        auto& draft = p.draft;
+        draft.block_size = integer(m, key("block_size"), draft.block_size);
+        draft.conv_kernel_size = integer(m, key("conv_kernel_size"), draft.conv_kernel_size);
+        draft.conv_group_size = integer(m, key("conv_group_size"), draft.conv_group_size);
+        draft.selector_rank = integer(m, key("selector_rank"), draft.selector_rank);
+        draft.selector_top_k = integer(m, key("selector_top_k"), draft.selector_top_k);
+        draft.selector_softcap_after_correction =
+            flag(m, key("selector_softcap_after_correction"), draft.selector_softcap_after_correction);
+        const bool dflash2 = draft.selector_rank > 0;
+        OPENVINO_ASSERT(dflash2 == (draft.selector_top_k > 0) && dflash2 == (draft.conv_kernel_size > 0) &&
+                            dflash2 == (draft.conv_group_size > 0) && (!dflash2 || draft.block_size > 1),
+                        "[GGUF] DFlash-2 requires block_size, conv_kernel_size, conv_group_size, selector_rank and "
+                        "selector_top_k together");
+        if (dflash2) {
+            // Context rows attend causally; each contiguous block run is bidirectional through
+            // token_type_ids, and the captured features are a per-row sequence input.
+            if (auto& genai = p.model_contract.genai) {
+                genai->causal_attention = true;
+                genai->attention_context_input.clear();
+            }
+            p.model_contract.sequence_inputs = {"hidden_states"};
+        }
     }
     auto& d = p.dimensions;
     d.layers = integer(m, key("block_count"), d.layers, d.layers == 0);

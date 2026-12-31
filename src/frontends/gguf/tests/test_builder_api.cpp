@@ -454,13 +454,26 @@ TEST(GGUFBuilderAPI, RejectsUnsupportedDFlashAuxiliaryTensors) {
     }
 }
 
+TEST(GGUFBuilderAPI, RejectsIncompleteDFlash2Metadata) {
+    for (const auto* name :
+         {"dflash.conv_kernel_size", "dflash.conv_group_size", "dflash.selector_rank", "dflash.selector_top_k"}) {
+        SCOPED_TRACE(name);
+        Environment env;
+        env.decoder();
+        env.architecture("dflash");
+        env.integer("dflash.block_size", 16);
+        env.integer(name, 1);
+        try {
+            (void)env.parameters();
+            FAIL() << "Expected incomplete DFlash-2 metadata";
+        } catch (const ov::Exception& error) {
+            EXPECT_NE(std::string(error.what()).find("DFlash-2 requires"), std::string::npos);
+        }
+    }
+}
+
 TEST(GGUFBuilderAPI, RejectsUnsupportedDFlashAuxiliaryMetadata) {
-    for (const auto* name : {"dflash.conv_kernel_size",
-                             "dflash.conv_group_size",
-                             "dflash.selector_rank",
-                             "dflash.selector_top_k",
-                             "lilicorr.hidden_size",
-                             "dflash.markov_rank"}) {
+    for (const auto* name : {"lilicorr.hidden_size", "dflash.markov_rank"}) {
         SCOPED_TRACE(name);
         Environment env;
         env.decoder();

@@ -18,6 +18,50 @@ namespace {
 
 using pass::AdaptMmprojToGenAI;
 
+// Moves each declared component of a decoder (stateless auxiliary graphs such as a draft's
+// candidate selector) into its own model and removes it from the decoder.
+ModelMap detach_decoder_components(const std::shared_ptr<ov::Model>& model) {
+    auto contract = read_model_contract(model);
+    ModelMap components;
+    if (contract.component_groups.empty())
+        return components;
+    const auto find_result = [](const std::shared_ptr<ov::Model>& source, const std::string& name) {
+        for (const auto& result : source->get_results())
+            if (result->get_friendly_name() == name || result->output(0).get_names().count(name) ||
+                result->input_value(0).get_names().count(name))
+                return result;
+        OPENVINO_THROW("[GGUF] missing decoder component output ", name);
+    };
+    std::vector<std::shared_ptr<ov::op::v0::Result>> component_results;
+    for (const auto& [group_name, group] : contract.component_groups) {
+        for (const auto& [component_name, component] : group.models) {
+            auto branch = model->clone();
+            ov::OutputVector results;
+            for (const auto& name : component.outputs) {
+                auto result = find_result(branch, name);
+                result->output(0).set_names({name});
+                results.push_back(result);
+                component_results.push_back(find_result(model, name));
+            }
+            auto extracted = std::make_shared<ov::Model>(results, group_name);
+            OPENVINO_ASSERT(extracted->get_sinks().empty() && extracted->get_variables().empty(),
+                            "[GGUF] decoder components must be stateless");
+            extracted->get_rt_info() = model->get_rt_info();
+            extracted->get_rt_info().erase("gguf_model_contract");
+            const bool single = group.models.size() == 1 && component_name == group.primary;
+            components.emplace(single ? group_name : group_name + "_" + component_name, extracted);
+        }
+    }
+    auto live = std::make_shared<std::unordered_set<const ov::Node*>>();
+    pass::SnapshotLiveParameters(live).run_on_model(model);
+    for (const auto& result : component_results)
+        model->remove_result(result);
+    pass::PruneParametersOrphanedSince(live).run_on_model(model);
+    contract.component_groups.clear();
+    write_model_contract(model, contract);
+    return components;
+}
+
 ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdaptOptions& options) {
     if (model->has_rt_info("gguf_mtp_components")) {
         const auto info = model->get_rt_info<ov::AnyMap>({"gguf_mtp_components"});
@@ -81,6 +125,7 @@ ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdapt
         model->get_rt_info().erase("gguf_mtp_draft_only");
         return {{"mtp_draft", adapt_decoder(model, options).at("language")}};
     }
+    auto components = detach_decoder_components(model);
     if (!find_parameter(model, "beam_idx")) {
         auto live = std::make_shared<std::unordered_set<const ov::Node*>>();
         pass::SnapshotLiveParameters(live).run_on_model(model);
@@ -99,6 +144,8 @@ ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdapt
         models.emplace("text_embeddings_per_layer", per_layer);
     if (const auto& ngram = adapter.get_ngram_embedding_model())
         models.emplace("text_embeddings_ngram", ngram);
+    for (auto& [name, component] : components)
+        OPENVINO_ASSERT(models.emplace(name, component).second, "[GGUF] duplicate GenAI model ", name);
     return models;
 }
 

@@ -78,10 +78,15 @@ int main(int argc, char** argv) {
 #if __has_include("clip.h")
     std::vector<float> output(size_t(clip_n_output_tokens(context, &input)) * clip_n_mmproj_embd(context));
 #else
-    std::vector<float> output(size_t(model->n_output_tokens(&input)) * model->n_mmproj_embd());
+    // GGUF_ORACLE_VIDEO encodes the two inputs as one video frame pair.
+    const bool video = std::getenv("GGUF_ORACLE_VIDEO") != nullptr;
+    std::vector<float> output(size_t(model->n_output_tokens(&input, video)) * model->n_mmproj_embd());
 #endif
     clip_image_f32_batch batch;
     batch.is_audio = audio;
+#if !__has_include("clip.h")
+    batch.is_video = video;
+#endif
     batch.entries.push_back(input);
     if (argc == 8) {
         std::ifstream second(argv[7], std::ios::binary);

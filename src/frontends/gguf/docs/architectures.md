@@ -97,10 +97,15 @@ also lets the llama.cpp adapter supply resolved facts. Architecture names are di
 An explicit `batchable_recurrent` value overrides structural inference; leave it unset to infer
 batching from generic operation capabilities. All three states survive IR serialization.
 `sequence_outputs` names auxiliary decoder outputs that `AdaptToGenAI` reshapes to
-`[B,T,D]`. `sequence_inputs` names auxiliary rank-3 `[B,T,D]` parameters that it
-preserves, such as a NextN draft's target hidden states.
+`[B,T,D]`; a decoder whose first output is one of them returns hidden states only and has no
+`logits`. `sequence_inputs` names auxiliary rank-3 `[B,T,D]` parameters that it
+preserves, such as a NextN draft's target hidden states. A decoder parameter named
+`inp_token_types` (`[1,1,1,T]` like `inp_tokens`) is fed from `token_type_ids`.
 `component_groups` declares named groups of independently selectable models,
 the primary model of each group, its output names and its recurrent-state prefix.
+In a decoder, each group is a stateless graph that `adapt_to_genai()` moves out of the
+language model and returns under the group name (`<group>_<component>` for groups with
+several components), with the parameters its outputs read and the decoder's rt_info.
 The contracts survive IR serialization; adaptation consumes them without family-name checks.
 `supports_genai_adaptation` lets a builder reject the standard decoder interface
 when its graph requires a different inference protocol. An unset value defers to

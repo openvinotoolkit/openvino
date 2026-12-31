@@ -170,6 +170,13 @@ normalization and before any output-head Hadamard transform. The draft also take
 `t+1`. In the embeddings modes the draft takes the same text embeddings as the target, so
 `text_embeddings` serves both. A file without NextN blocks still converts as a target that
 exports hidden states, for a draft supplied from another file.
+
+`adapt_to_genai()` also records every decoder layer output of a generative decoder in the
+language model's `hidden_states_decoder_layers` rt_info as
+`{"layers": {"<layer>": {"producer": "<friendly name>", "output_index": 0}}}`. Layer indices count
+from zero; each producer is the residual stream after that layer, `[B,T,D]` or `[B,1,T,D]`, and
+keeps its friendly name unless it is not unique. Draft models such as DFlash use these locators to
+capture target features without changing the target graph.
 MTP conversion requires a native GGUF file and cannot be combined with `GenAIExtension`;
 use `adapt_to_genai()` for GenAI-compatible models. Registered transformations must comply
 with the chosen adaptation's input/output contract. On CPU, distinct output names for multiple

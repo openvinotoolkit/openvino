@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -67,6 +68,7 @@
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/topk_base.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
@@ -696,6 +698,284 @@ void register_deferred_decoder(ov::frontend::gguf::FrontEnd& frontend, const std
     using namespace ov::frontend::gguf;
     if (family == "qwen3next" || family == "qwen3next-legacy")
         frontend.add_extension(std::make_shared<ArchitectureExtension>("qwen3next", RopeMode::Neox));
+}
+
+// GenAI resolves draft-model target features through these locators: unique, live [B,T,D] or
+// [B,1,T,D] producers with a static hidden width that survive an IR round trip.
+class GGUFDecoderLayerOutputs : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(GGUFDecoderLayerOutputs, AdaptationPublishesHiddenStateLocators) {
+    using namespace ov::frontend::gguf;
+    const auto arrays =
+        cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + std::string(GetParam()) + ".npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    FrontEnd frontend;
+    const auto converted = frontend.convert(frontend.load(temporary.path));
+    auto loaded = get_gguf_data(temporary.path);
+    detail::MetadataStore store{std::get<0>(loaded)};
+    const auto layers = size_t(
+        GgufMetadata(store).get_int(*GgufMetadata(store).get_str("general.architecture") + ".block_count").value_or(0));
+    ASSERT_GT(layers, 0u);
+    auto language = adapt_to_genai(converted).at("language");
+    const auto check = [&](const std::shared_ptr<ov::Model>& model) {
+        ASSERT_TRUE(model->has_rt_info("hidden_states_decoder_layers"));
+        const auto annotation =
+            nlohmann::json::parse(model->get_rt_info<std::string>("hidden_states_decoder_layers")).at("layers");
+        ASSERT_EQ(annotation.size(), layers);
+        const auto ops = model->get_ordered_ops();
+        for (size_t layer = 0; layer < layers; ++layer) {
+            const auto& locator = annotation.at(std::to_string(layer));
+            const auto producer = locator.at("producer").get<std::string>();
+            EXPECT_EQ(locator.at("output_index").get<size_t>(), 0u);
+            const auto matches = std::count_if(ops.begin(), ops.end(), [&](const auto& node) {
+                return node->get_friendly_name() == producer;
+            });
+            ASSERT_EQ(matches, 1) << producer;
+            const auto node = *std::find_if(ops.begin(), ops.end(), [&](const auto& candidate) {
+                return candidate->get_friendly_name() == producer;
+            });
+            const auto shape = node->get_output_partial_shape(0);
+            ASSERT_TRUE(shape.rank().is_static()) << producer;
+            const auto rank = shape.rank().get_length();
+            ASSERT_TRUE(rank == 3 || (rank == 4 && shape[1] == 1)) << producer << " " << shape;
+            EXPECT_TRUE(shape[rank - 1].is_static()) << producer;
+        }
+    };
+    check(language);
+    for (const auto& node : language->get_ops())
+        EXPECT_FALSE(node->get_rt_info().count(decoder_layer_output_key())) << node->get_friendly_name();
+    const auto path = temporary.path + ".xml";
+    ov::serialize(language, path, temporary.path + ".bin");
+    check(ov::Core{}.read_model(path));
+    std::filesystem::remove(path);
+    std::filesystem::remove(temporary.path + ".bin");
+}
+
+INSTANTIATE_TEST_SUITE_P(Architectures,
+                         GGUFDecoderLayerOutputs,
+                         ::testing::Values("muse-glimmer", "llama", "jais2", "minicpm"));
+
+// DFlash-2 against llama.cpp: context rows inject the target features, then one block
+// [anchor, mask...] runs bidirectionally after them. The backbone's block rows, projected by the
+// fixture's lm_head, give the block logits; the detached Markov head scores the candidate rows.
+TEST(GGUFDFlash2, BackboneAndMarkovHeadMatchLlamaCPU) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/dflash2.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto& features = ov_gguf_test::npz_array(arrays, "features");
+    const auto& expected_logits = ov_gguf_test::npz_array(arrays, "logits");
+    const auto& lattice = ov_gguf_test::npz_array(arrays, "lattice");
+    const auto* tokens = ov_gguf_test::npz_array(arrays, "tokens").data<int64_t>();
+    const size_t context = size_t(ov_gguf_test::npz_array(arrays, "context").data<int64_t>()[0]);
+    const size_t block = expected_logits.shape[0], vocab = expected_logits.shape[1], width = lattice.shape[1];
+    const size_t feature_width = features.shape[1], rows = context + block;
+
+    FrontEnd frontend;
+    auto models = adapt_to_genai(frontend.convert(frontend.load(temporary.path)),
+                                 {pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS});
+    ASSERT_TRUE(models.count("language") && models.count("markov_head"));
+    const auto backbone = models.at("language");
+    const auto head = models.at("markov_head");
+    ASSERT_EQ(backbone->outputs().size(), 1);
+    EXPECT_EQ(backbone->output(0).get_any_name(), "last_hidden_state");
+    const auto hidden_input = backbone->input("hidden_states");
+    EXPECT_EQ(hidden_input.get_partial_shape(), (ov::PartialShape{-1, -1, int64_t(feature_width)}));
+    const auto fc_inputs = hidden_input.get_node()->output(0).get_target_inputs();
+    ASSERT_EQ(fc_inputs.size(), 1);
+    EXPECT_TRUE(ov::is_type<ov::op::v0::MatMul>(fc_inputs.begin()->get_node()));
+    EXPECT_EQ(fc_inputs.begin()->get_index(), 0);
+    const auto info = backbone->get_rt_info<ov::AnyMap>("dflash");
+    EXPECT_EQ(info.at("version").as<std::string>(), "2");
+    EXPECT_EQ(info.at("target_layer_ids").as<std::string>(), "1,2,3");
+    EXPECT_EQ(info.at("block_size").as<std::string>(), std::to_string(block));
+    EXPECT_EQ(info.at("candidate_position_offset").as<std::string>(), "1");
+    EXPECT_EQ(info.at("markov_head_type").as<std::string>(), "dflash2");
+    EXPECT_EQ(head->get_rt_info<std::string>({"dflash", "vocab_size"}), std::to_string(vocab));
+    EXPECT_TRUE(head->get_variables().empty());
+    EXPECT_EQ(head->inputs().size(), 4);
+    size_t top_ks = 0;
+    for (const auto& node : head->get_ops())
+        top_ks += ov::is_type<ov::op::util::TopKBase>(node);
+    EXPECT_EQ(top_ks, 1);
+
+    auto loaded = get_gguf_data(temporary.path);
+    const auto& weights = std::get<1>(loaded);
+    const auto* embedding = weights.at("token_embd.weight").data.data<const float>();
+    const auto* lm_head = weights.at("output.weight").data.data<const float>();
+    ov::Core core;
+    const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
+        return core
+            .compile_model(model,
+                           "CPU",
+                           ov::hint::inference_precision(ov::element::f32),
+                           ov::hint::dynamic_quantization_group_size(0),
+                           ov::hint::kv_cache_precision(ov::element::f32))
+            .create_infer_request();
+    };
+    auto request = compile(backbone);
+    ov::Tensor embeds(ov::element::f32, {1, rows, width}), hidden(ov::element::f32, {1, rows, feature_width});
+    ov::Tensor types(ov::element::i64, {1, rows}), mask(ov::element::i64, {1, rows}),
+        positions(ov::element::i64, {1, rows});
+    std::fill_n(embeds.data<float>(), embeds.get_size(), 0.f);
+    std::fill_n(hidden.data<float>(), hidden.get_size(), 0.f);
+    std::copy_n(features.data<float>(), context * feature_width, hidden.data<float>());
+    for (size_t row = 0; row < rows; ++row) {
+        types.data<int64_t>()[row] = row >= context;
+        mask.data<int64_t>()[row] = 1;
+        positions.data<int64_t>()[row] = int64_t(row);
+        if (row >= context)
+            std::copy_n(embedding + tokens[row - context] * width, width, embeds.data<float>() + row * width);
+    }
+    request.set_tensor("inputs_embeds", embeds);
+    request.set_tensor("hidden_states", hidden);
+    request.set_tensor("token_type_ids", types);
+    request.set_tensor("attention_mask", mask);
+    request.set_tensor("position_ids", positions);
+    ov::Tensor beam(ov::element::i32, {1});
+    beam.data<int32_t>()[0] = 0;
+    request.set_tensor("beam_idx", beam);
+    request.infer();
+    const auto states = request.get_tensor("last_hidden_state");
+    ASSERT_EQ(states.get_shape(), (ov::Shape{1, rows, width}));
+    const auto* state = states.data<const float>();
+    for (size_t value = 0; value < context * width; ++value)
+        ASSERT_EQ(state[value], 0.f);
+    std::vector<float> logits(block * vocab);
+    for (size_t row = 0; row < block; ++row)
+        for (size_t token = 0; token < vocab; ++token)
+            logits[row * vocab + token] = std::inner_product(state + (context + row) * width,
+                                                             state + (context + row + 1) * width,
+                                                             lm_head + token * width,
+                                                             0.f);
+    ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(logits.data(), expected_logits.data<float>(), logits.size()),
+                                    1e-5);
+
+#if !defined(OPENVINO_ARCH_ARM64)
+    {
+        // Continuous batching runs the backbone with PagedAttention on flattened rows.
+        auto paged = backbone->clone();
+        ASSERT_TRUE(ov::pass::SDPAToPagedAttention(false, false, false).run_on_model(paged));
+        auto compiled = core.compile_model(paged,
+                                           "CPU",
+                                           ov::hint::inference_precision(ov::element::f32),
+                                           ov::hint::kv_cache_precision(ov::element::f32),
+                                           ov::hint::dynamic_quantization_group_size(0));
+        auto paged_request = compiled.create_infer_request();
+        for (const auto& input : compiled.inputs()) {
+            const auto name = input.get_any_name();
+            if (name.rfind("key_cache.", 0) != 0 && name.rfind("value_cache.", 0) != 0)
+                continue;
+            auto shape = input.get_partial_shape();
+            shape[0] = 1;
+            ov::Tensor cache(input.get_element_type(), shape.to_shape());
+            std::memset(cache.data(), 0, cache.get_byte_size());
+            paged_request.set_tensor(name, cache);
+        }
+        const auto rows_i32 = static_cast<int32_t>(rows);
+        const auto indices = [&](const std::string& name, ov::Shape shape, std::vector<int32_t> values) {
+            ov::Tensor tensor(ov::element::i32, shape);
+            std::copy(values.begin(), values.end(), tensor.data<int32_t>());
+            paged_request.set_tensor(name, tensor);
+        };
+        indices("block_indices", {1}, {0});
+        indices("block_indices_begins", {2}, {0, 1});
+        indices("past_lens", {1}, {0});
+        indices("subsequence_begins", {2}, {0, rows_i32});
+        indices("max_context_len", {}, {rows_i32});
+        const auto view = [](ov::Tensor& tensor, const ov::Shape& shape) {
+            return ov::Tensor(tensor.get_element_type(), shape, tensor.data());
+        };
+        paged_request.set_tensor("inputs_embeds", view(embeds, {rows, width}));
+        paged_request.set_tensor("hidden_states", view(hidden, {rows, 1, feature_width}));
+        paged_request.set_tensor("token_type_ids", view(types, {rows, 1}));
+        paged_request.set_tensor("position_ids", view(positions, {rows}));
+        paged_request.infer();
+        const auto paged_states = paged_request.get_tensor("last_hidden_state");
+        ASSERT_EQ(paged_states.get_size(), rows * width);
+        ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(paged_states.data<const float>() + context * width,
+                                                           state + context * width,
+                                                           block * width),
+                                        1e-6);
+    }
+#endif
+
+    // GenAI scores the candidate rows, which follow the anchor row of the block.
+    const size_t candidates = block - 1;
+    auto scorer = compile(head);
+    ov::Tensor draft_logits(ov::element::f32, {candidates, vocab}), draft_hidden(ov::element::f32, {candidates, width});
+    std::copy_n(expected_logits.data<float>() + vocab, candidates * vocab, draft_logits.data<float>());
+    std::copy_n(state + (context + 1) * width, candidates * width, draft_hidden.data<float>());
+    ov::Tensor anchors(ov::element::i64, {1}), begins(ov::element::i64, {2});
+    anchors.data<int64_t>()[0] = tokens[0];
+    begins.data<int64_t>()[0] = 0;
+    begins.data<int64_t>()[1] = int64_t(candidates);
+    scorer.set_tensor("draft_logits", draft_logits);
+    scorer.set_tensor("draft_hidden_states", draft_hidden);
+    scorer.set_tensor("anchor_token_ids", anchors);
+    scorer.set_tensor("subsequence_begins", begins);
+    scorer.infer();
+    const auto ids = scorer.get_tensor("candidate_ids");
+    const auto scores = scorer.get_tensor("edge_scores");
+    const size_t top_k = ids.get_shape()[1];
+    ASSERT_EQ(scores.get_shape(), (ov::Shape{candidates, top_k, top_k}));
+    // llama.cpp packs row r of the block as [top-k ids, scores[predecessor][successor]], unsorted.
+    const auto oracle_row = [&](size_t row) {
+        return lattice.data<float>() + row * width;
+    };
+    const auto oracle_index = [&](size_t row, int64_t token) {
+        const auto* row_ids = oracle_row(row);
+        const auto found = std::find(row_ids, row_ids + top_k, float(token));
+        EXPECT_NE(found, row_ids + top_k) << "row " << row << " token " << token;
+        return size_t(found - row_ids);
+    };
+    // The gate reads the backbone's hidden states, so compare the scores as a whole.
+    std::vector<float> expected_scores(scores.get_size());
+    for (size_t row = 0; row < candidates; ++row) {
+        for (size_t successor = 0; successor < top_k; ++successor) {
+            const auto token = ids.data<int64_t>()[row * top_k + successor];
+            const size_t oracle_successor = oracle_index(row + 1, token);
+            for (size_t predecessor = 0; predecessor < top_k; ++predecessor) {
+                const size_t oracle_predecessor =
+                    row == 0 ? 0 : oracle_index(row, ids.data<int64_t>()[(row - 1) * top_k + predecessor]);
+                expected_scores[(row * top_k + predecessor) * top_k + successor] =
+                    oracle_row(row + 1)[top_k + oracle_predecessor * top_k + oracle_successor];
+            }
+        }
+    }
+    ov_gguf_test::expect_nmse_below(
+        ov_gguf_test::nmse(scores.data<const float>(), expected_scores.data(), expected_scores.size()),
+        1e-5);
+
+    // Two packed copies of the block: the second block's first row reads its own anchor, not the
+    // candidates of the row before it, so both copies score alike.
+    ov::Tensor packed_logits(ov::element::f32, {2 * candidates, vocab});
+    ov::Tensor packed_hidden(ov::element::f32, {2 * candidates, width});
+    for (size_t copy = 0; copy < 2; ++copy) {
+        std::copy_n(draft_logits.data<float>(),
+                    candidates * vocab,
+                    packed_logits.data<float>() + copy * candidates * vocab);
+        std::copy_n(draft_hidden.data<float>(),
+                    candidates * width,
+                    packed_hidden.data<float>() + copy * candidates * width);
+    }
+    ov::Tensor packed_anchors(ov::element::i64, {2}), packed_begins(ov::element::i64, {3});
+    packed_anchors.data<int64_t>()[0] = packed_anchors.data<int64_t>()[1] = tokens[0];
+    packed_begins.data<int64_t>()[0] = 0;
+    packed_begins.data<int64_t>()[1] = int64_t(candidates);
+    packed_begins.data<int64_t>()[2] = int64_t(2 * candidates);
+    scorer.set_tensor("draft_logits", packed_logits);
+    scorer.set_tensor("draft_hidden_states", packed_hidden);
+    scorer.set_tensor("anchor_token_ids", packed_anchors);
+    scorer.set_tensor("subsequence_begins", packed_begins);
+    scorer.infer();
+    const auto packed_scores = scorer.get_tensor("edge_scores");
+    ASSERT_EQ(packed_scores.get_size(), 2 * expected_scores.size());
+    for (size_t copy = 0; copy < 2; ++copy)
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(packed_scores.data<const float>() + copy * expected_scores.size(),
+                               expected_scores.data(),
+                               expected_scores.size()),
+            1e-5);
 }
 
 class GGUFDraftAdaptation : public ::testing::TestWithParam<const char*> {};
