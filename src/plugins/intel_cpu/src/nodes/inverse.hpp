@@ -9,6 +9,7 @@
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <string>
 
+#include "cpu_parallel.hpp"
 #include "graph_context.h"
 #include "node.h"
 #include "openvino/core/node.hpp"
@@ -55,12 +56,14 @@ private:
     void inverse();
 
     void lu_decomposition(const float* data,
-                          std::vector<float>& L,
-                          std::vector<float>& U,
+                          std::vector<float>& LU,
                           std::vector<size_t>& P,
-                          size_t b) const;
+                          const CpuParallel* cpu_parallel) const;
 
-    void lu_solve(float* output, std::vector<float>& L, std::vector<float>& U, std::vector<size_t>& P, size_t b) const;
+    void lu_solve(float* output,
+                  const std::vector<float>& LU,
+                  const std::vector<size_t>& P,
+                  const CpuParallel* cpu_parallel) const;
 };
 
 }  // namespace ov::intel_cpu::node
