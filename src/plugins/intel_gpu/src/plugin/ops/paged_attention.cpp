@@ -20,9 +20,11 @@ using PagedAttentionExtension = ov::op::PagedAttentionExtension;
 namespace ov::intel_gpu {
 
 static void CreatePagedAttentionExtensionOp(ProgramBuilder& p, const std::shared_ptr<ov::op::PagedAttentionExtension>& op) {
-    validate_inputs_count(op, {28});
+    validate_inputs_count(op, {28, 29});
     auto inputs = p.GetInputInfo(op);
     auto prim = cldnn::paged_attention(layer_type_name_ID(op), inputs);
+    prim.has_chunk_table = op->has_kv_chunk_table();
+    prim.kv_cache_layer_index = op->get_kv_cache_layer_index();
 
     const auto& rt_info = op->get_rt_info();
     const auto* const k_head_size_id = "k_head_size";
@@ -30,6 +32,14 @@ static void CreatePagedAttentionExtensionOp(ProgramBuilder& p, const std::shared
     const auto* const num_k_heads_id = "num_k_heads";
     const auto has_rt_params =
         rt_info.find(k_head_size_id) != rt_info.end() && rt_info.find(v_head_size_id) != rt_info.end() && rt_info.find(num_k_heads_id) != rt_info.end();
+
+    if (prim.has_chunk_table) {
+        // The table is dynamically-shaped ([-1]) and grows in place of nothing: its content (chunk count, granule
+        // directory, per-layer chunk pointers) is read by the kernels at run time, never baked into the JIT.
+        const auto table_ps = op->get_input_partial_shape(cldnn::paged_attention::PagedAttentionInputIdx::KV_CHUNK_TABLE);
+        OPENVINO_ASSERT(table_ps.rank().get_length() == 1, "[GPU] PagedAttentionExtension kv_chunk_table input must have rank 1");
+        OPENVINO_ASSERT(prim.kv_cache_layer_index >= 0, "[GPU] PagedAttentionExtension with kv_chunk_table requires kv_cache_layer_index");
+    }
 
     auto query_ps = op->get_input_partial_shape(0);
     auto key_cache_ps = op->get_input_partial_shape(3);

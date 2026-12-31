@@ -248,6 +248,9 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
     }
 
     const auto desc = params.typed_desc<paged_attention>();
+    // pa_small_q_opt.cl addresses key_cache/value_cache as flat buffers.
+    if (desc->is_chunked())
+        return false;
     const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
     if (kv_group_size > gqa_multi_tokens_rows_per_sg) {
         return false;
@@ -635,6 +638,8 @@ public:
             jit.make("HAS_ROTATED_BLOCKS", 1);
         }
 
+        jit.make("HAS_CHUNK_TABLE", desc->has_chunk_table ? 1 : 0);
+
         jit.add(make_type_jit_constants("SOFTMAX_ACCUMULATOR", softmax_accumulator_type));
         return jit;
     }
@@ -724,6 +729,11 @@ public:
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});         // block_indices
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});  // block_indices_begins
 
+        if (desc->has_chunk_table) {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KV_CHUNK_TABLE});  // kv_chunk_table
+            args.push_back({ArgumentDescriptor::Types::SCALAR, 0});                                      // kv_layer_idx (must follow the table)
+        }
+
         if (has_scale_input) {
             args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});  // scale
         }
@@ -748,6 +758,13 @@ public:
             auto& wgs = kd.params.workGroups;
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
+
+            if (desc->has_chunk_table) {
+                auto& scalars = kd.params.scalars;
+                scalars.resize(1);
+                scalars[0].t = ScalarDescriptor::Types::UINT32;
+                scalars[0].v.u32 = static_cast<uint32_t>(desc->kv_cache_layer_index);
+            }
 
             const size_t total_tokens = params.input_layouts[0].get_partial_shape()[0].get_length();
             const size_t heads_num = desc->heads_num;
@@ -782,6 +799,13 @@ public:
             auto& wgs = kd.params.workGroups;
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
+
+            if (desc->has_chunk_table) {
+                auto& scalars = kd.params.scalars;
+                scalars.resize(1);
+                scalars[0].t = ScalarDescriptor::Types::UINT32;
+                scalars[0].v.u32 = static_cast<uint32_t>(desc->kv_cache_layer_index);
+            }
 
             const size_t total_tokens = params.input_layouts[0].get_partial_shape()[0].get_length();
             const size_t heads_num = desc->heads_num;
@@ -931,6 +955,11 @@ public:
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});  // block_indices_begins
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});    // subsequence_begins
 
+        if (desc->has_chunk_table) {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KV_CHUNK_TABLE});  // kv_chunk_table
+            args.push_back({ArgumentDescriptor::Types::SCALAR, 0});                                      // kv_layer_idx (must follow the table)
+        }
+
         if (has_scale_input) {
             args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});  // scale
         }
@@ -961,6 +990,14 @@ public:
             auto& wgs = kd.params.workGroups;
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
+
+            if (desc->has_chunk_table) {
+                auto& scalars = kd.params.scalars;
+                scalars.resize(1);
+                scalars[0].t = ScalarDescriptor::Types::UINT32;
+                scalars[0].v.u32 = static_cast<uint32_t>(desc->kv_cache_layer_index);
+            }
+
             const size_t total_tokens = params.input_layouts[0].get_partial_shape()[0].get_length();
             const size_t heads_num = desc->heads_num;
             const size_t v_head_size = desc->v_head_size;
@@ -1030,6 +1067,14 @@ public:
             auto& wgs = kd.params.workGroups;
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
+
+            if (desc->has_chunk_table) {
+                auto& scalars = kd.params.scalars;
+                scalars.resize(1);
+                scalars[0].t = ScalarDescriptor::Types::UINT32;
+                scalars[0].v.u32 = static_cast<uint32_t>(desc->kv_cache_layer_index);
+            }
+
             const size_t total_tokens = params.input_layouts[0].get_partial_shape()[0].get_length();
             const size_t v_head_size = desc->v_head_size;
             const auto kv_cache_dt = params.get_program().get_config().get_kv_cache_precision();
@@ -1373,6 +1418,7 @@ protected:
         // workgroup there would be pure overhead.
         const bool separate_v_wg_prefill = is_kv_compressed && is_key_by_channel;
         jit.make("HAS_SEPARATE_V_WG_PREFILL", separate_v_wg_prefill ? 1 : 0);
+        jit.make("HAS_CHUNK_TABLE", desc->has_chunk_table ? 1 : 0);
 
         return jit;
     }
@@ -1396,6 +1442,12 @@ protected:
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY_CACHE});    // key_cache
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE_CACHE});  // value_cache
 
+        const auto desc = params.typed_desc<paged_attention>();
+        if (desc->has_chunk_table) {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KV_CHUNK_TABLE});  // kv_chunk_table
+            args.push_back({ArgumentDescriptor::Types::SCALAR, 1});                                      // kv_layer_idx (must follow the table)
+        }
+
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
@@ -1409,9 +1461,14 @@ protected:
             assert(!params.is_dynamic());
             auto& wgs = kd.params.workGroups;
             auto& scalars = kd.params.scalars;
-            scalars.resize(1);
 
             const auto desc = params.typed_desc<paged_attention>();
+            scalars.resize(desc->has_chunk_table ? 2 : 1);
+            if (desc->has_chunk_table) {
+                scalars[1].t = ScalarDescriptor::Types::UINT32;
+                scalars[1].v.u32 = static_cast<uint32_t>(desc->kv_cache_layer_index);
+            }
+
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
 
             const auto is_prefill = rtp->stage == PagedAttentionStage::PREFILL || rtp->stage == PagedAttentionStage::MIXED;

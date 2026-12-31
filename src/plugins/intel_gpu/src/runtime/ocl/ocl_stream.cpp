@@ -3,22 +3,21 @@
 //
 
 #include "ocl_stream.hpp"
+#include "CL/cl.h"
+#include "intel_gpu/runtime/stream.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/runtime/kv_chunk_table.hpp"
+#include "ocl_event.hpp"
+#include "ocl_user_event.hpp"
+#include "ocl_command_queues_builder.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "ocl_kernel.hpp"
+#include "ocl_common.hpp"
+#include "ocl_memory.hpp"
 
 #include <cassert>
 #include <memory>
-#include <string>
-#include <cstdio>
-#include <vector>
-
-#include "CL/cl.h"
-#include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/runtime/stream.hpp"
-#include "ocl_command_queues_builder.hpp"
-#include "ocl_common.hpp"
-#include "ocl_event.hpp"
-#include "ocl_kernel.hpp"
-#include "ocl_memory.hpp"
-#include "ocl_user_event.hpp"
+#include <algorithm>
 
 // NOTE: Due to buggy scope transition of warnings we need to disable warning in place of use/instantation
 //       of some types (even though we already disabled them in scope of definition of these types).
@@ -266,7 +265,68 @@ void ocl_stream::set_arguments(kernel& kernel, const kernel_arguments_desc& args
     try {
         GPU_DEBUG_TRACE_DETAIL << "Set arguments for primitive: " << args_desc.layerID << " (" << kernel.get_id() << " = " << kern.get() << ")\n";
         set_arguments_impl(kern, args_desc.arguments, args);
-    } catch (const cl::Error& err) {
+
+        // The global KV chunk table (PagedAttentionExtension input 28) holds USM device pointers that the kernels
+        // dereference indirectly (loaded from a regular argument buffer, not passed as direct kernel arguments),
+        // which the driver cannot discover through normal argument analysis. They must be registered through
+        // CL_KERNEL_EXEC_INFO_USM_PTRS_INTEL, otherwise the first dispatch faults with CL_OUT_OF_RESOURCES.
+        // Only this layer's K/V chunk pointers are registered (the layer index travels as the SCALAR argument that
+        // directly follows the table INPUT argument). The set only changes when a chunk is appended or released, so
+        // it is compared against what was last registered for this kernel and the driver call is skipped otherwise.
+        // NOTE: several different kernels share the primitive's layerID and each binds its own subset of the inputs,
+        // so the table is matched by its declared input index, never by position.
+        const bool is_paged_attention = args_desc.layerID.find("pagedattentionextension") != std::string::npos;
+        if (is_paged_attention) {
+            using InputIdx = cldnn::paged_attention::PagedAttentionInputIdx;
+            namespace kv_chunk_table = ov::intel_gpu::kv_chunk_table;
+            const auto& arguments = args_desc.arguments;
+            for (size_t arg_pos = 0; arg_pos < arguments.size(); ++arg_pos) {
+                if (arguments[arg_pos].t != argument_desc::Types::INPUT ||
+                    arguments[arg_pos].index != static_cast<uint32_t>(InputIdx::KV_CHUNK_TABLE)) {
+                    continue;
+                }
+                const size_t table_index = static_cast<size_t>(InputIdx::KV_CHUNK_TABLE);
+                OPENVINO_ASSERT(table_index < args.inputs.size() && args.inputs[table_index] && args.scalars != nullptr &&
+                                    arg_pos + 1 < arguments.size() && arguments[arg_pos + 1].t == argument_desc::Types::SCALAR,
+                                "[GPU] A chunked PagedAttentionExtension dispatch needs the kv_chunk_table input followed by the layer index scalar");
+                const size_t layer = args.scalars->at(arguments[arg_pos + 1].index).v.u32;
+
+                mem_lock<uint64_t, mem_lock_type::read> lock(std::const_pointer_cast<memory>(args.inputs[table_index]), *this);
+                OPENVINO_ASSERT(lock.size() * sizeof(uint64_t) >= kv_chunk_table::kHeaderSlots * sizeof(uint64_t) && kv_chunk_table::is_valid(lock.data()),
+                                "[GPU] kv_chunk_table input is not initialized (missing header)");
+                const auto header = kv_chunk_table::read_header(lock.data());
+                OPENVINO_ASSERT(layer < header.num_layers && header.live_chunks <= header.max_chunks &&
+                                    lock.size() >= kv_chunk_table::total_slots(header.num_layers, header.max_chunks, header.max_granules),
+                                "[GPU] kv_chunk_table header is inconsistent with the PagedAttentionExtension layer ", layer);
+
+                std::vector<void*> ptrs;
+                ptrs.reserve(2 * header.live_chunks);
+                const size_t base = kv_chunk_table::layer_base_slot(header, layer);
+                for (uint32_t i = 0; i < header.live_chunks; ++i) {
+                    ptrs.push_back(reinterpret_cast<void*>(lock[base + i]));
+                }
+                for (uint32_t i = 0; i < header.live_chunks; ++i) {
+                    ptrs.push_back(reinterpret_cast<void*>(lock[base + header.max_chunks + i]));
+                }
+                if (!ptrs.empty()) {
+                    auto& last_registered = _last_registered_chunk_exec_info[kern.get()];
+                    if (last_registered != ptrs) {
+                        cl_int exec_info_err = clSetKernelExecInfo(kern.get(),
+                                                                    CL_KERNEL_EXEC_INFO_USM_PTRS_INTEL,
+                                                                    ptrs.size() * sizeof(void*),
+                                                                    ptrs.data());
+                        OPENVINO_ASSERT(exec_info_err == CL_SUCCESS,
+                                        "[GPU] Failed to set USM_PTRS_INTEL exec info for ",
+                                        ptrs.size(),
+                                        " chunk pointers, error code: ",
+                                        exec_info_err);
+                        last_registered = std::move(ptrs);
+                    }
+                }
+                break;
+            }
+        }
+    } catch (cl::Error const& err) {
         OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
     }
 }

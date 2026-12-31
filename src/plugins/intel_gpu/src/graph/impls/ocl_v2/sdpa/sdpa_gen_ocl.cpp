@@ -1962,6 +1962,8 @@ void add_shape_jit(JitConstants& jit, const jit_inputs& in) {
     jit.make("V_HEAD_SIZE", in.problem.v_head_size);
     jit.make("IS_PREFILL", in.is_prefill);
     jit.make("IS_PAGED_ATTENTION", in.is_pa ? 1 : 0);
+    // Global KV chunk table (kv_chunk_table.hpp): the cache inputs are chunk 0 and the kernel resolves the other chunks.
+    jit.make("HAS_CHUNK_TABLE", (in.is_pa && in.params.typed_desc<paged_attention>()->has_chunk_table && !in.is_prefill) ? 1 : 0);
     jit.make("KV_HEADS_NUM", in.config.kv_heads_num);
     jit.make("HEADS_NUM", in.config.heads_num);
     jit.make("KV_GROUP_SIZE", qkv_heads_num(in.params, 0) / qkv_heads_num(in.params, 1));
@@ -2443,6 +2445,11 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
             args.push_back({ArgumentDescriptor::Types::INPUT, 5});  // past_lens
             args.push_back({ArgumentDescriptor::Types::INPUT, 7});  // block_indices
             args.push_back({ArgumentDescriptor::Types::INPUT, 8});  // block_indices_begins
+            if (desc->has_chunk_table) {
+                // The table input must be directly followed by the layer-index scalar (USM pointer registration).
+                args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KV_CHUNK_TABLE});  // kv_chunk_table
+                args.push_back({ArgumentDescriptor::Types::SCALAR, 5});                                      // kv_layer_idx
+            }
         }
         if (!config.has_const_scale_val) {
             args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});  // scale
@@ -2519,7 +2526,7 @@ DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
         auto& wgs = kd.params.workGroups;
         auto& scalars = kd.params.scalars;
         scalars.clear();
-        scalars.reserve(4);
+        scalars.reserve(6);
 
         if (params.is_dynamic()) {
             return;
@@ -2589,6 +2596,11 @@ DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
         ScalarDescriptor s_part_keys{ScalarDescriptor::Types::INT32};
         s_part_keys.v.s32 = to_int32(s.part_keys);
         scalars.push_back(s_part_keys);
+
+        // Slot 5, bound only by a chunked PA MIXED stage.
+        ScalarDescriptor s_layer{ScalarDescriptor::Types::UINT32};
+        s_layer.v.u32 = is_pa ? static_cast<uint32_t>(params.typed_desc<paged_attention>()->kv_cache_layer_index) : 0u;
+        scalars.push_back(s_layer);
     }};
 }
 
