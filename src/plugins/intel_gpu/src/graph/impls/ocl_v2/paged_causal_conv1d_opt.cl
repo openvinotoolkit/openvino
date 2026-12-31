@@ -47,7 +47,11 @@ KERNEL(paged_causal_conv1d_opt)
  int block_begins_offset,
  int past_lens_offset,
  int cache_interval_offset,
- int output_offset) {
+ int output_offset
+#if HAS_FUSED_OPS_DECLS
+ , FUSED_OPS_DECLS
+#endif
+) {
     input_embeds += input_offset;
     conv_state_table += state_offset;
     conv_weight += weight_offset;
@@ -117,7 +121,14 @@ KERNEL(paged_causal_conv1d_opt)
         const int read_physical_block = (block_span > 1) ? block_indices[blk_begin] : -1;
         if (read_physical_block < 0 || read_physical_block >= num_blocks) {
             for (int lt = lt_begin; lt < lt_end; lt++) {
-                output_embeds[(token_begin + lt) * output_token_stride + out_h] = TO_OUTPUT_TYPE(0.0f);
+                const int token_idx = token_begin + lt;
+                float sum = 0.0f;
+#if HAS_FUSED_OPS
+                FUSED_OPS;
+                output_embeds[token_idx * output_token_stride + out_h] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#else
+                output_embeds[token_idx * output_token_stride + out_h] = TO_OUTPUT_TYPE(sum);
+#endif
             }
             continue;
         }
@@ -151,7 +162,12 @@ KERNEL(paged_causal_conv1d_opt)
             for (int k = 0; k < KERNEL_SIZE; k++) {
                 sum = fma(state[k], weight[k], sum);
             }
+#if HAS_FUSED_OPS
+            FUSED_OPS;
+            output_embeds[token_idx * output_token_stride + out_h] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#else
             output_embeds[token_idx * output_token_stride + out_h] = TO_OUTPUT_TYPE(sum);
+#endif
 
             if (is_head) {
                 const int cached_tokens = prev_nums + (lt + 1);
