@@ -495,7 +495,7 @@ std::optional<MoEDownstream> detect_and_transform_moe_downstream(const std::shar
 
         auto shape_opt = [&]() -> std::optional<ov::Shape> {
             const auto ps = param->get_partial_shape();
-            if (!ps.rank().is_static())
+            if (!ps.is_static())
                 return std::nullopt;
             const auto rank = ps.rank().get_length();
             if (rank < 3 || rank > 4)

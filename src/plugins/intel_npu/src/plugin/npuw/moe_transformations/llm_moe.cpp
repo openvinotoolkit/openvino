@@ -201,6 +201,10 @@ void validate_moe_fused(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
+}  // namespace
+
+namespace ov::npuw::moe {
+
 void apply_moe_config(ov::AnyMap& stage_config,
                       ::intel_npu::npuw::llm::MoEHint moe_hint,
                       const std::string& stage_name) {
@@ -265,6 +269,10 @@ void apply_moe_config(ov::AnyMap& stage_config,
         }
     }
 }
+
+}  // namespace ov::npuw::moe
+
+namespace {
 
 bool can_device_route_model(const std::shared_ptr<ov::Model>& variant) {
     bool found = false;
