@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-10-00-19-916-52933377116",
+  "timestamp": "2026-12-31T10:00:19Z",
+  "run_id": "52933377116",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52933377116",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41802",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41802",
+  "author": "dmatveev",
+  "category": "Code Issue",
+  "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort; Prc=f32, dynamic hint) report 'the invalid input was accepted' at sparse_pa.cpp:785; run_parallel exits 255"
+    },
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PagedAttention Test step: 13 test_pa_precommit cases fail with HTTP 429 from the Hugging Face proxy ('1000 api requests per 5 minutes'); transient, secondary to this run"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate 'Check status of all jobs' step exits 1 because the two jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nthe invalid input was accepted",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_..._Invalid=BlockIdOutOfRange (also Invalid=NegativeBlockId and Invalid=SubsequenceBeginsShort)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255.",
+    "E   We had to rate limit you, you hit the quota of 1000 api requests per 5 minutes period. Upgrade to a PRO user or Team/Enterprise organization account (https://hf.co/pricing) to get higher limits.\n=========== 13 failed, 93 passed, 625 warnings in 190.63s (0:03:10) ============"
+  ],
+  "root_cause": "Primary (deterministic): the three smoke_SparsePA_CPU_InvalidInputs cases call infer() on invalid paged page-table inputs and expect an exception whose text contains 'block id' or 'must cover the tokens' (sparse_pa.cpp:779-795). infer() returns normally, so ADD_FAILURE fires at sparse_pa.cpp:785. SparsePA::execute() validates these inputs through check_paged_page_table (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345, nodes/kernels/sparse_attn/paged_page_table_check.hpp), whose messages match the expected substrings. Either the check is not reached for these inputs on this path, or the exception is lost before infer() returns. NOT VERIFIED: no local build or instrumentation was run. The signature has been recorded on unrelated PRs since 2026-12-03 and PR #41802 changes only NPU files (src/plugins/intel_npu), so the failure is not attributed to the PR. Secondary (transient): the PagedAttention Test step failed because 13 Hugging Face model downloads were rate limited (HTTP 429) by hf-proxy. A rerun would clear the secondary failure but not the primary one.",
+  "reproduction_steps": "Build ov_cpu_func_tests (Release) on the merge-group base (master plus PR #41802) and run: ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs/*'. Not run locally for this investigation.",
+  "recommended_actions": [
+    "Owner of intel_cpu SparsePA (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp, sparse_pa.cpp test): find why the BlockIdOutOfRange, NegativeBlockId and SubsequenceBeginsShort inputs are accepted or why the exception is lost before infer() returns; fix the node or the test expectation.",
+    "If the root cause will take long, disable smoke_SparsePA_CPU_InvalidInputs with a tracked ticket, since it blocks every merge-queue run.",
+    "PR #41802 (NPU-only revert) does not need changes for this failure. Re-queueing it will fail again until the CPU failure is fixed or disabled.",
+    "Hugging Face: cache model snapshots between runs (HF_HUB_CACHE) or throttle concurrent downloads to stay under the 1000 requests per 5 minutes quota."
+  ],
+  "prevention_strategies": "Keep an error-path unit test for every node that validates paged inputs, and run it on PRs that touch the node. Cache HF model downloads and limit parallel model-hub downloads so quota errors do not fail the PagedAttention step.",
+  "historical_context": "Pattern 775671ee3ec5e7e4 has been recorded since 2026-12-03 on PRs 37459, 37854, 38891, 40152, 40180, 40433, 40697, 41000 and 41127, most recently in run 52917644988 (2026-12-31T08:35:40Z), and is now counted 16 times. Pattern 391fe92c2ec33482 (Hugging Face 429 rate limit) has recurred since 2026-08-27 and is usually cleared by a rerun."
+}
