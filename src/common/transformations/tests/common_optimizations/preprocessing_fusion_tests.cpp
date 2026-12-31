@@ -715,6 +715,73 @@ TEST_F(TransformationTestsF, RICFusionGatherDetectionNegative4) {
     }
 }
 
+TEST_F(TransformationTestsF, RICFusionGatherDetectionNegativeNDIndices) {
+    {
+        // 2-D indices with the same element count as the axis size change the output rank: not a channel reorder
+        auto input = create_param({4, 4, 8});
+        auto order = Constant::create(element::i32, Shape{2, 2}, {1, 0, 3, 2});
+        // Gather output shape is {4, 2, 2, 8}, so axis 1 of the following Add/Conv has 2 channels
+        auto gather = std::make_shared<Gather>(input, order, Constant::create(element::i64, {}, {1}));
+        auto add = std::make_shared<Add>(gather, Constant::create(element::f32, Shape{1, 2, 1, 1}, {1.f, 2.f}));
+        auto conv = create_conv(add, {1, 2, 1, 1});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{input});
+        manager.register_pass<ov::pass::ReverseInputChannelsFusion>();
+    }
+}
+
+TEST_F(TransformationTestsF, RICFusionGatherDetectionNegativeBatchDims) {
+    {
+        // batch_dims != 0 changes Gather semantics: not a channel reorder
+        auto input = create_param({1, 3, 64, 64});
+        auto order = Constant::create(element::i64, Shape{1, 3}, {2, 1, 0});
+        auto gather = std::make_shared<Gather>(input, order, Constant::create(element::i64, {}, {1}), 1);
+        auto relu = std::make_shared<Relu>(gather);
+        auto conv = create_conv(relu, {6, 3, 3, 3});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{input});
+        manager.register_pass<ov::pass::ReverseInputChannelsFusion>();
+    }
+}
+
+TEST_F(TransformationTestsF, RICFusionGatherNegativeIndicesNormalized) {
+    {
+        // Negative indices {-1, -2, -3} are equal to {2, 1, 0}
+        auto input = create_param({1, 3, 64, 64});
+        auto gather = create_gather(input, {-1, -2, -3}, 1);
+        auto relu = std::make_shared<Relu>(gather);
+        auto conv = create_conv(relu, {6, 3, 3, 3});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{input});
+        manager.register_pass<ov::pass::ReverseInputChannelsFusion>();
+        manager.register_pass<ov::pass::ConstantFolding>();
+    }
+
+    {
+        auto input = create_param({1, 3, 64, 64});
+        auto relu = std::make_shared<Relu>(input);
+        auto conv = create_conv_with_gather(relu, {6, 3, 3, 3}, {2, 1, 0});
+
+        model_ref = std::make_shared<Model>(OutputVector{conv}, ParameterVector{input});
+    }
+
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, RICFusionGatherDetectionNegativeOutOfRangeIndices) {
+    {
+        // Unique but out-of-range indices are not a permutation of the axis
+        auto input = create_param({1, 3, 64, 64});
+        auto gather = create_gather(input, {0, 1, 5}, 1);
+        auto relu = std::make_shared<Relu>(gather);
+        auto conv = create_conv(relu, {6, 3, 3, 3});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{input});
+        manager.register_pass<ov::pass::ReverseInputChannelsFusion>();
+    }
+}
+
 TEST_F(TransformationTestsF, RICFusionSplitConcatDetectionNegative) {
     {
         auto input = create_param({1, 3, 64, 64});
