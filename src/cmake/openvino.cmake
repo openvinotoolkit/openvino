@@ -32,6 +32,7 @@ set_target_properties(${TARGET_NAME} PROPERTIES EXPORT_NAME runtime)
 
 target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
 
+ov_add_library_version(${TARGET_NAME})
 ov_add_vs_version_file(NAME ${TARGET_NAME} FILEDESCRIPTION "OpenVINO runtime library")
 
 target_include_directories(${TARGET_NAME} PUBLIC
@@ -205,8 +206,6 @@ ov_install_static_lib(openvino_runtime_dev ${OV_CPACK_COMP_CORE})
 #
 # Install OpenVINO runtime
 #
-
-ov_add_library_version(${TARGET_NAME})
 
 ov_cpack_add_component(${OV_CPACK_COMP_CORE}
                        HIDDEN

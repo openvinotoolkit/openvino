@@ -209,4 +209,10 @@ function(ov_add_library_version library)
             SOVERSION ${OpenVINO_SOVERSION}
             VERSION ${OpenVINO_VERSION})
     endif()
+
+    # only the DLL is renamed, the import library keeps its name (openvino.lib)
+    if(ENABLE_WIN_LIBRARY_SUFFIX)
+        set_target_properties(${library} PROPERTIES
+            RUNTIME_OUTPUT_NAME ${library}${OpenVINO_SOVERSION})
+    endif()
 endfunction()
