@@ -266,21 +266,22 @@ to learn more about the release types.
          .. tab-item:: Linux
             :sync: linux
 
-            All x86_64 / arm64 architectures are supported.
+            Prebuilt binaries are available for x86_64 and ARM64.
 
             * `Node.js version 22.0.0 and higher <https://nodejs.org/en/download/package-manager>`__
 
          .. tab-item:: macOS
             :sync: macos
 
-            All x86_64 / arm64 architectures are supported, however, only for CPU inference.
+            Prebuilt binaries are available for ARM64 (Apple silicon), with CPU
+            inference only. macOS x86_64 is not supported.
 
             * `Node.js version 22.0.0 and higher <https://nodejs.org/en/download/package-manager>`__
 
          .. tab-item:: Windows
             :sync: Windows
 
-            All x86_64 architectures are supported. Windows ARM is not supported.
+            Prebuilt binaries are available for x86_64. Windows ARM64 is not supported.
 
             * `Node.js version 22.0.0 and higher <https://nodejs.org/en/download/package-manager/>`__
 
