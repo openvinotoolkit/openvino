@@ -24,6 +24,21 @@ public:
           m_view(ov::make_tensor(type, shape, m_buffer->data())) {}
 
     void set_shape(ov::Shape shape) override {
+        const auto byte_size = ov::util::get_memory_size_safe(m_view->get_element_type(), shape);
+        OPENVINO_ASSERT(byte_size,
+                        "Cannot compute memory size for type: ",
+                        m_view->get_element_type(),
+                        " and shape: ",
+                        shape);
+        OPENVINO_ASSERT(m_buffer->size() >= *byte_size,
+                        "Host memory buffer size (",
+                        m_buffer->size(),
+                        " bytes) is smaller than the tensor size (",
+                        *byte_size,
+                        " bytes) for type: ",
+                        m_view->get_element_type(),
+                        " and shape: ",
+                        shape);
         m_view->set_shape(std::move(shape));
     }
     const ov::element::Type& get_element_type() const override {
