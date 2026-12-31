@@ -6,12 +6,17 @@
 
 #include "evaluate_node.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
+#include "openvino/core/validation_util.hpp"
+#include "scatter_nd_base_shape_inference.hpp"
 
 template <ov::element::Type_t ET>
 bool evaluate(const std::shared_ptr<ov::op::v3::ScatterNDUpdate>& op,
               ov::TensorVector& outputs,
               const ov::TensorVector& inputs) {
     using T = typename ov::element_type_traits<ET>::value_type;
+    OPENVINO_ASSERT(outputs.size() == 1);
+    const auto output_shapes = ov::op::shape_infer(op.get(), ov::util::get_tensors_partial_shapes(inputs));
+    outputs[0].set_shape(output_shapes[0].get_shape());
     auto idxType = op->get_input_element_type(1);
     if (idxType == ov::element::i32) {
         ov::reference::scatterNdUpdate<T, int32_t>(inputs[0].data<const T>(),
