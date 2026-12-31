@@ -1508,11 +1508,12 @@ void jit_is_finite_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     h->fcmeq(aux0.s, src.s, src.s);
     h->not_(aux0.b16, aux0.b16);
 
-    h->fabs(src.s, src.s);
+    // 'src' can have other consumers in the same kernel, so it must not be modified.
+    h->fabs(dst.s, src.s);
     h->ld1r(aux1.s, table_val2("inf"));
-    h->fcmeq(src.s, src.s, aux1.s);
+    h->fcmeq(dst.s, dst.s, aux1.s);
 
-    h->orr(dst.b16, aux0.b16, src.b16);
+    h->orr(dst.b16, aux0.b16, dst.b16);
 
     h->not_(dst.b16, dst.b16);
 
@@ -1593,20 +1594,17 @@ void jit_is_inf_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     const TReg aux = TReg(aux_vec_idxs[0]);
 
     if (detect_negative || detect_positive) {
-        if (detect_positive) {
-            if (detect_negative) {
-                // If both positive and negative infinity detection is requested
-                // calculate the absolute value of 'src'.
-                h->fabs(src.s, src.s);
-            }
-            // Load 'aux' with positive infinity.
+        if (detect_positive && detect_negative) {
+            // If both positive and negative infinity detection is requested
+            // compare the absolute value of 'src' with positive infinity.
+            // 'src' can have other consumers in the same kernel, so it must not be modified.
+            h->fabs(dst.s, src.s);
             h->ld1r(aux.s, table_val2("inf"));
-        } else if (detect_negative) {
-            // Load 'aux' with negative infinity.
-            h->ld1r(aux.s, table_val2("inf_neg"));
+            h->fcmeq(dst.s, dst.s, aux.s);
+        } else {
+            h->ld1r(aux.s, table_val2(detect_positive ? "inf" : "inf_neg"));
+            h->fcmeq(dst.s, src.s, aux.s);
         }
-        // Compare elements of 'src' with 'aux'.
-        h->fcmeq(dst.s, src.s, aux.s);
         // Sets elements in 'dst' to 1.0 where the comparison was true.
         h->ld1r(aux.s, table_val2("one"));
         h->and_(dst.b16, dst.b16, aux.b16);
