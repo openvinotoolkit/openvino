@@ -706,6 +706,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
         if (!ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
             // activations scaling applies to f16 inference only
             patterns.emplace_back(std::regex(R"(.*ActivationsScaling.*)"));
+            patterns.emplace_back(std::regex(R"(.*RoPETestLtxVideoTables.*inference_precision=f16.*)"));
         }
 #ifdef SNIPPETS_LIBXSMM_TPP
         if (!ov::with_cpu_x86_avx512_core_amx()) {

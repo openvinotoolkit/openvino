@@ -205,6 +205,7 @@
 #include "transformations/einsum_decomposition.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
+#include "transformations/fp16_compression/disable_fp16_comp_ltx_rope.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/fp16_compression/mark_sum_div_count.hpp"
@@ -676,8 +677,7 @@ public:
 
 namespace {
 
-bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
-                                          const std::unordered_set<const ov::Node*>& sincos_constants) {
+bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node) {
     const auto targets = node->get_output_target_inputs(0);
     const ov::Node* next_node = node.get();
     if (!targets.empty()) {
@@ -695,7 +695,7 @@ bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>&
                            ov::op::internal::GroupedMatMulCompressed>(next_node)) {
         return false;
     }
-    return sincos_constants.count(node.get()) == 0;
+    return true;
 }
 
 // Detect whether the model contains a linear-attention (Mamba2 / Gated DeltaNet)
@@ -810,6 +810,7 @@ void register_mixed_precision_marking(ov::pass::Manager& manager, const precisio
     const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
     if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
         manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<ov::pass::DisableFP16CompForLtxVideoRopePattern>();
         manager.register_pass<ov::pass::MarkSumDivCount>();
         manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     }
@@ -1332,13 +1333,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::BroadcastElementwiseFusion>();
         manager.register_pass<ov::pass::BroadcastTransition>();
 
-        auto sincos_constants = std::make_shared<CollectSinCosConstantsForPrecisionPreservation::ConstantSet>();
-        manager.register_pass<CollectSinCosConstantsForPrecisionPreservation>(sincos_constants);
         manager.register_pass<ov::pass::KeepConstantsPrecisionAndAddConverts>();
-        pass_config->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>(
-            [sincos_constants](const_node_ptr& node) -> bool {
-                return ov::intel_gpu::skip_constant_precision_preservation(node, *sincos_constants);
-            });
+        pass_config->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>([](const_node_ptr& node) -> bool {
+            return ov::intel_gpu::skip_constant_precision_preservation(node);
+        });
 
         // Disable subtract folding only for the dGPUs to meet the requirements of oneDNN:
         // it expects to have the same data type for weights and zero points (apply it only for u8 data type, since other compression

@@ -15,8 +15,8 @@ namespace pass {
  * @brief Keeps the decomposed LTX-Video RoPE angle chain (Multiply -> Add -> Transpose -> Reshape ->
  * Sin/Cos) in f32: the angles reach ~1.6e4 rad, which bf16 quantizes in steps larger than 2*pi.
  *
- * The CPU plugin registers this pass only under bf16 enforcement. The fused RoPE variant is handled
- * on GPU by IncreasePositionIdsPrecisionForLtxVideo.
+ * The CPU plugin registers this pass only under bf16 enforcement. Under f16, where the grid paths are
+ * lowered as well, DisableFP16CompForLtxVideoRopePattern is used instead.
  */
 class TRANSFORMATIONS_API DisableBF16CompForLtxVideoRopePattern : public ov::pass::MatcherPass {
 public:
