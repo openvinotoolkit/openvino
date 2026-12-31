@@ -5,18 +5,17 @@
 #include "node/include/infer_request.hpp"
 
 #include <exception>
-#include <mutex>
+#include <map>
+#include <utility>
 
 #include "node/include/addon.hpp"
+#include "node/include/callback_promise.hpp"
 #include "node/include/compiled_model.hpp"
 #include "node/include/errors.hpp"
 #include "node/include/helper.hpp"
 #include "node/include/node_output.hpp"
 #include "node/include/tensor.hpp"
 #include "node/include/type_validation.hpp"
-namespace {
-std::mutex infer_mutex;
-}
 
 InferRequestWrap::InferRequestWrap(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<InferRequestWrap>(info),
@@ -215,87 +214,61 @@ void InferRequestWrap::infer(const Napi::Object& inputs) {
 Napi::Value InferRequestWrap::get_compiled_model(const Napi::CallbackInfo& info) {
     return CompiledModelWrap::wrap(info.Env(), _infer_request.get_compiled_model());
 }
-void FinalizerCallback(Napi::Env env, void* finalizeData, TsfnContext* context) {
-    context->native_thread.join();
-    delete context;
-};
 
 namespace {
-void perform_inference_thread(TsfnContext* context) {
-    std::exception_ptr stored_exception;
-    try {
-        const std::lock_guard<std::mutex> lock(infer_mutex);
-        if (const auto* positional_inputs = std::get_if<ov::TensorVector>(&context->_inputs)) {
-            for (size_t i = 0; i < positional_inputs->size(); ++i) {
-                context->_ir.set_input_tensor(i, positional_inputs->at(i));
-            }
-        } else {
-            for (const auto& [name, tensor] : std::get<NamedInputData>(context->_inputs)) {
-                context->_ir.set_tensor(name, tensor);
-            }
-        }
-        context->_ir.infer();
+struct AsyncInference {
+    explicit AsyncInference(const ov::InferRequest& request) : request(request) {}
 
-        auto compiled_model = context->_ir.get_compiled_model().outputs();
-        std::map<std::string, ov::Tensor> outputs;
-
-        for (auto& node : compiled_model) {
-            const auto& tensor = context->_ir.get_tensor(node);
-            auto new_tensor = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
-            tensor.copy_to(new_tensor);
-            outputs.insert({node.get_any_name(), new_tensor});
-        }
-
-        context->result = outputs;
-    } catch (...) {
-        stored_exception = std::current_exception();
+    void start(CompletionCallback done) {
+        request.set_callback(std::move(done));
+        request.start_async();
     }
 
-    auto callback = [stored_exception](Napi::Env env, Napi::Function, TsfnContext* context) {
-        try {
-            if (stored_exception) {
-                std::rethrow_exception(stored_exception);
-            }
-            const auto& res = context->result;
-            auto outputs_obj = Napi::Object::New(env);
-
-            for (const auto& [key, tensor] : res) {
-                outputs_obj.Set(key, TensorWrap::wrap(env, tensor));
-            }
-            context->deferred.Resolve(outputs_obj);
-        } catch (const std::exception& e) {
-            context->deferred.Reject(Napi::Error::New(env, e.what()).Value());
+    void collect_result() {
+        for (const auto& port : request.get_compiled_model().outputs()) {
+            auto tensor = request.get_tensor(port);
+            ov::Tensor tensor_copy(tensor.get_element_type(), tensor.get_shape());
+            tensor.copy_to(tensor_copy);
+            outputs.emplace(port.get_any_name(), tensor_copy);
         }
-    };
+    }
 
-    const auto status = context->tsfn.BlockingCall(context, callback);
-    release_tsfn_after_blocking_call(context->tsfn, status);
-}
+    Napi::Value to_js(Napi::Env env) const {
+        auto result = Napi::Object::New(env);
+        for (const auto& [name, tensor] : outputs) {
+            result.Set(name, TensorWrap::wrap(env, tensor));
+        }
+        return result;
+    }
+
+    ov::InferRequest request;
+    std::map<std::string, ov::Tensor> outputs;
+};
 }  // namespace
 
 Napi::Value InferRequestWrap::infer_async(const Napi::CallbackInfo& info) {
-    Napi::Env env = info.Env();
-    TsfnContext* context = nullptr;
+    const auto env = info.Env();
+    auto deferred = Napi::Promise::Deferred::New(env);
     try {
         OPENVINO_ASSERT(info.Length() == 1, "InferAsync method takes as an argument an array or an object.");
-
-        context = new TsfnContext(env, _infer_request);
-        context->_inputs = parse_input_data(info[0]);
-
-        context->tsfn = Napi::ThreadSafeFunction::New(env,
-                                                      Napi::Function(),
-                                                      "TSFN",
-                                                      0,
-                                                      1,
-                                                      context,
-                                                      FinalizerCallback,
-                                                      static_cast<void*>(nullptr));
-        auto promise = context->deferred.Promise();
-        context->native_thread = std::thread(perform_inference_thread, context);
-        return promise;
-    } catch (const std::exception& e) {
-        reportError(env, e.what());
-        delete context;
-        return env.Undefined();
+        // set input data
+        const auto inputs = parse_input_data(info[0]);
+        if (const auto* positional = std::get_if<ov::TensorVector>(&inputs)) {
+            for (size_t index = 0; index < positional->size(); ++index) {
+                _infer_request.set_input_tensor(index, (*positional)[index]);
+            }
+        } else {
+            for (const auto& [name, tensor] : std::get<NamedInputData>(inputs)) {
+                _infer_request.set_tensor(name, tensor);
+            }
+        }
+        // start asynchronous inference
+        PendingCallback<AsyncInference>::start(env,
+                                               "InferRequest.inferAsync",
+                                               deferred,
+                                               AsyncInference(_infer_request));
+    } catch (...) {
+        reject_promise(env, deferred, std::current_exception());
     }
+    return deferred.Promise();
 }

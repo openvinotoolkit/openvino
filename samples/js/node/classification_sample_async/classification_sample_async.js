@@ -22,7 +22,10 @@ const {
   img: imgPaths
 } = args.parse(process.argv);
 
-main(modelPath, imgPaths, deviceName);
+main(modelPath, imgPaths, deviceName).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
 
 async function main(modelPath, imgPaths, deviceName) {
   //----------- Step 1. Initialize OpenVINO Runtime Core -----------------------
@@ -67,15 +70,10 @@ async function main(modelPath, imgPaths, deviceName) {
   //----------- Step 6. Do inference -------------------------------------------
   console.log('Starting inference\n');
 
-  // Create infer request
-  const inferRequest = compiledModel.createInferRequest();
-  const promises = inputImages.map((img, i) => {
-    const inferPromise = inferRequest.inferAsync([img.toTensor()]);
-
-    inferPromise.then(result =>
-      completionCallback(result[outputName], imgPaths[i]));
-
-    return inferPromise;
+  const promises = inputImages.map(async (img, index) => {
+    const inferRequest = compiledModel.createInferRequest();
+    const result = await inferRequest.inferAsync([img.toTensor()]);
+    completionCallback(result[outputName], imgPaths[index]);
   });
 
   //----------- Step 7. Wait till all inferences execute -----------------------
