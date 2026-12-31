@@ -29,6 +29,20 @@ using ov::pass::pattern::wrap_type;
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace op_util = ov::op::util;
+
+namespace {
+// The fused convolution consumes the data input of the Multiply directly, so the Multiply must not broadcast it. An
+// unknown channel dimension of the input is accepted, because the convolution requires it to match the weights.
+bool multiply_keeps_input_shape(const ov::Output<ov::Node>& multiply, const ov::Output<ov::Node>& input) {
+    const auto& output_shape = multiply.get_partial_shape();
+    auto input_shape = input.get_partial_shape();
+    if (input_shape.size() > 1 && input_shape[1].is_dynamic()) {
+        input_shape[1] = output_shape[1];
+    }
+    return output_shape == input_shape;
+}
+}  // namespace
+
 ov::pass::MultiplyConvolutionFusion::MultiplyConvolutionFusion() {
     MATCHER_SCOPE(MultiplyConvolutionFusion);
     auto input_pattern = any_input(ov::pass::pattern::has_static_rank());
@@ -56,7 +70,10 @@ ov::pass::MultiplyConvolutionFusion::MultiplyConvolutionFusion() {
         // Check if constant in multiply broadcasts input's shape.
         // If this is the case, we cannot perform the transformation as
         // 'bare' input's shape will not be aligned with weights.
-        if (op_util::check_for_broadcast(mul_const_shape, input_shape)) {
+        // check_for_broadcast() only detects that the whole input is broadcast to the constant's shape. It misses e.g.
+        // a [1, C, 1, W] input times a [1, C, H, 1] constant, which enlarges H.
+        if (op_util::check_for_broadcast(mul_const_shape, input_shape) ||
+            !multiply_keeps_input_shape(pattern_to_output.at(mul_pattern), input)) {
             return false;
         }
 
@@ -90,7 +107,7 @@ ov::pass::MultiplyConvolutionFusion::MultiplyConvolutionFusion() {
 
 ov::pass::MultiplyGroupConvolutionFusion::MultiplyGroupConvolutionFusion() {
     MATCHER_SCOPE(MultiplyGroupConvolutionFusion);
-    auto input_pattern = any_input();
+    auto input_pattern = any_input(ov::pass::pattern::has_static_rank());
     auto mul_const_pattern = wrap_type<v0::Constant>();
     auto mul_pattern = wrap_type<v1::Multiply>({input_pattern, mul_const_pattern}, consumers_count(1));
     auto weights_pattern = any_input(has_static_shape());
@@ -115,7 +132,10 @@ ov::pass::MultiplyGroupConvolutionFusion::MultiplyGroupConvolutionFusion() {
         // Check if constant in multiply broadcasts input's shape.
         // If this is the case, we cannot perform the transformation as
         // 'bare' input's shape will not be aligned with weights.
-        if (op_util::check_for_broadcast(mul_const_shape, input_shape)) {
+        // check_for_broadcast() only detects that the whole input is broadcast to the constant's shape. It misses e.g.
+        // a [1, C, 1, W] input times a [1, C, H, 1] constant, which enlarges H.
+        if (op_util::check_for_broadcast(mul_const_shape, input_shape) ||
+            !multiply_keeps_input_shape(pattern_to_output.at(mul_pattern), input)) {
             return false;
         }
 
@@ -164,7 +184,7 @@ ov::pass::MultiplyGroupConvolutionFusion::MultiplyGroupConvolutionFusion() {
 
 ov::pass::MultiplyConvolutionBackpropDataFusion::MultiplyConvolutionBackpropDataFusion() {
     MATCHER_SCOPE(MultiplyConvolutionBackpropDataFusion);
-    auto input_pattern = any_input();
+    auto input_pattern = any_input(ov::pass::pattern::has_static_rank());
     auto mul_const_pattern = wrap_type<v0::Constant>();
     auto mul_pattern = wrap_type<v1::Multiply>({input_pattern, mul_const_pattern}, consumers_count(1));
     auto weights_pattern = any_input(has_static_shape());
@@ -188,7 +208,10 @@ ov::pass::MultiplyConvolutionBackpropDataFusion::MultiplyConvolutionBackpropData
         // Check if constant in multiply broadcasts input's shape.
         // If this is the case, we cannot perform the transformation as
         // 'bare' input's shape will not be aligned with weights.
-        if (op_util::check_for_broadcast(mul_const_shape, input_shape)) {
+        // check_for_broadcast() only detects that the whole input is broadcast to the constant's shape. It misses e.g.
+        // a [1, C, 1, W] input times a [1, C, H, 1] constant, which enlarges H.
+        if (op_util::check_for_broadcast(mul_const_shape, input_shape) ||
+            !multiply_keeps_input_shape(pattern_to_output.at(mul_pattern), input)) {
             return false;
         }
 
@@ -239,7 +262,7 @@ ov::pass::MultiplyConvolutionBackpropDataFusion::MultiplyConvolutionBackpropData
 
 ov::pass::MultiplyGroupConvolutionBackpropDataFusion::MultiplyGroupConvolutionBackpropDataFusion() {
     MATCHER_SCOPE(MultiplyGroupConvolutionBackpropDataFusion);
-    auto input_pattern = any_input();
+    auto input_pattern = any_input(ov::pass::pattern::has_static_rank());
     auto mul_const_pattern = wrap_type<v0::Constant>();
     auto mul_pattern = wrap_type<v1::Multiply>({input_pattern, mul_const_pattern}, consumers_count(1));
     auto weights_pattern = any_input(has_static_shape());
@@ -262,7 +285,10 @@ ov::pass::MultiplyGroupConvolutionBackpropDataFusion::MultiplyGroupConvolutionBa
         // Check if constant in multiply broadcasts input's shape.
         // If this is the case, we cannot perform the transformation as
         // 'bare' input's shape will not be aligned with weights.
-        if (op_util::check_for_broadcast(mul_const_shape, input_shape)) {
+        // check_for_broadcast() only detects that the whole input is broadcast to the constant's shape. It misses e.g.
+        // a [1, C, 1, W] input times a [1, C, H, 1] constant, which enlarges H.
+        if (op_util::check_for_broadcast(mul_const_shape, input_shape) ||
+            !multiply_keeps_input_shape(pattern_to_output.at(mul_pattern), input)) {
             return false;
         }
 

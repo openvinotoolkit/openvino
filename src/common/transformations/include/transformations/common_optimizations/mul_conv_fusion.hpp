@@ -71,6 +71,8 @@ class TRANSFORMATIONS_API MultiplyGroupConvolutionBackpropDataFusion;
  *
  * Restrictions:
  * - weights' shape is static
+ * - Multiply does not broadcast its non-constant input, because 'Convolution Op' consumes that input directly. That
+ * input has a static rank; its channel dimension may be dynamic
  * - if the constant input to Multiply has the same rank as weights, the constant first dimension has to be 1
  * - constant input to Multiply has to be broadcastable to weights when 'Convolution Op' is either Convolution or
  * GroupConvolution
