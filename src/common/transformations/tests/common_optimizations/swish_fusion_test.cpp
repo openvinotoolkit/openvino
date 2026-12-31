@@ -141,6 +141,30 @@ TEST_F(TransformationTestsF, SwishFusionWithSigmoidWithBeta) {
     }
 }
 
+TEST_F(TransformationTestsF, SwishFusionWithSigmoidWithNonScalarBeta) {
+    {
+        auto input = std::make_shared<opset4::Parameter>(element::f32, Shape{2, 3});
+        auto beta = std::make_shared<opset4::Parameter>(element::f32, Shape{1});
+        auto mul_beta = std::make_shared<opset4::Multiply>(input, beta);
+        auto sig = std::make_shared<opset4::Sigmoid>(mul_beta);
+        auto mul = std::make_shared<opset4::Multiply>(input, sig);
+
+        model = std::make_shared<ov::Model>(OutputVector{mul}, ParameterVector{input, beta});
+
+        manager.register_pass<ov::pass::SwishFusion>();
+    }
+
+    {
+        auto input = std::make_shared<opset4::Parameter>(element::f32, Shape{2, 3});
+        auto beta = std::make_shared<opset4::Parameter>(element::f32, Shape{1});
+        auto mul_beta = std::make_shared<opset4::Multiply>(input, beta);
+        auto sig = std::make_shared<opset4::Sigmoid>(mul_beta);
+        auto mul = std::make_shared<opset4::Multiply>(input, sig);
+
+        model_ref = std::make_shared<ov::Model>(OutputVector{mul}, ParameterVector{input, beta});
+    }
+}
+
 TEST_F(TransformationTestsF, SwishFusionWithSigmoidWithBetaConstant) {
     // test where the beta constant has multiple but the same value
     {

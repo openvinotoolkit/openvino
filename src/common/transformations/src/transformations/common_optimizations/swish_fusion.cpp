@@ -98,8 +98,8 @@ ov::pass::SwishFusionWithSigmoidWithBeta::SwishFusionWithSigmoidWithBeta() {
                 return false;
             }
         } else {
-            // if the input is not constant and number of elements is not equal to 1 then we cannot perform fusing
-            if (beta_input.get_partial_shape().is_dynamic() || ov::shape_size(beta_input.get_shape()) != 1) {
+            // Swish requires a scalar (rank-0) beta input
+            if (beta_input.get_partial_shape().is_dynamic() || beta_input.get_shape().size() != 0) {
                 return false;
             }
             new_beta = beta_input;
