@@ -56,7 +56,14 @@ public:
     }
 
     layout get_indices_layout(gather_nd_test_params& p) {
-        return layout{ p.data_type, p.indices_format, p.indices_shape };
+        return layout{ data_types::i32, p.indices_format, p.indices_shape };
+    }
+
+    memory::ptr get_indices_mem(gather_nd_test_params& p) {
+        auto l = get_indices_layout(p);
+        auto mem = engine.allocate_memory(l);
+        set_values(mem, rg.generate_random_1d<int32_t>(l.count(), 0, p.max_number_in_indices - 1));
+        return mem;
     }
 
     layout get_output_layout(gather_nd_test_params& p) {
@@ -104,6 +111,16 @@ public:
 #define CASE_GATHER_ND_FP32_6D_3 data_types::f32, format::bfwzyx, { 5, 4, 6, 7, 2, 2 }, format::bfzyx, { 5, 4, 1, 2, 2 }, format::bfyx, { 80, 6, 1, 1 }, 5, 5, 4, data_types::f32, format::bfyx
 #define CASE_GATHER_ND_FP32_6D_4 data_types::f32, format::bfwzyx, { 5, 4, 6, 3, 2, 2 }, format::bfwzyx, { 5, 4, 1, 3, 2, 2 }, format::bfyx, { 240, 1, 1, 1 }, 5, 6, 5, data_types::f32, format::bfyx
 
+#define CASE_GATHER_ND_BF16_4D_1 data_types::bf16, format::bfyx, { 6, 7, 9, 8 }, format::bfyx, { 3, 1, 1, 1 }, format::bfyx, { 3, 7, 9, 8 }, 6, 2, 0, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_4D_2 data_types::bf16, format::bfyx, { 6, 7, 9, 8 }, format::bfyx, { 6, 1, 1, 1 }, format::bfyx, { 6, 8, 1, 9 }, 6, 2, 1, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_4D_3 data_types::bf16, format::bfyx, { 5, 4, 7, 2 }, format::bfyx, { 5, 4, 1, 2 }, format::bfyx, { 40, 1, 1, 1 }, 6, 4, 3, data_types::bf16, format::bfyx
+
+#define CASE_GATHER_ND_BF16_5D_1 data_types::bf16, format::bfzyx, { 5, 6, 7, 8, 5 }, format::bfyx, { 5, 1, 1, 1 }, format::bfzyx, { 5, 6, 7, 8, 5 }, 5, 2, 0, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_5D_6 data_types::bf16, format::bfzyx, { 5, 4, 7, 4, 4 }, format::bfzyx, { 5, 4, 1, 1, 3 }, format::bfzyx, { 20, 3, 7, 4, 1 }, 4, 5, 2, data_types::bf16, format::bfyx
+
+#define CASE_GATHER_ND_BF16_6D_1 data_types::bf16, format::bfwzyx, { 5, 4, 6, 7, 8, 5 }, format::bfyx, { 5, 4, 2, 2 }, format::bfyx, { 20, 2, 6, 7 }, 5, 4, 2, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_6D_4 data_types::bf16, format::bfwzyx, { 5, 4, 6, 3, 2, 2 }, format::bfwzyx, { 5, 4, 1, 3, 2, 2 }, format::bfyx, { 240, 1, 1, 1 }, 5, 6, 5, data_types::bf16, format::bfyx
+
 class gather_nd_quantize : public GatherNDPrimitiveFusingTest {};
 TEST_P(gather_nd_quantize, basic) {
     auto p = GetParam();
@@ -119,7 +136,7 @@ TEST_P(gather_nd_quantize, basic) {
 
     create_topologies(
         input_layout("input", get_input_layout(p)),
-        data("gather_nd_indices", get_mem(get_indices_layout(p), 0, p.max_number_in_indices - 1)),
+        data("gather_nd_indices", get_indices_mem(p)),
         data("in_lo", get_mem(get_per_channel_layout(p), min_random, 0)),
         data("in_hi", get_mem(get_per_channel_layout(p), 1, max_random)),
         data("out_lo", get_mem(get_single_element_layout(p), -127)),
@@ -181,10 +198,11 @@ TEST_P(gather_nd_activation_scale_eltwise, basic) {
         input_rank = 6;
     }
 
+    // A unit bf16 scale keeps the gathered values exact and well above the eltwise_data rounding error.
     create_topologies(
         input_layout("input", get_input_layout(p)),
-        data("gather_nd_indices", get_mem(get_indices_layout(p), 0, p.max_number_in_indices - 1)),
-        data("scale_data", get_mem(get_per_channel_layout(p), 1.0f / 255)),
+        data("gather_nd_indices", get_indices_mem(p)),
+        data("scale_data", get_mem(get_per_channel_layout(p), p.data_type == data_types::bf16 ? 1.0f : 1.0f / 255)),
         data("eltwise_data", get_mem(get_output_layout(p))),
         gather_nd("gather_nd_prim", input_info("input"), input_info("gather_nd_indices"), input_rank, p.indices_rank, p.batch_dims),
         activation("activation", input_info("gather_nd_prim"), activation_func::abs),
@@ -229,4 +247,12 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, gather_nd_activation_scale_eltwise, ::test
     gather_nd_test_params{ CASE_GATHER_ND_FP32_6D_2, 2, 5 },
     gather_nd_test_params{ CASE_GATHER_ND_FP32_6D_3, 2, 5 },
     gather_nd_test_params{ CASE_GATHER_ND_FP32_6D_4, 2, 5 },
+
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_4D_1, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_4D_2, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_4D_3, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_5D_1, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_5D_6, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_6D_1, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_6D_4, 2, 5 },
 }));
