@@ -8,6 +8,7 @@ import logging
 from typing import Union
 
 import numpy as np
+from onnx import TensorProto, helper, numpy_helper
 
 from openvino import Core, Type
 
@@ -46,6 +47,9 @@ import tests
 
 log = logging.getLogger(__name__)
 
+# onnx >= 1.20 returns ml_dtypes.bfloat16 for bfloat16 references, older versions a uint16-based custom dtype.
+ONNX_BFLOAT16_DTYPE = numpy_helper.to_array(helper.make_tensor("bf16", TensorProto.BFLOAT16, [0], [])).dtype
+
 
 def runtime(backend_name: str = "CPU") -> "Runtime":
     """Create a Runtime object (helper factory)."""
@@ -63,8 +67,9 @@ def get_onnx_test_dtype(ov_type):
     is_ov_float8 = ov_type == Type.f8e4m3 or ov_type == Type.f8e5m2
     if is_ov_float8:
         return np.float32
-    else:
-        return get_dtype(ov_type)
+    if ov_type == Type.bf16:
+        return ONNX_BFLOAT16_DTYPE
+    return get_dtype(ov_type)
 
 class Runtime(object):
     """Represents a graph runtime environment."""
