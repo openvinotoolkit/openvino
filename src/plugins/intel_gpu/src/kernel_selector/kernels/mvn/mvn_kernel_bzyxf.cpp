@@ -17,6 +17,10 @@ constexpr size_t simd = 16;
 constexpr size_t max_features = 32;
 constexpr size_t items_per_wi = 16;
 constexpr size_t max_groups = 512;
+
+size_t stats_lws(const EngineInfo& info) {
+    return std::max<size_t>(std::min<size_t>(info.maxWorkGroupSize, 256) / simd, 1) * simd;
+}
 }  // namespace
 
 ParamsKey MVNKernel_bzyxf::GetSupportedKey() const {
@@ -55,6 +59,10 @@ bool MVNKernel_bzyxf::Validate(const Params& p) const {
     if (in.Feature().v > max_features || in.LogicalSize() == 0) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
+    // The stats kernel writes each feature's group partial from the work-item with that local id.
+    if (stats_lws(params.engineInfo) < in.Feature().v) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
     // The spatial size is a 32-bit JIT constant and the spatial loop counters are uint.
     if (in.X().v * in.Y().v * in.Z().v > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
@@ -72,8 +80,7 @@ MVNKernel_bzyxf::StageDispatch MVNKernel_bzyxf::SetStageDispatch(const mvn_param
     const size_t features = out.Feature().v;
     const size_t spatial = out.X().v * out.Y().v * out.Z().v;
 
-    size_t lws = std::min<size_t>(params.engineInfo.maxWorkGroupSize, 256);
-    lws = std::max<size_t>(lws / simd, 1) * simd;
+    const size_t lws = stats_lws(params.engineInfo);
 
     StageDispatch d;
     d.groups = std::max<size_t>(1, std::min(max_groups, CeilDiv(spatial, lws * items_per_wi)));
