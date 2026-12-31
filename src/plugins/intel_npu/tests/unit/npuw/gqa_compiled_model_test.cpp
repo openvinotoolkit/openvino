@@ -7,8 +7,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -41,6 +43,7 @@
 #include "serialization.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icompiled_model.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
+#include "util.hpp"
 
 namespace {
 
@@ -602,11 +605,16 @@ std::shared_ptr<ov::Model> build_gqa_model_with_rt_info_sliding_window_layers(si
 // local_window_size attributes nor rt_info -- only each layer's SEQLENS_K/
 // TOTAL_SEQUENCE_LENGTH Parameter name optionally hints "sliding". When `name_hint` is
 // false, no hint exists and the fallback must leave every layer at max_seq_len.
-std::shared_ptr<ov::Model> build_gqa_model_with_seqlens_name_hint(bool name_hint) {
+// `sliding_local_window_size` additionally puts an attention window on the sliding layer
+// while leaving sliding_window_cache off, as in exports whose cache is evicted by the
+// application; `query_len` is the number of tokens per call (1 = generate).
+std::shared_ptr<ov::Model> build_gqa_model_with_seqlens_name_hint(bool name_hint,
+                                                                  int64_t sliding_local_window_size = -1,
+                                                                  size_t query_len = 1) {
     auto make_layer = [&](const std::string& suffix, bool sliding) {
-        auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 4, 1, 16});
-        auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 1, 16});
-        auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 1, 16});
+        auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 4, query_len, 16});
+        auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, query_len, 16});
+        auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, query_len, 16});
 
         auto past_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16,
                                                                 ov::PartialShape{1, 2, ov::Dimension::dynamic(), 16});
@@ -641,7 +649,9 @@ std::shared_ptr<ov::Model> build_gqa_model_with_seqlens_name_hint(bool name_hint
             /*rotary_interleaved=*/false,
             /*kv_cache_bit_width=*/0,
             ov::op::internal::GroupQueryAttentionQuantType::NONE,
-            ov::op::internal::GroupQueryAttentionQuantType::NONE);
+            ov::op::internal::GroupQueryAttentionQuantType::NONE,
+            /*local_window_size=*/sliding ? sliding_local_window_size : -1,
+            /*sliding_window_cache=*/false);
 
         auto present_key = std::make_shared<ov::op::v0::Result>(gqa->output(1));
         present_key->set_friendly_name("present_keys_" + suffix);
@@ -932,6 +942,27 @@ protected:
 
     std::shared_ptr<ov::IPlugin> m_plugin;
 };
+
+TEST(GQAPresentKVTest, ResetToAutoRestoresPastShapedPresent) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionPresentKV;
+    const std::vector<GroupQueryAttentionPresentKV> modes = {GroupQueryAttentionPresentKV::GROWING,
+                                                             GroupQueryAttentionPresentKV::RUNTIME};
+    for (const auto mode : modes) {
+        auto model = build_group_query_attention_model();
+        for (const auto& op : model->get_ops()) {
+            if (auto gqa = ov::as_type_ptr<GroupQueryAttention>(op)) {
+                gqa->set_present_kv(mode);
+            }
+        }
+        model->validate_nodes_and_infer_types();
+
+        EXPECT_TRUE(ov::npuw::util::reset_gqa_present_kv_to_auto(model));
+        EXPECT_EQ(model->output(1).get_partial_shape(), (ov::PartialShape{1, 2, 8, 16}));
+        EXPECT_EQ(model->output(2).get_partial_shape(), (ov::PartialShape{1, 2, 8, 16}));
+        EXPECT_FALSE(ov::npuw::util::reset_gqa_present_kv_to_auto(model));
+    }
+}
 
 TEST_F(GQACompiledModelTest, AddsExpectedNpuwDefaultsBeforeInnerCompilation) {
     RecordingFactory recorder;
@@ -1893,6 +1924,142 @@ TEST_F(GQACompiledModelTest, SetTensorOnDynamicPresentOutputIsHonoredByGetTensor
     EXPECT_EQ(returned._ptr.get(), caller_present._ptr.get());
 }
 
+namespace {
+// True if rank-4 `prefix` equals the leading part of `full` along `axis`.
+bool is_kv_cache_prefix_of(const ov::SoPtr<ov::ITensor>& prefix, const ov::SoPtr<ov::ITensor>& full, size_t axis) {
+    const auto& ps = prefix->get_shape();
+    const auto& fs = full->get_shape();
+    for (size_t i = 0; i < 4; ++i) {
+        if (i != axis && ps[i] != fs[i]) {
+            return false;
+        }
+    }
+    const auto* p = static_cast<const ov::float16*>(prefix->data());
+    const auto* f = static_cast<const ov::float16*>(full->data());
+    for (size_t a = 0; a < ps[0]; ++a) {
+        for (size_t b = 0; b < ps[1]; ++b) {
+            for (size_t c = 0; c < ps[2]; ++c) {
+                for (size_t d = 0; d < ps[3]; ++d) {
+                    const auto pi = ((a * ps[1] + b) * ps[2] + c) * ps[3] + d;
+                    const auto fi = ((a * fs[1] + b) * fs[2] + c) * fs[3] + d;
+                    if (static_cast<float>(p[pi]) != static_cast<float>(f[fi])) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
+TEST_F(GQACompiledModelTest, ShortCallerBoundPresentOutputIsFilledFromTheStaticBuffer) {
+    // Regression test: a caller that IO-binds a present output shorter than the compiled
+    // capacity (its KV buffers are smaller than what NPUW reshaped the layer to) used to
+    // be rejected in set_tensor() with "does not match the compiled static shape".
+    for (const size_t axis : {2u, 3u}) {
+        auto state = std::make_shared<FakeInnerRequestState>();
+        auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+            build_gqa_model_with_dynamic_kv_cache(axis),
+            m_plugin,
+            ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+            fake_inner_factory(state));
+        auto request = compiled->create_infer_request();
+
+        ov::Output<const ov::Node> past_key_port, present_key_port, present_value_port;
+        for (const auto& input : compiled->inputs()) {
+            if (input.get_node()->get_friendly_name() == "past_keys_0") {
+                past_key_port = input;
+            }
+        }
+        for (const auto& output : compiled->outputs()) {
+            if (output.get_node()->get_friendly_name() == "present_keys_0") {
+                present_key_port = output;
+            } else if (output.get_node()->get_friendly_name() == "present_values_0") {
+                present_value_port = output;
+            }
+        }
+        ASSERT_TRUE(past_key_port.get_node());
+        ASSERT_TRUE(present_key_port.get_node());
+        ASSERT_TRUE(present_value_port.get_node());
+
+        auto short_shape = request->get_tensor(past_key_port)->get_shape();
+        short_shape.at(axis) = 4;
+        auto full_shape = short_shape;
+        full_shape.at(axis) = 16;
+
+        // What the static inner model "produced": the fake request never writes, so plant
+        // recognizable content in its present buffers.
+        auto inner_present_key = make_f16_kv_cache_tensor(full_shape, 1000.f);
+        auto inner_present_value = make_f16_kv_cache_tensor(full_shape, 3000.f);
+        state->tensors["present_keys_0"] = inner_present_key;
+        state->tensors["present_values_0"] = inner_present_value;
+
+        request->set_tensor(past_key_port, make_f16_kv_cache_tensor(short_shape, 1.f));
+
+        // 1) Bound at the past's length: accepted, filled, same object and shape handed back.
+        auto short_present = make_f16_kv_cache_tensor(short_shape, 500.f);
+        ASSERT_NO_THROW(request->set_tensor(present_key_port, short_present));
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, inner_present_key._ptr);
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, short_present._ptr);
+        EXPECT_EQ(short_present->get_shape(), short_shape);
+        EXPECT_TRUE(is_kv_cache_prefix_of(short_present, inner_present_key, axis));
+
+        // 2) Bound longer than the result: takes the result's shape, like any dynamic output.
+        auto long_shape = short_shape;
+        long_shape.at(axis) = 8;
+        auto long_present = make_f16_kv_cache_tensor(long_shape, 500.f);
+        request->set_tensor(present_key_port, long_present);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, long_present._ptr);
+        EXPECT_EQ(long_present->get_shape(), short_shape);
+        EXPECT_TRUE(is_kv_cache_prefix_of(long_present, inner_present_key, axis));
+
+        // 3) The paired past input was never touched: the bound length is kept as is.
+        auto value_present = make_f16_kv_cache_tensor(long_shape, 500.f);
+        request->set_tensor(present_value_port, value_present);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(value_present->get_shape(), long_shape);
+        EXPECT_TRUE(is_kv_cache_prefix_of(value_present, inner_present_value, axis));
+
+        // 4) Caller memory too small for the result can't be grown: a clear error.
+        auto tiny_shape = short_shape;
+        tiny_shape.at(axis) = 2;
+        std::vector<ov::float16> tiny_storage(ov::shape_size(tiny_shape));
+        request->set_tensor(present_key_port,
+                            ov::get_tensor_impl(ov::Tensor(ov::element::f16, tiny_shape, tiny_storage.data())));
+        EXPECT_THROW(request->infer(), ov::Exception);
+        request->set_tensor(present_key_port, short_present);
+
+        // 5) Longer than the capacity is still rejected up front.
+        auto too_long_shape = short_shape;
+        too_long_shape.at(axis) = 17;
+        EXPECT_THROW(request->set_tensor(present_key_port, make_f16_kv_cache_tensor(too_long_shape)), ov::Exception);
+
+        // 6) Going back to a full-capacity tensor still binds it directly to the inner request.
+        auto full_present = make_f16_kv_cache_tensor(full_shape, 7.f);
+        request->set_tensor(present_key_port, full_present);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, full_present._ptr);
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, full_present._ptr);
+
+        // A short rebind must detach the old caller's full-size buffer before inference.
+        request->set_tensor(present_key_port, short_present);
+        const auto replacement = state->tensors.at("present_keys_0");
+        ASSERT_NE(replacement._ptr, full_present._ptr);
+        ASSERT_EQ(replacement->get_shape(), full_shape);
+        std::fill_n(static_cast<ov::float16*>(replacement->data()), replacement->get_size(), ov::float16{42.f});
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, short_present._ptr);
+        EXPECT_TRUE(is_kv_cache_prefix_of(short_present, replacement, axis));
+        const auto* old_data = static_cast<const ov::float16*>(full_present->data());
+        for (size_t i = 0; i < full_present->get_size(); ++i) {
+            EXPECT_EQ(old_data[i], ov::float16(7.f + static_cast<float>(i)));
+        }
+    }
+}
+
 TEST_F(GQACompiledModelTest, GetTensorBeforeSetTensorReturnsZeroSizedDynamicAxisNotFullCapacity) {
     // Regression test: get_tensor() on a dynamic-axis input, called before set_tensor(),
     // used to allocate a fallback tensor at full static capacity -- indistinguishable
@@ -1936,11 +2103,12 @@ TEST_F(GQACompiledModelTest, PresentOutputLenReflectsTotalSeqLenEvenWhenPastInpu
     // the same "ambiguous full tensor" ambiguity already fixed for inputs.
     auto model = build_full_gqa_transformer_model(4, 2, /*do_rotary=*/true, PositionSignal::SeqLenPair);
     make_kv_cache_dynamic(model, /*axis=*/2);
+    auto state = std::make_shared<FakeInnerRequestState>();
     auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
         model,
         m_plugin,
         ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
-        fake_inner_factory());
+        fake_inner_factory(state));
     ASSERT_NE(compiled, nullptr);
 
     auto request = compiled->create_infer_request();
@@ -1970,6 +2138,42 @@ TEST_F(GQACompiledModelTest, PresentOutputLenReflectsTotalSeqLenEvenWhenPastInpu
     auto present_tensor = request->get_tensor(present_key_port);
     ASSERT_NE(present_tensor, nullptr);
     EXPECT_EQ(present_tensor->get_shape().at(2), 5u);  // total_seq_len, not the 16-capacity
+
+    *static_cast<int32_t*>(total_seq_len_tensor->data()) = 7;
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_EQ(request->get_tensor(present_key_port)._ptr, present_tensor._ptr);
+    EXPECT_EQ(present_tensor->get_shape().at(2), 7u);
+
+    *static_cast<int32_t*>(total_seq_len_tensor->data()) = 16;
+    ASSERT_NO_THROW(request->infer());
+    const auto full_result = request->get_tensor(present_key_port);
+    EXPECT_EQ(full_result._ptr, state->tensors.at("present_keys_0")._ptr);
+    EXPECT_EQ(full_result->get_shape().at(2), 16u);
+}
+
+TEST_F(GQACompiledModelTest, RejectsForeignDynamicPortsWithMatchingNames) {
+    const ov::AnyMap props{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}};
+    const auto compile = [&] {
+        return std::make_shared<ov::npuw::GQACompiledModel>(build_gqa_model_with_dynamic_kv_cache(2),
+                                                            m_plugin,
+                                                            props,
+                                                            fake_inner_factory());
+    };
+    const auto compiled = compile();
+    const auto foreign = compile();
+    ov::npuw::GQAInferRequest request(compiled);
+    for (const auto& name : {"past_keys_0", "present_keys_0"}) {
+        const auto& ports = std::string{name} == "past_keys_0" ? foreign->inputs() : foreign->outputs();
+        const auto port = std::find_if(ports.begin(), ports.end(), [&](const auto& p) {
+            return p.get_node()->get_friendly_name() == name;
+        });
+        ASSERT_NE(port, ports.end());
+        auto shape = port->get_partial_shape();
+        shape[2] = 1;
+        auto tensor = make_f16_kv_cache_tensor(shape.to_shape());
+        EXPECT_THROW(request.get_tensor(*port), ov::Exception);
+        EXPECT_THROW(request.set_tensor(*port, tensor), ov::Exception);
+    }
 }
 
 TEST(GQACompiledModelCopyKvCachePrefixTest, CopiesPrefixAlongAxis2LeftAligned) {
@@ -2119,6 +2323,35 @@ TEST(GQACompiledModelSerializationTest, RoundTripsTotalSeqLenParamNameAndPresent
 
     EXPECT_EQ(read_name, total_seq_len_param_name);
     EXPECT_EQ(read_map, present_to_past);
+}
+
+TEST_F(GQACompiledModelTest, BindsStaticInputWhenInnerPresentShapeIsDynamic) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionInputs;
+    auto model = build_gqa_model_with_dynamic_kv_cache(2);
+    auto gqa = ov::as_type_ptr<GroupQueryAttention>(model->get_results().front()->input_value(0).get_node_shared_ptr());
+    ASSERT_TRUE(gqa);
+    auto args = gqa->input_values();
+    args.resize(static_cast<size_t>(GroupQueryAttentionInputs::QUERY_SEQLENS),
+                ov::op::v0::Constant::create(ov::element::dynamic, ov::Shape{0}, {}));
+    args.push_back(ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}));
+    gqa->set_arguments(args);
+    model->validate_nodes_and_infer_types();
+
+    auto factory = [&](const auto& inner, const auto& plugin, const auto& props) {
+        EXPECT_TRUE(inner->output(1).get_partial_shape().is_dynamic());
+        return fake_inner_factory()(inner, plugin, props);
+    };
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        model,
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        factory);
+    ov::npuw::GQAInferRequest request(compiled);
+    const auto& port = compiled->inputs().front();
+    const auto tensor = make_f16_kv_cache_tensor(port.get_shape());
+    ASSERT_NO_THROW(request.set_tensor(port, tensor));
+    EXPECT_EQ(request.get_tensor(port)._ptr, tensor._ptr);
 }
 
 // Guards the string-based shape/type round trip for a *bounded* dynamic dimension
@@ -2356,6 +2589,53 @@ TEST(ReshapeToStaticGQATest, SeqlensNameHintFallbackDoesNothingWithoutNameHint) 
     EXPECT_EQ(shape_of("past_keys_sliding"), ov::PartialShape({1, 2, 8192, 16}));
 }
 
+namespace {
+ov::PartialShape reshaped_parameter_shape(const std::shared_ptr<ov::Model>& model,
+                                          const std::string& name,
+                                          size_t max_seq_len,
+                                          std::optional<size_t> sliding_window_size = std::nullopt,
+                                          std::optional<size_t> sliding_window_headroom = std::nullopt) {
+    ov::npuw::ReshapeToStaticGQA(max_seq_len, sliding_window_size, sliding_window_headroom).run_on_model(model);
+    return parameter_shape(model, name);
+}
+}  // namespace
+
+TEST(ReshapeToStaticGQATest, AppManagedSlidingLayerGetsWindowPlusHeadroom) {
+    // Regression test: exports whose sliding cache is evicted by the application keep
+    // sliding_window_cache off, so the op-attribute rule skipped them and every sliding
+    // layer was pinned to the model-wide max_seq_len -- far larger than the buffers the
+    // application binds. They carry the same window, so they get the same rule.
+
+    // Generate (one token per call): the window plus the default 512-token headroom.
+    auto generate = build_gqa_model_with_seqlens_name_hint(/*name_hint=*/true, /*sliding_local_window_size=*/512);
+    EXPECT_EQ(reshaped_parameter_shape(generate, "past_keys_sliding", 32768), ov::PartialShape({1, 2, 1024, 16}));
+    EXPECT_EQ(parameter_shape(generate, "past_values_sliding"), ov::PartialShape({1, 2, 1024, 16}));
+    EXPECT_EQ(parameter_shape(generate, "past_keys_global"), ov::PartialShape({1, 2, 32768, 16}));
+
+    // Generate sharing buffers with a 1024-token prefill: the headroom has to be given.
+    generate = build_gqa_model_with_seqlens_name_hint(true, 512);
+    EXPECT_EQ(reshaped_parameter_shape(generate, "past_keys_sliding", 32768, std::nullopt, 1024),
+              ov::PartialShape({1, 2, 1536, 16}));
+
+    // Prefill: the headroom is the chunk the model takes per call.
+    auto prefill = build_gqa_model_with_seqlens_name_hint(true, 512, /*query_len=*/1024);
+    EXPECT_EQ(reshaped_parameter_shape(prefill, "past_keys_sliding", 32768), ov::PartialShape({1, 2, 1536, 16}));
+    EXPECT_EQ(parameter_shape(prefill, "past_keys_global"), ov::PartialShape({1, 2, 32768, 16}));
+}
+
+TEST(ReshapeToStaticGQATest, ConfiguredSlidingCapacityStillWinsForAppManagedSlidingLayer) {
+    auto model = build_gqa_model_with_seqlens_name_hint(/*name_hint=*/true, /*sliding_local_window_size=*/512);
+    EXPECT_EQ(reshaped_parameter_shape(model, "past_keys_sliding", 32768, /*sliding_window_size=*/1536),
+              ov::PartialShape({1, 2, 1536, 16}));
+}
+
+TEST(ReshapeToStaticGQATest, WindowedAttentionWithoutSlidingSeqlensKeepsFullCapacity) {
+    // local_window_size alone only limits attention; without the "sliding" sequence-length
+    // inputs nothing says the cache itself is window-sized.
+    auto model = build_gqa_model_with_seqlens_name_hint(/*name_hint=*/false, /*sliding_local_window_size=*/512);
+    EXPECT_EQ(reshaped_parameter_shape(model, "past_keys_sliding", 32768), ov::PartialShape({1, 2, 32768, 16}));
+}
+
 TEST(ReshapeToStaticGQATest, AllowsOrdinaryDynamicKvCacheWithoutSlidingWindowCache) {
     // Sanity check: ordinary (sliding_window_cache=false) dynamic KV-cache models must
     // keep reshaping successfully -- the new check must not become overly broad.
@@ -2516,6 +2796,26 @@ TEST_F(GQACompiledModelTest, ImportRejectsNewerORCGQAVersion) {
                                   "GQA blob was produced by a newer NPUW");
 }
 
+TEST_F(GQACompiledModelTest, ImportRejectsOutOfRangeGQACacheAxis) {
+    namespace orc = ov::npuw::orc;
+    using GQA = ov::npuw::GQACompiledModel;
+    std::stringstream stream;
+    orc::write_file_header(stream, orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+    orc::with_section(stream, GQA::kOrcType, 0u, 0u, [&] {
+        orc::with_leaf_section(stream, orc::META_SECTION_TYPE, 0u, [&] {
+            auto meta = orc::Stream::writer(stream);
+            meta& uint64_t{1} & std::string{"past_keys_0"} & std::string{"f16"} & std::string{"[1,2,?,4]"} &
+                std::unordered_set<std::string>{"past_keys_0"};
+            meta& uint64_t{0} & std::unordered_map<std::string, size_t>{{"past_keys_0", 4}};
+            meta& uint32_t{16} & uint32_t{0} & uint32_t{0} & std::optional<std::string>{} &
+                std::unordered_map<std::string, std::string>{};
+        });
+    });
+    OV_EXPECT_THROW_HAS_SUBSTRING(GQA::import_model(stream, m_plugin, {}),
+                                  ov::Exception,
+                                  "Invalid GQA cache axis for input 'past_keys_0'");
+}
+
 TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaMissingOrNonLeafSection) {
     const std::vector<std::function<void(std::ostream&)>> test_section_lambdas = {
         [](std::ostream& stream) {
@@ -2568,7 +2868,7 @@ TEST_F(GQACompiledModelTest, ImportRejectsORCGQARootOverrunningStream) {
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
-                                  "GQA root section claims");
+                                  "ORC section size exceeds available stream data");
 }
 
 TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaOverrunningRoot) {
@@ -2585,11 +2885,12 @@ TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaOverrunningRoot) {
                                         std::fill_n(std::ostreambuf_iterator<char>(stream), 10, 0);
                                     });
                                 });
+    stream.put('\0');
     stream.seekp(pos + static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::TypeId)) +
                      static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::Version)) +
                      static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::SectionFlags)),
                  std::ios::beg);
-    uint64_t altered_meta_size = stream.tellp() + static_cast<std::stringstream::pos_type>(1);
+    uint64_t altered_meta_size = 11u;
     stream.write(reinterpret_cast<const char*>(&altered_meta_size), sizeof(altered_meta_size));
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),

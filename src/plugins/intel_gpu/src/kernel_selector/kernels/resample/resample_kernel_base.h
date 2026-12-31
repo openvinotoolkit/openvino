@@ -51,6 +51,7 @@ protected:
     virtual DispatchData SetDefault(const resample_params& arg) const;
     virtual JitConstants GetJitConstants(const resample_params& params, bool legacy_scale = false) const;
     KernelsData GetCommonKernelsData(const Params& params) const;
+    void GetUpdateDispatchDataFunc(KernelData& kd) const override;
     static size_t GetFeatureBlockSize(const resample_params& params);
     virtual Datatype GetAccumulatorType(const resample_params& params) const;
 };

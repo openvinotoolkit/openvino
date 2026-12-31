@@ -43,7 +43,7 @@ TEST_P(OVCompileModelLoadFromFileTestBaseNPU, BlobWithOVHeaderAligmentCanBeImpor
         configuration.erase(ov::log::level.name());
     }
     EXPECT_THAT(custom_logger.str(),
-                ::testing::HasSubstr("getGraphDescriptor - set ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT"));
+                ::testing::HasSubstr("parseGraph - set ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT"));
 }
 
 }  // namespace behavior

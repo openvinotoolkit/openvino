@@ -56,13 +56,14 @@ class TRANSFORMATIONS_API ConvertGatherMatmulToGatherMatmulCompressed : public o
 public:
     OPENVINO_MATCHER_PASS_RTTI("ConvertGatherMatmulToGatherMatmulCompressed");
 
+    // Arguments: compressed op candidate, IC, OC, decompression group size along IC
     using SupportsPredicate =
         std::function<bool(const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>&, size_t, size_t, size_t)>;
 
     ConvertGatherMatmulToGatherMatmulCompressed(const std::vector<ov::element::Type>& supported_activation_types,
                                                 const std::vector<ov::element::Type>& supported_weights_types,
                                                 const SupportsPredicate& supports_config = nullptr,
-                                                bool convert_u4zp_to_u8 = false);
+                                                const ov::element::TypeVector& convert_zp_types_to_u8 = {});
 };
 
 }  // namespace ov::pass

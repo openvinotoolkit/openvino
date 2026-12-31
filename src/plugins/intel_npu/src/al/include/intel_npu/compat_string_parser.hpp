@@ -94,6 +94,9 @@
 
 namespace intel_npu::compat {
 
+constexpr char LIST_START_DELIMITER = '[';
+constexpr char LIST_END_DELIMITER = ']';
+
 class Parser {
 public:
     using attr_map_type = std::map<std::string, std::string, std::less<>>;
@@ -301,7 +304,7 @@ inline void Parser::parseExpr() {
 inline void Parser::parseAttr() {
     auto name = parseName();
     expect('=');
-    if (peek() == '[') {
+    if (peek() == LIST_START_DELIMITER) {
         nest();
         startCapture(CaptureMode::ATTR);
         parseList();
@@ -321,13 +324,13 @@ inline void Parser::parseAttr() {
 // list ::= '[' string ('|' string)* ']'
 inline std::vector<std::string_view> Parser::parseList() {
     std::vector<std::string_view> items;
-    expect('[');
+    expect(LIST_START_DELIMITER);
     items.push_back(parseString());
     while (peek() == '|') {
         nextc();  // '|'
         items.push_back(parseString());
     }
-    expect(']');
+    expect(LIST_END_DELIMITER);
     return items;
 }
 

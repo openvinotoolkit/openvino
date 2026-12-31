@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -42,6 +44,11 @@ protected:
 
     ov::OutputVector decompose(std::shared_ptr<ov::op::internal::GroupQueryAttention> node);
     virtual std::unique_ptr<KVCacheMetadata> create_metadata();
+    // Pads a static past to the present length when the op declares a larger present; no-op for AUTO.
+    std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> pad_past_to_present(
+        const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
+        const ov::Output<ov::Node>& past_key,
+        const ov::Output<ov::Node>& past_value);
     virtual KVCacheOutputs construct_kvcache(const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
                                              const ov::Output<ov::Node>& past_key,
                                              const ov::Output<ov::Node>& past_value,
