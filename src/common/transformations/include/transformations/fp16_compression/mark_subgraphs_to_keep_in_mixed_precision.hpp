@@ -10,6 +10,12 @@
 namespace ov {
 namespace pass {
 
+namespace detail {
+TRANSFORMATIONS_API void mark_stop_propagate_up(ov::Input<ov::Node> input);
+TRANSFORMATIONS_API bool is_stop_propagate_up(const ov::Input<ov::Node>& input);
+TRANSFORMATIONS_API void erase_stop_propagate_up(ov::Input<ov::Node> input);
+}  // namespace detail
+
 class TRANSFORMATIONS_API MarkSugraphsToKeepInMixedPrecision;
 
 constexpr auto float16_min_normalized = float16::from_bits(0x0400);
