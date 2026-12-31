@@ -103,6 +103,7 @@ public:
 TEST_P(PadFusionTestFixture, CompareFunctions) {
     const auto& [pad_factory, model_factory] = this->GetParam();
 
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
     model_factory->setup(pad_factory, manager);
     model = model_factory->model;
     model_ref = model_factory->model_ref;
@@ -799,6 +800,134 @@ TEST_BODY(NegativePadPreservation) {
     // Reference function is equal to function
 }
 
+TEST_BODY(PadFusionConvolutionBackpropDataStrided) {
+    Shape data_shape{1, 3, 14, 14};
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        auto pads_begin = Constant::create(element::i32, Shape{4}, {0, 0, 1, 1});
+        auto pads_end = Constant::create(element::i32, Shape{4}, {0, 0, 2, 1});
+        auto pad = pad_factory->create(data, pads_begin, pads_end, op::PadMode::CONSTANT);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{3, 2, 5, 5});
+        auto conv = std::make_shared<ConvolutionBackpropData>(pad,
+                                                              filters,
+                                                              Strides{2, 3},
+                                                              CoordinateDiff{3, 4},
+                                                              CoordinateDiff{5, 4},
+                                                              Shape{1, 1});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+        manager.register_pass<ov::pass::PadFusion>();
+    }
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{3, 2, 5, 5});
+        auto conv = std::make_shared<ConvolutionBackpropData>(data,
+                                                              filters,
+                                                              Strides{2, 3},
+                                                              CoordinateDiff{1, 1},
+                                                              CoordinateDiff{1, 1},
+                                                              Shape{1, 1});
+
+        model_ref = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+    }
+}
+
+TEST_BODY(PadFusionGroupConvolutionBackpropDataStrided) {
+    Shape data_shape{1, 4, 14, 14};
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        auto pads_begin = Constant::create(element::i32, Shape{4}, {0, 0, 1, 1});
+        auto pads_end = Constant::create(element::i32, Shape{4}, {0, 0, 2, 1});
+        auto pad = pad_factory->create(data, pads_begin, pads_end, op::PadMode::CONSTANT);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{2, 2, 1, 5, 5});
+        auto conv = std::make_shared<GroupConvolutionBackpropData>(pad,
+                                                                   filters,
+                                                                   Strides{2, 3},
+                                                                   CoordinateDiff{3, 4},
+                                                                   CoordinateDiff{5, 4},
+                                                                   Shape{1, 1});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+        manager.register_pass<ov::pass::PadFusion>();
+    }
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{2, 2, 1, 5, 5});
+        auto conv = std::make_shared<GroupConvolutionBackpropData>(data,
+                                                                   filters,
+                                                                   Strides{2, 3},
+                                                                   CoordinateDiff{1, 1},
+                                                                   CoordinateDiff{1, 1},
+                                                                   Shape{1, 1});
+
+        model_ref = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+    }
+}
+
+TEST_BODY(NegativePadFusionConvolutionBackpropDataStridedTooSmallPad) {
+    Shape data_shape{1, 3, 14, 14};
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        auto pads_begin = Constant::create(element::i32, Shape{4}, {0, 0, 1, 1});
+        auto pads_end = Constant::create(element::i32, Shape{4}, {0, 0, 1, 1});
+        auto pad = pad_factory->create(data, pads_begin, pads_end, op::PadMode::CONSTANT);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{3, 2, 5, 5});
+        auto conv = std::make_shared<ConvolutionBackpropData>(pad,
+                                                              filters,
+                                                              Strides{2, 2},
+                                                              CoordinateDiff{1, 1},
+                                                              CoordinateDiff{1, 1},
+                                                              Shape{1, 1});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+        manager.register_pass<ov::pass::PadFusion>();
+    }
+    // Reference function is equal to function
+}
+
+TEST_BODY(NegativePadFusionConvolutionBackpropDataStridedPadOverflow) {
+    Shape data_shape{1, 3, 4, 4};
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        // The Pad value multiplied by the stride does not fit in 64 bits.
+        auto pads_begin = Constant::create(element::i64, Shape{4}, {0ll, 0ll, 1ll << 62, 0ll});
+        auto pads_end = Constant::create(element::i64, Shape{4}, {0, 0, 0, 0});
+        auto pad = pad_factory->create(data, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{3, 8, 3, 3});
+        auto conv = std::make_shared<ConvolutionBackpropData>(pad,
+                                                              filters,
+                                                              Strides{4, 4},
+                                                              CoordinateDiff{1, 1},
+                                                              CoordinateDiff{1, 1},
+                                                              Strides{1, 1});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+
+        manager.register_pass<ov::pass::PadFusion>();
+    }
+}
+
+TEST_BODY(NegativePadFusionGroupConvolutionBackpropDataStridedTooSmallPad) {
+    Shape data_shape{1, 4, 14, 14};
+    {
+        auto data = std::make_shared<Parameter>(element::f32, data_shape);
+        auto pads_begin = Constant::create(element::i32, Shape{4}, {0, 0, 1, 1});
+        auto pads_end = Constant::create(element::i32, Shape{4}, {0, 0, 1, 1});
+        auto pad = pad_factory->create(data, pads_begin, pads_end, op::PadMode::CONSTANT);
+        auto filters = std::make_shared<Parameter>(element::f32, Shape{2, 2, 1, 5, 5});
+        auto conv = std::make_shared<GroupConvolutionBackpropData>(pad,
+                                                                   filters,
+                                                                   Strides{2, 2},
+                                                                   CoordinateDiff{1, 1},
+                                                                   CoordinateDiff{1, 1},
+                                                                   Shape{1, 1});
+
+        model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+        manager.register_pass<ov::pass::PadFusion>();
+    }
+    // Reference function is equal to function
+}
+
 namespace {
 
 #undef CREATE_MODEL_FACTORY
@@ -827,7 +956,12 @@ std::vector<TestModelFactoryPtr> model_factories = {
     CREATE_MODEL_FACTORY(NegativePadFusionAvgPoolExcludePad),
     CREATE_MODEL_FACTORY(NegativePadFusionAvgPoolDontExcludePad),
     CREATE_MODEL_FACTORY(NegativePadFusionConvolution),
-    CREATE_MODEL_FACTORY(NegativePadFusionGroupConvolution)};
+    CREATE_MODEL_FACTORY(NegativePadFusionGroupConvolution),
+    CREATE_MODEL_FACTORY(PadFusionConvolutionBackpropDataStrided),
+    CREATE_MODEL_FACTORY(PadFusionGroupConvolutionBackpropDataStrided),
+    CREATE_MODEL_FACTORY(NegativePadFusionConvolutionBackpropDataStridedTooSmallPad),
+    CREATE_MODEL_FACTORY(NegativePadFusionGroupConvolutionBackpropDataStridedTooSmallPad),
+    CREATE_MODEL_FACTORY(NegativePadFusionConvolutionBackpropDataStridedPadOverflow)};
 
 #undef CREATE_PAD_FACTORY
 #define CREATE_PAD_FACTORY(type_name, type_str) CreatePadFactory<type_name>(type_str)
