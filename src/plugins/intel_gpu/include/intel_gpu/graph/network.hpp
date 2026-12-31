@@ -184,6 +184,7 @@ public:
     void preallocate_shape_info_buffers();
     void set_arguments();
     // Implementation specific calls
+    bool is_node_shape_infer_dep(const primitive_id& id) const;
     bool does_node_need_lockable_output(const primitive_id& id) const;
     // Returns whether the buffer of network output `output_id` may be the buffer of network input `input_id`.
     bool may_alias(const primitive_id& output_id, const primitive_id& input_id) const;

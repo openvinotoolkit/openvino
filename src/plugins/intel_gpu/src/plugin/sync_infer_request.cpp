@@ -1133,7 +1133,8 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_batched_input(size_t in
         if (m_identity_beam_idx_inputs.count(internal_names[0]) != 0) {
             check_identity_beam_idx(merged_tensor, internal_names[0]);
         }
-        auto events = prepare_input(internal_names[0], input_idx, port, {merged_tensor, TensorOwner::PLUGIN});
+        // the merged host tensor is freed on return, so an upload from it has to finish first
+        auto events = prepare_input(internal_names[0], input_idx, port, {merged_tensor, TensorOwner::PLUGIN}, is_host);
         std::move(events.begin(), events.end(), std::back_inserter(ret_events));
     } else {
         OPENVINO_ASSERT(user_tensors.size() == internal_names.size(), "[GPU] Internal names and user tensors size mismatch");
@@ -1190,6 +1191,10 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     auto device_tensor_et = convert_to_supported_device_type(element_type);
     bool convert_needed = is_convert_required(element_type, device_tensor_et);
+    // Shape infer reads such an input on the host. A copy in device memory would need a blocking read back.
+    constexpr size_t max_shared_shape_infer_input_bytes = 1024;
+    const bool small_shape_infer_input =
+        user_tensor->get_byte_size() <= max_shared_shape_infer_input_bytes && network->is_node_shape_infer_dep(internal_name);
 
     if (is_remote_tensor_impl) {
         if (convert_needed) {
@@ -1197,7 +1202,10 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         } else {
             m_plugin_inputs[input_idx] = user_tensor_wrapper;
         }
-    } else if (is_usm_host_tensor && !convert_needed) {
+    } else if (is_usm_host_tensor && !convert_needed &&
+               (can_use_usm_host(engine, total_output_bytes) || need_lockable_mem || small_shape_infer_input)) {
+        // On a discrete GPU, a kernel reads system memory through PCIe. Share the user tensor only if USM host is permitted
+        // or the host must read the input. If not, copy the tensor to device memory.
         if (element_type != ::data_type_for_remote_tensor(element_type)) {
             m_plugin_inputs[input_idx] = {std::make_shared<RemoteTensorImpl>(m_context,
                                                                              user_tensor->get_shape(),
