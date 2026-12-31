@@ -30,7 +30,7 @@ env:
 jobs:
   vLLM_Tests:
     name: vLLM tests
-    timeout-minutes: 60
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}

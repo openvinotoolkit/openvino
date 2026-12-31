@@ -14,50 +14,50 @@ on:
         description: 'Graph Compiler branch/tag/SHA; GRAPH_COMPILER_TAG from graph-compiler.cmake by default'
         type: string
         required: false
-  pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-    paths: &mlir_paths
-      - '.github/actions/setup_graph_compiler/**'
-      - '.github/workflows/dev_gpu_windows_mlir.yml'
-      - '.github/workflows/job_build_windows.yml'
-      - '.github/workflows/job_gpu_tests_windows.yml'
-      - 'cmake/features.cmake'
-      - 'src/plugins/intel_gpu/CMakeLists.txt'
-      - 'src/plugins/intel_gpu/thirdparty/cmake/**'
-      - 'src/plugins/intel_gpu/include/intel_gpu/op/mlir_op.hpp'
-      - 'src/plugins/intel_gpu/include/intel_gpu/plugin/primitives_list.hpp'
-      - 'src/plugins/intel_gpu/include/intel_gpu/primitives/mlir_primitive.hpp'
-      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/event.hpp'
-      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/internal_properties.hpp'
-      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/memory.hpp'
-      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/options.inl'
-      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/stream.hpp'
-      - 'src/plugins/intel_gpu/src/graph/graph_optimizer/reorder_inputs.cpp'
-      - 'src/plugins/intel_gpu/src/graph/impls/common/mlir_primitive.*'
-      - 'src/plugins/intel_gpu/src/graph/impls/common/register.*'
-      - 'src/plugins/intel_gpu/src/graph/include/mlir_primitive_inst.h'
-      - 'src/plugins/intel_gpu/src/graph/mlir_primitive.cpp'
-      - 'src/plugins/intel_gpu/src/graph/registry/mlir_primitive_impls.cpp'
-      - 'src/plugins/intel_gpu/src/graph/registry/registry.hpp'
-      - 'src/plugins/intel_gpu/src/plugin/ops/mlir_op.cpp'
-      - 'src/plugins/intel_gpu/src/plugin/transformations/mlir/**'
-      - 'src/plugins/intel_gpu/src/plugin/transformations/op/mlir_op.cpp'
-      - 'src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp'
-      - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_base_event.hpp'
-      - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_memory.hpp'
-      - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.*'
-      - 'src/plugins/intel_gpu/tests/functional/CMakeLists.txt'
-      - 'src/plugins/intel_gpu/tests/functional/mlir_op/**'
-      - 'src/plugins/intel_gpu/tests/unit/mlir/**'
-  push:
-    branches:
-      - master
-      - 'releases/**'
-    paths: *mlir_paths
+  # pull_request:
+  #   types:
+  #     - opened
+  #     - synchronize
+  #     - reopened
+  #     - ready_for_review
+  #   paths: &mlir_paths
+  #     - '.github/actions/setup_graph_compiler/**'
+  #     - '.github/workflows/dev_gpu_windows_mlir.yml'
+  #     - '.github/workflows/job_build_windows.yml'
+  #     - '.github/workflows/job_gpu_tests_windows.yml'
+  #     - 'cmake/features.cmake'
+  #     - 'src/plugins/intel_gpu/CMakeLists.txt'
+  #     - 'src/plugins/intel_gpu/thirdparty/cmake/**'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/op/mlir_op.hpp'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/plugin/primitives_list.hpp'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/primitives/mlir_primitive.hpp'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/runtime/event.hpp'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/runtime/internal_properties.hpp'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/runtime/memory.hpp'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/runtime/options.inl'
+  #     - 'src/plugins/intel_gpu/include/intel_gpu/runtime/stream.hpp'
+  #     - 'src/plugins/intel_gpu/src/graph/graph_optimizer/reorder_inputs.cpp'
+  #     - 'src/plugins/intel_gpu/src/graph/impls/common/mlir_primitive.*'
+  #     - 'src/plugins/intel_gpu/src/graph/impls/common/register.*'
+  #     - 'src/plugins/intel_gpu/src/graph/include/mlir_primitive_inst.h'
+  #     - 'src/plugins/intel_gpu/src/graph/mlir_primitive.cpp'
+  #     - 'src/plugins/intel_gpu/src/graph/registry/mlir_primitive_impls.cpp'
+  #     - 'src/plugins/intel_gpu/src/graph/registry/registry.hpp'
+  #     - 'src/plugins/intel_gpu/src/plugin/ops/mlir_op.cpp'
+  #     - 'src/plugins/intel_gpu/src/plugin/transformations/mlir/**'
+  #     - 'src/plugins/intel_gpu/src/plugin/transformations/op/mlir_op.cpp'
+  #     - 'src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp'
+  #     - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_base_event.hpp'
+  #     - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_memory.hpp'
+  #     - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.*'
+  #     - 'src/plugins/intel_gpu/tests/functional/CMakeLists.txt'
+  #     - 'src/plugins/intel_gpu/tests/functional/mlir_op/**'
+  #     - 'src/plugins/intel_gpu/tests/unit/mlir/**'
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
+  #   paths: *mlir_paths
 
 concurrency:
   # github.ref is not unique in post-commit

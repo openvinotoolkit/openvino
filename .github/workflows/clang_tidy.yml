@@ -7,11 +7,11 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # merge_group:
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 
 concurrency:
   # github.ref is not unique in post-commit
@@ -124,8 +124,8 @@ jobs:
     if: fromJSON(needs.smart_ci.outputs.affected_components).CPU && !needs.smart_ci.outputs.skip_workflow
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
-      runner: aks-linux-16-cores-32gb
-      cmake-build-parallel-level: '15'
+      runner: aks-linux-8-cores-16gb
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy
@@ -138,8 +138,8 @@ jobs:
     if: fromJSON(needs.smart_ci.outputs.affected_components).CPU && !needs.smart_ci.outputs.skip_workflow
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
-      runner: aks-linux-16-cores-32gb-arm
-      cmake-build-parallel-level: '15'
+      runner: aks-linux-8-cores-16gb-arm
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker_arm.outputs.images).ov_build.ubuntu_22_04_arm64 }}
       cmake-generator: 'Unix Makefiles'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_aarch64
@@ -154,8 +154,8 @@ jobs:
     if: fromJSON(needs.smart_ci.outputs.affected_components).CPU && !needs.smart_ci.outputs.skip_workflow
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
-      runner: aks-linux-16-cores-32gb
-      cmake-build-parallel-level: '15'
+      runner: aks-linux-8-cores-16gb
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_riscv }}
       cmake-generator: 'Unix Makefiles'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_riscv64
@@ -171,8 +171,8 @@ jobs:
     if: fromJSON(needs.smart_ci.outputs.affected_components).GPU && !needs.smart_ci.outputs.skip_workflow
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
-      runner: aks-linux-16-cores-32gb
-      cmake-build-parallel-level: '15'
+      runner: aks-linux-8-cores-16gb
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_gpu

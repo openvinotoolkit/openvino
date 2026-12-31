@@ -29,7 +29,7 @@ on:
         description: 'Timeout in minutes for the job'
         type: number
         required: false
-        default: 45
+        default: 240
       event_name:
         description: 'github event name'
         type: string

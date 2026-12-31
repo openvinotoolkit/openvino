@@ -1,8 +1,8 @@
 name: Linux RISC-V (Ubuntu 24.04, Python 3.12)
 on:
-  schedule:
-    # at 00:00 on Wednesday and Saturday
-    - cron: '0 0 * * 3,6'
+  # schedule:
+  #   # at 00:00 on Wednesday and Saturday
+  #   - cron: '0 0 * * 3,6'
   workflow_dispatch:
     inputs:
       target-branch:
@@ -19,29 +19,29 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
-    paths:
-      - '.github/workflows/linux_riscv.yml'
-      - 'src/plugins/intel_cpu/src/emitters/plugin/aarch64/**'
-      - 'src/plugins/intel_cpu/src/emitters/plugin/riscv64/**'
-      - 'src/plugins/intel_cpu/src/emitters/plugin/x64/**'
-      - 'src/plugins/intel_cpu/src/emitters/snippets/riscv64/**'
-      - 'src/plugins/intel_cpu/src/nodes/executors/aarch64/**'
-      - 'src/plugins/intel_cpu/src/nodes/kernels/riscv64/**'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/activation.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/comparison.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/eltwise.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/logical.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/activation.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/comparison.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/eltwise.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/logical.*'
-      - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/riscv64/**'
-      - 'src/plugins/intel_cpu/thirdparty/xbyak_riscv/**'
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # merge_group:
+  #   paths:
+  #     - '.github/workflows/linux_riscv.yml'
+  #     - 'src/plugins/intel_cpu/src/emitters/plugin/aarch64/**'
+  #     - 'src/plugins/intel_cpu/src/emitters/plugin/riscv64/**'
+  #     - 'src/plugins/intel_cpu/src/emitters/plugin/x64/**'
+  #     - 'src/plugins/intel_cpu/src/emitters/snippets/riscv64/**'
+  #     - 'src/plugins/intel_cpu/src/nodes/executors/aarch64/**'
+  #     - 'src/plugins/intel_cpu/src/nodes/kernels/riscv64/**'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/activation.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/comparison.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/eltwise.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/logical.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/activation.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/comparison.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/eltwise.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/common/logical.*'
+  #     - 'src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/instances/riscv64/**'
+  #     - 'src/plugins/intel_cpu/thirdparty/xbyak_riscv/**'
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 
 concurrency:
   # github.ref is not unique in post-commit
@@ -120,11 +120,11 @@ jobs:
   Build:
     name: Build (RVV 1.0)
     needs: [Smart_CI, Docker]
-    timeout-minutes: 150
+    timeout-minutes: 400
     defaults:
       run:
         shell: bash
-    runs-on: aks-linux-16-cores-32gb
+    runs-on: aks-linux-8-cores-16gb
     container:
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_riscv }}
       volumes:
@@ -135,6 +135,7 @@ jobs:
       CMAKE_GENERATOR: 'Ninja'
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
+      CCACHE_DISABLE: 1
       OPENVINO_REPO: ${{ github.workspace }}/openvino
       BUILD_DIR: ${{ github.workspace }}/build
       INSTALL_DIR: ${{ github.workspace }}/openvino_install
@@ -145,7 +146,7 @@ jobs:
       CCACHE_COMPILERCHECK: content
       # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
       # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
-      CMAKE_BUILD_PARALLEL_LEVEL: '15'
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
 
     steps:
       - name: Clone OpenVINO

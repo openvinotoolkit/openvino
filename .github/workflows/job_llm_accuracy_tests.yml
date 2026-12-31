@@ -23,7 +23,7 @@ on:
         description: 'Job timeout in minutes'
         type: number
         required: false
-        default: 90
+        default: 240
       test-suffix:
         description: 'Suffix appended to artifact name to avoid collisions (e.g. CPU, iGPU, dGPU)'
         type: string

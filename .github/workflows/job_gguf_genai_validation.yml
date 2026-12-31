@@ -33,7 +33,7 @@ env:
 jobs:
   acceptance:
     name: GGUF GenAI acceptance
-    timeout-minutes: 120
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}

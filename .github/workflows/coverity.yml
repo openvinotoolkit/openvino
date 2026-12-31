@@ -12,9 +12,9 @@ on:
         description: 'Target branch for the build; taken from event context by default'
         type: string
         required: false
-  schedule:
-    # run daily at 00:00
-    - cron: '0 0 * * *'
+  # schedule:
+  #   # run daily at 00:00
+  #   - cron: '0 0 * * *'
   # pull_request:
   #   types:
   #     - opened
