@@ -82,3 +82,32 @@ class TestHannWindow(PytorchLayerTest):
     def test_hann_window(self, window_size, dtype, out, out_dtype,  periodic, ie_device, precision, ir_version):
         self._test(*self.create_model(periodic, dtype, out), ie_device, precision,
                    ir_version, kwargs_to_prepare_input={"window_size": window_size, "out": out, "out_dtype": out_dtype})
+
+
+class TestHannWindowConstSize(PytorchLayerTest):
+    def _prepare_input(self):
+        return (self.random.randn(10),)
+
+    def create_model(self, kwargs):
+        import torch
+
+        class aten_hann_window(torch.nn.Module):
+            def forward(self, x):
+                return x * torch.hann_window(10, **kwargs)
+
+        return aten_hann_window(), "aten::hann_window"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("periodic", [None, False, True])
+    @pytest.mark.parametrize("dtype", [None, "float32", "float64"])
+    def test_hann_window_const_size(self, periodic, dtype, ie_device, precision, ir_version):
+        import torch
+
+        kwargs = {}
+        if periodic is not None:
+            kwargs["periodic"] = periodic
+        if dtype is not None:
+            kwargs["dtype"] = getattr(torch, dtype)
+        self._test(*self.create_model(kwargs), ie_device, precision, ir_version, trace_model=True)
