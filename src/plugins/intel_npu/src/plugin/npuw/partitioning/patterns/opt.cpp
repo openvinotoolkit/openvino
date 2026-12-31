@@ -52,6 +52,15 @@ bool is_supported_act_rank(const ov::Shape& act_shape, const bool mm_dq_full) {
     return act_shape.size() == 3 || (act_shape.size() == 4 && !mm_dq_full);
 }
 
+// Only the permute-only mode accepts a rank-2 activation; the split-by-groups (full) mode needs rank 3.
+bool is_single_token_act(const ov::Shape& act_shape, const bool mm_dq_full) {
+    return (act_shape.size() == 3 && act_shape[1] == 1) || (act_shape.size() == 2 && act_shape[0] == 1 && !mm_dq_full);
+}
+
+bool is_multi_token_act(const ov::Shape& act_shape, const bool mm_dq_full) {
+    return (act_shape.size() == 3 && act_shape[1] > 1) || (act_shape.size() == 2 && act_shape[0] > 1 && !mm_dq_full);
+}
+
 }  // namespace
 
 Context::Context(std::shared_ptr<const ov::Model> model, std::size_t param_base_idx)
@@ -419,6 +428,10 @@ DQMatMulCWi_Transpose::DQMatMulCWi_Transpose(Context::Ref ctx) {
 //                                                              to(f32)
 // WHERE:
 //     W* : [32,11008,128]
+//
+// The scheme above is the split-by-groups mode (mm_dq_full) and needs a rank-3 Act. In the permute-only mode
+// the Act is not changed and can also be rank 2 ([1, 4096]): W and S are permuted to [32,11008,128] and
+// [32,11008,1], a Transpose is inserted before the weight Reshape, and the MatMul gets transpose_b=true.
 
 DQMatMulGQi::DQMatMulGQi(Context::Ref ctx) {
     auto qweight = opp::wrap_type<ov::op::v0::Parameter>();
@@ -452,7 +465,7 @@ DQMatMulGQi::DQMatMulGQi(Context::Ref ctx) {
         if (ov::element::i4 == matched_qweight->get_element_type() && qweight_shape.size() == 3 &&
             (ov::element::f32 == matched_qcoeff->get_element_type() ||
              ov::element::f16 == matched_qcoeff->get_element_type()) &&
-            qcoeff_shape.size() == 3 && act_shape.size() == 3 && act_shape[1] == 1 &&  // single-token case
+            qcoeff_shape.size() == 3 && is_single_token_act(act_shape, ctx.get().mm_dq_full) &&  // single-token case
             qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[1] == 1 && qcoeff_shape[2] == qweight_shape[2] &&
             !matched_matmul->get_transpose_a() && !matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
@@ -717,6 +730,10 @@ DQMatMulGQ2i::DQMatMulGQ2i(Context::Ref ctx) {
 //                                                                             to(f32)
 // WHERE:
 //     W* : [32,11008,128]
+//
+// The scheme above is the split-by-groups mode (mm_dq_full) and needs a rank-3 Act. In the permute-only mode
+// the Act is not changed and can also be rank 2 ([N, 4096]): W and S are permuted to [32,11008,128] and
+// [32,11008,1], a Transpose is inserted before the weight Reshape, and the MatMul gets transpose_b=true.
 DQMatMulGQiP::DQMatMulGQiP(Context::Ref ctx) {
     auto qweight = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcoeff = opp::wrap_type<ov::op::v0::Parameter>();
@@ -748,7 +765,7 @@ DQMatMulGQiP::DQMatMulGQiP(Context::Ref ctx) {
         if (ov::element::i4 == matched_qweight->get_element_type() && qweight_shape.size() == 3 &&
             (ov::element::f32 == matched_qcoeff->get_element_type() ||
              ov::element::f16 == matched_qcoeff->get_element_type()) &&
-            qcoeff_shape.size() == 3 && act_shape.size() == 3 && act_shape[1] > 1 &&  // multi-token case
+            qcoeff_shape.size() == 3 && is_multi_token_act(act_shape, ctx.get().mm_dq_full) &&  // multi-token case
             qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[1] == 1 && qcoeff_shape[2] == qweight_shape[2] &&
             !matched_matmul->get_transpose_a() && !matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {

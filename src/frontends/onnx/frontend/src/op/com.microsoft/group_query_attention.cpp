@@ -274,6 +274,34 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
         ov_op_inputs.push_back(onnx_op_inputs[query_seqlens_index]);
     }
 
+    // ORT sizes a preallocated past's present as max(past_rows, total_sequence_length): kept in place or grown by the
+    // new rows, a runtime choice. The declared present_key length tells which one the model expects; any other declared
+    // length gets ORT's runtime-sized present. The mode is set only where the op writes a static past in place (see
+    // GroupQueryAttentionPresentKV); an absent past is an empty rank-1 Constant by now, so it stays AUTO.
+    const auto present_kv = [&] {
+        using PresentKV = internal::GroupQueryAttentionPresentKV;
+        const auto declared = node.get_output_partial_shape(1);
+        const auto& past_ps = ov_op_inputs[3].get_partial_shape();
+        const auto& kv_ps = ov_op_inputs[1].get_partial_shape();
+        const auto& query_ps = ov_op_inputs[0].get_partial_shape();
+        const auto static_rows = [](const ov::PartialShape& ps) {
+            return ps.rank().is_static() && ps.size() == 4 && ps[2].is_static();
+        };
+        const bool shared_kv = static_rows(kv_ps) && kv_ps[2].get_length() == 0;
+        if (kv_cache_bit_width != 0 || sliding_window_cache != 0 ||
+            common::is_input_valid(onnx_op_inputs, query_seqlens_index) || shared_kv || declared.rank().is_dynamic() ||
+            declared.size() != 4 || !static_rows(past_ps) || !static_rows(kv_ps) || !static_rows(query_ps) ||
+            past_ps[2].get_length() == 0 || declared[2] == past_ps[2]) {
+            return PresentKV::AUTO;
+        }
+        // A declared past + new length does not prove the step grows: ORT still returns max(past_rows,
+        // total_sequence_length), so the length is only a hint and the runtime value decides.
+        if (common::is_input_valid(onnx_op_inputs, 6)) {
+            return PresentKV::RUNTIME;
+        }
+        return declared[2] == past_ps[2] + kv_ps[2] ? PresentKV::GROWING : PresentKV::AUTO;
+    }();
+
     // smooth_softmax's ONNX schema default is -1, not 0, yet ORT's own CPU/CUDA kernels enable it only when
     // the value is exactly 1. Comparing == 1 (not != 0) keeps a graph that never set the attribute from
     // silently getting the smooth-softmax sink path.
@@ -293,7 +321,8 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
                causal != 0,
                softcap,
                qk_norm_epsilon,
-               static_cast<internal::GroupQueryAttentionQKOutput>(qk_output))
+               static_cast<internal::GroupQueryAttentionQKOutput>(qk_output),
+               present_kv)
         ->outputs();
 }
 

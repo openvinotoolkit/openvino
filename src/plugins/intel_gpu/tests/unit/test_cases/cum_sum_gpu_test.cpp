@@ -128,6 +128,19 @@ static std::vector<T1> vectorCast(const std::vector<T2>& vec) {
                             ::testing::Values(format::bfwzyx), ::testing::ValuesIn(axes[5]),  \
                             ::testing::ValuesIn(variants), ::testing::ValuesIn(variants), ::testing::Values(false)
 
+// For integer types axes 1-2 only need the highest axis of each rank (all exclusive/reverse combinations).
+// Axis 0 has a single axis, so integer types use CASE_CUM_SUM_AXIS_0 directly.
+// Axes 3-5 run the full grid for every type: the kernel index is counted from the end, so each variant is distinct.
+// fp16/fp32 keep the full grid for all axes.
+#define CASE_CUM_SUM_AXIS_1_LAST ::testing::Values(2), ::testing::Values(5), ::testing::Values(1), \
+                            ::testing::Values(1), ::testing::Values(1), ::testing::Values(1), \
+                            ::testing::Values(format::bfyx), ::testing::Values(1),       \
+                            ::testing::ValuesIn(variants), ::testing::ValuesIn(variants), ::testing::Values(false)
+#define CASE_CUM_SUM_AXIS_2_LAST ::testing::Values(5), ::testing::Values(5), ::testing::Values(1), \
+                            ::testing::Values(1), ::testing::Values(5), ::testing::Values(1), \
+                            ::testing::Values(format::bfyx), ::testing::Values(2),       \
+                            ::testing::ValuesIn(variants), ::testing::ValuesIn(variants), ::testing::Values(false)
+
 using cum_sum_test_params = std::tuple<int,            // batch
                                        int,            // feature
                                        int,            // w
@@ -245,15 +258,15 @@ INSTANTIATE_TEST_SUITE_P(axis_0, cum_sum_gpu_uint8, ::testing::Combine(CASE_CUM_
 
 INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_fp16, ::testing::Combine(CASE_CUM_SUM_AXIS_1));
 INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_fp32, ::testing::Combine(CASE_CUM_SUM_AXIS_1));
-INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_int32, ::testing::Combine(CASE_CUM_SUM_AXIS_1));
-INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_int64, ::testing::Combine(CASE_CUM_SUM_AXIS_1));
-INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_uint8, ::testing::Combine(CASE_CUM_SUM_AXIS_1));
+INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_int32, ::testing::Combine(CASE_CUM_SUM_AXIS_1_LAST));
+INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_int64, ::testing::Combine(CASE_CUM_SUM_AXIS_1_LAST));
+INSTANTIATE_TEST_SUITE_P(axis_1, cum_sum_gpu_uint8, ::testing::Combine(CASE_CUM_SUM_AXIS_1_LAST));
 
 INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_fp16, ::testing::Combine(CASE_CUM_SUM_AXIS_2));
 INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_fp32, ::testing::Combine(CASE_CUM_SUM_AXIS_2));
-INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_int32, ::testing::Combine(CASE_CUM_SUM_AXIS_2));
-INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_int64, ::testing::Combine(CASE_CUM_SUM_AXIS_2));
-INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_uint8, ::testing::Combine(CASE_CUM_SUM_AXIS_2));
+INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_int32, ::testing::Combine(CASE_CUM_SUM_AXIS_2_LAST));
+INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_int64, ::testing::Combine(CASE_CUM_SUM_AXIS_2_LAST));
+INSTANTIATE_TEST_SUITE_P(axis_2, cum_sum_gpu_uint8, ::testing::Combine(CASE_CUM_SUM_AXIS_2_LAST));
 
 INSTANTIATE_TEST_SUITE_P(axis_3, cum_sum_gpu_fp16, ::testing::Combine(CASE_CUM_SUM_AXIS_3));
 INSTANTIATE_TEST_SUITE_P(axis_3, cum_sum_gpu_fp32, ::testing::Combine(CASE_CUM_SUM_AXIS_3));

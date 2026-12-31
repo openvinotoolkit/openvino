@@ -6,6 +6,8 @@
 
 #include <sys/types.h>
 
+#include "openvino/runtime/mp/collective_contract.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <pugixml.hpp>
@@ -408,7 +410,7 @@ std::string CompiledModel::build_runtime_requirements(const cldnn::device_info& 
     //   rt (compile-time runtime - OCL/ZE store incompatible kernel binaries), driver (owns the
     //   kernel binaries), ip (GFX IP hardware version), eus (execution units).
     std::ostringstream ss;
-    ss << "meta=1.1"
+    ss << "meta=1.2"
        << ";ov=" << OPENVINO_VERSION_MAJOR << "." << OPENVINO_VERSION_MINOR << "." << OPENVINO_VERSION_PATCH
        << ";desc=[rt=" << cldnn::get_runtime_cache_tag()
        << ";driver=" << info.driver_version
@@ -486,6 +488,9 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
     if (name == ov::runtime_requirements) {
         return decltype(ov::runtime_requirements)::value_type{m_runtime_requirements};
+    }
+    if (name == ov::mp::internal::cache_groups.name()) {
+        return decltype(ov::mp::internal::cache_groups)::value_type{get_graph(0)->get_cache_groups(m_inputs)};
     }
 
     return m_config.get_property(name, OptionVisibility::RELEASE);

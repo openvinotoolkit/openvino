@@ -11,6 +11,7 @@ import sys
 import logging
 import platform
 from pathlib import Path
+from typing import Union
 
 import torch
 import numpy as np
@@ -499,6 +500,140 @@ def test_module_extension():
     assert converted_model
     assert [n.get_type_name() for n in converted_model.get_ordered_ops()] == [
         "Parameter", "Sin", "Result"]
+
+
+def test_module_extension_multiple_outputs():
+    import openvino as ov
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class SplitModule(torch.nn.Module):
+        def forward(self, x):
+            return torch.chunk(x, 2, dim=0)
+
+    class ModelWithMultipleOutputs(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.split_module = SplitModule()
+            self.relu_module = torch.nn.ReLU()
+
+        def forward(self, x):
+            part1, part2 = self.split_module(x)
+            return self.relu_module(part1), self.relu_module(part2)
+
+    def convert_split(context):
+        return ops.split(context.get_input(0), ops.constant(0, dtype=np.int64), 2).outputs()
+
+    model = ModelWithMultipleOutputs().eval()
+    example = torch.arange(-6, 6, dtype=torch.float32).reshape(2, 6).transpose(0, 1)
+    expected = model(example)
+    converted = ov.convert_model(
+        model, example_input=(example,), dynamo=False,
+        extension=[ModuleExtension(SplitModule, "SplitOp"), ConversionExtension("SplitOp", convert_split)])
+
+    assert len(converted.outputs) == 2
+    actual_ops = [node.get_type_name() for node in converted.get_ordered_ops()]
+    assert actual_ops.count("Split") == 1
+    assert not {"Concat", "Reshape", "Slice"}.intersection(actual_ops)
+
+    compiled = ov.compile_model(converted, "CPU", default_cfg)
+    result = compiled((example.numpy(),))
+    for index, reference in enumerate(expected):
+        np.testing.assert_array_equal(result[index], reference.numpy())
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+def test_module_extension_existing_sequence(rank):
+    import openvino as ov
+    from openvino.frontend.pytorch import ModuleExtension
+
+    class WhereModule(torch.nn.Module):
+        def forward(self, x):
+            return torch.where(x)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.where_module = WhereModule()
+
+        def forward(self, x):
+            return tuple(indices + 1 for indices in self.where_module(x))
+
+    model = Model().eval()
+    example = torch.tensor([0.0, 1.0, 0.0, 2.0, 3.0, 0.0])
+    if rank == 2:
+        example = example.reshape(2, 3)
+    expected = model(example)
+    converted = ov.convert_model(
+        model, example_input=(example,), dynamo=False,
+        extension=[ModuleExtension(WhereModule, "aten::where")])
+
+    assert len(converted.outputs) == rank
+    compiled = ov.compile_model(converted, "CPU", default_cfg)
+    result = compiled((example.numpy(),))
+    for index, reference in enumerate(expected):
+        np.testing.assert_array_equal(result[index], reference.numpy())
+
+
+def test_module_extension_singleton_tuple():
+    import openvino as ov
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class TupleModule(torch.nn.Module):
+        def forward(self, x):
+            return (-x,)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tuple_module = TupleModule()
+
+        def forward(self, x):
+            value, = self.tuple_module(x)
+            return torch.relu(value)
+
+    def convert_tuple(context):
+        return ops.negative(context.get_input(0)).outputs()
+
+    model = Model().eval()
+    example = torch.tensor([-2.0, 1.0, -3.0])
+    expected = model(example)
+    converted = ov.convert_model(
+        model, example_input=(example,), dynamo=False,
+        extension=[ModuleExtension(TupleModule, "TupleOp"), ConversionExtension("TupleOp", convert_tuple)])
+
+    assert len(converted.outputs) == 1
+    compiled = ov.compile_model(converted, "CPU", default_cfg)
+    result = compiled((example.numpy(),))
+    np.testing.assert_array_equal(result[0], expected.numpy())
+
+
+@pytest.mark.parametrize("num_outputs", [1, 3])
+def test_module_extension_tuple_output_count_mismatch(num_outputs):
+    import openvino as ov
+    from openvino.frontend import OpConversionFailure
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class SplitModule(torch.nn.Module):
+        def forward(self, x):
+            return torch.chunk(x, 2, dim=0)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.split_module = SplitModule()
+
+        def forward(self, x):
+            part1, part2 = self.split_module(x)
+            return part1 + part2
+
+    def convert_split(context):
+        return ops.split(context.get_input(0), ops.constant(0, dtype=np.int64), num_outputs).outputs()
+
+    message = f"ModuleExtension tuple result expects 2 tensor outputs, but converter returned {num_outputs}\\."
+    with pytest.raises(OpConversionFailure, match=message):
+        ov.convert_model(
+            Model().eval(), example_input=(torch.arange(6, dtype=torch.float32),), dynamo=False,
+            extension=[ModuleExtension(SplitModule, "SplitOp"), ConversionExtension("SplitOp", convert_split)])
 
 
 def test_multiple_module_extension():
@@ -1493,6 +1628,66 @@ def test_patched_dataclass_outputs():
     assert dataclasses.is_dataclass(restored)
     assert torch.equal(restored.first, x + 1)
     assert restored.second is None
+
+
+class TensorSubclass(torch.Tensor):
+    pass
+
+
+class ModelWithTensorDefault(torch.nn.Module):
+    def forward(self, x, y=None, z: torch.Tensor = torch.zeros(2)):
+        out = x * 10 + z
+        if y is not None:
+            out = out + y * 1000
+        return out
+
+
+class ModelWithCustomAnnotation(torch.nn.Module):
+    def forward(self, x, y=None, z: TensorSubclass = None):
+        out = x * 10 + z
+        if y is not None:
+            out = out + y * 1000
+        return out
+
+
+class ModelWithCustomUnionAnnotation(torch.nn.Module):
+    def forward(self, x, y=None, z: Union[TensorSubclass, torch.Tensor] = None):
+        out = x * 10 + z
+        if y is not None:
+            out = out + y * 1000
+        return out
+
+
+@pytest.mark.parametrize(
+    "model_cls", [ModelWithTensorDefault, ModelWithCustomAnnotation, ModelWithCustomUnionAnnotation]
+)
+@pytest.mark.parametrize("as_dict", [True, False])
+def test_example_input_binds_to_right_params_when_inputs_are_skipped(model_cls, as_dict):
+    from openvino import convert_model, compile_model
+
+    x = torch.ones(2)
+    z = torch.full((2,), 5.0)
+    example = {"x": x, "z": z} if as_dict else (x, None, z)
+    ov_model = convert_model(model_cls(), example_input=example)
+
+    res = compile_model(ov_model, "CPU")([x.numpy(), z.numpy()])[0]
+    assert np.array_equal(res, model_cls()(x=x, z=z).numpy())
+
+
+def test_dict_example_with_none_in_tuple_and_custom_annotation():
+    from openvino import convert_model, compile_model
+
+    class Model(torch.nn.Module):
+        def forward(self, x, pair: TensorSubclass = None):
+            first, second = pair
+            return x * 10 + first + (0 if second is None else second * 1000)
+
+    x = torch.ones(2)
+    y = torch.full((2,), 5.0)
+    ov_model = convert_model(Model(), example_input={"x": x, "pair": (y, None)})
+
+    res = compile_model(ov_model, "CPU")([x.numpy(), y.numpy()])[0]
+    assert np.array_equal(res, Model()(x, (y, None)).numpy())
 
 
 def test_convert_model_with_dataclass_output():

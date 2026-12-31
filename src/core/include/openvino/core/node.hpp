@@ -221,7 +221,16 @@ public:
     virtual bool evaluate_upper(ov::TensorVector& output_values) const;
     virtual bool evaluate_symbol(TensorSymbolVector& output_symbols) const;
 
+    /// \brief Checks if the node can be constant folded.
+    ///
+    /// By default true if folding is not disabled and all inputs are Constants.
+    /// A node without inputs is foldable too (e.g. custom `postponed_constant` ops).
+    /// Ops can override it with their own folding rules.
     virtual bool can_constant_fold(const OutputVector& inputs_values) const;
+    /// \brief Folds the node to Constants using evaluate().
+    ///
+    /// By default checks Node::can_constant_fold(), not the overridden one.
+    /// \returns true if the node was folded.
     virtual bool constant_fold(OutputVector& output_values, const OutputVector& inputs_values);
     /// \brief Decomposes the FusedOp into a sub-graph consisting of core openvino ops
     ///

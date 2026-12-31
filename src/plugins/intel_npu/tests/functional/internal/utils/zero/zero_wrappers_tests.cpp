@@ -88,7 +88,8 @@ TEST_P(ZeroWrappersTests, DontDestroyZeroCommandListWhenZeroContextIsDestroyed) 
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto command_list = std::make_shared<::intel_npu::CommandList>(zero_init_struct);
+        auto command_list = std::make_shared<::intel_npu::CommandList>(zero_init_struct->getZeroContext(),
+                                                                       zero_init_struct->getZeroDevice());
         ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 
         try {
@@ -121,8 +122,9 @@ TEST_P(ZeroWrappersTests, DontDestroyZeroCommandQueueWhenZeroContextIsDestroyed)
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto command_queue =
-            std::make_shared<::intel_npu::CommandQueue>(zero_init_struct, ::intel_npu::CommandQueueDesc{});
+        auto command_queue = std::make_shared<::intel_npu::CommandQueue>(zero_init_struct->getZeroContext(),
+                                                                         zero_init_struct->getZeroDevice(),
+                                                                         ::intel_npu::CommandQueueDesc{});
         ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 
         try {
@@ -155,8 +157,9 @@ TEST_P(ZeroWrappersTests, DontDestroyZeroFenceWhenZeroContextIsDestroyed) {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto command_queue =
-            std::make_shared<::intel_npu::CommandQueue>(zero_init_struct, ::intel_npu::CommandQueueDesc{});
+        auto command_queue = std::make_shared<::intel_npu::CommandQueue>(zero_init_struct->getZeroContext(),
+                                                                         zero_init_struct->getZeroDevice(),
+                                                                         ::intel_npu::CommandQueueDesc{});
         auto fence = std::make_shared<::intel_npu::Fence>(command_queue);
         ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 
@@ -191,7 +194,9 @@ TEST_P(ZeroWrappersTests, DontDestroyZeroEventPoolWhenZeroContextIsDestroyed) {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto event_pool = std::make_shared<::intel_npu::EventPool>(zero_init_struct, 1);
+        auto event_pool = std::make_shared<::intel_npu::EventPool>(zero_init_struct->getZeroContext(),
+                                                                   zero_init_struct->getZeroDevice(),
+                                                                   1);
         ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 
         try {
@@ -224,7 +229,9 @@ TEST_P(ZeroWrappersTests, DontDestroyZeroEventWhenZeroContextIsDestroyed) {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto event_pool = std::make_shared<::intel_npu::EventPool>(zero_init_struct, 1);
+        auto event_pool = std::make_shared<::intel_npu::EventPool>(zero_init_struct->getZeroContext(),
+                                                                   zero_init_struct->getZeroDevice(),
+                                                                   1);
         auto event = std::make_shared<::intel_npu::Event>(event_pool, 0);
         ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 

@@ -44,11 +44,16 @@ endif()
 
 ov_dependent_option (ENABLE_ONEDNN_FOR_GPU "Enable oneDNN with GPU support" ${ENABLE_ONEDNN_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU" OFF)
 
-# Set default GPU runtime to OCL. COMBINED (build ZE and OCL plugins side by side) is
-# opt-in only; the default is never flipped.
-set(OV_GPU_DEFAULT_RT "OCL")
+# Set default GPU runtime to COMBINED (build ZE and OCL plugins side by side).
+# COMBINED needs shared libraries and OpenCL 3.0, so static, macOS and Android builds default to OCL.
+if(BUILD_SHARED_LIBS AND NOT APPLE AND NOT ANDROID)
+    set(OV_GPU_DEFAULT_RT "COMBINED")
+else()
+    set(OV_GPU_DEFAULT_RT "OCL")
+endif()
+
 if (ENABLE_INTEL_GPU)
-    ov_option_enum (GPU_RT_TYPE "Type of GPU runtime. Supported values: OCL (default), SYCL, ZE (L0 alias), and COMBINED (ZE+OCL, shared builds only)" ${OV_GPU_DEFAULT_RT} ALLOWED_VALUES ZE OCL L0 SYCL COMBINED)
+    ov_option_enum (GPU_RT_TYPE "Type of GPU runtime. Supported values: OCL, SYCL, ZE (L0 alias), and COMBINED (ZE+OCL, shared builds only)" ${OV_GPU_DEFAULT_RT} ALLOWED_VALUES ZE OCL L0 SYCL COMBINED)
     if(GPU_RT_TYPE STREQUAL "L0")
         set(GPU_RT_TYPE "ZE" CACHE STRING "Type of GPU runtime" FORCE)
     endif()
@@ -78,7 +83,8 @@ if(APPLE)
 else()
     set(ENABLE_CM_FOR_GPU_DEFAULT ON)
 endif()
-ov_dependent_option (ENABLE_CM_FOR_GPU "Enable C for Metal (CM) kernels at GPU runtime" ${ENABLE_CM_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU" OFF)
+# CM kernels are Intel-specific, so CM is only available when targeting Intel GPUs.
+ov_dependent_option (ENABLE_CM_FOR_GPU "Enable C for Metal (CM) kernels at GPU runtime" ${ENABLE_CM_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU;GPU_VENDOR STREQUAL \"INTEL\"" OFF)
 
 ov_dependent_option (ENABLE_INTEL_NPU "NPU plugin for OpenVINO runtime" ON "X86_64;WIN32 OR LINUX OR ANDROID" OFF)
 # matches ENABLE_INTEL_NPU_COMPILER default: internal NPU tools aren't built for static libs
@@ -161,7 +167,10 @@ ov_option (ENABLE_MULTI "Enables MULTI Device Plugin" ON)
 ov_option (ENABLE_AUTO "Enables AUTO Device Plugin" ON)
 ov_option (ENABLE_AUTO_BATCH "Enables Auto-Batching Plugin" ON)
 ov_option (ENABLE_HETERO "Enables Hetero Device Plugin" ON)
+ov_option (ENABLE_MP "Enables Model Parallel Plugin" ON)
 ov_option (ENABLE_TEMPLATE "Enable template plugin" ON)
+
+ov_dependent_option (ENABLE_MP_DEBUG_CAPS "enable MP debug capabilities at runtime" ON "ENABLE_DEBUG_CAPS;ENABLE_MP" OFF)
 
 ov_dependent_option (ENABLE_PLUGINS_XML "Generate plugins.xml configuration file or not" OFF "BUILD_SHARED_LIBS" OFF)
 
@@ -203,7 +212,7 @@ ov_dependent_option (ENABLE_STRICT_DEPENDENCIES "Skip configuring \"convinient\"
 
 if(CMAKE_HOST_LINUX AND LINUX)
     # Debian packages are enabled on Ubuntu systems
-    # so, system TBB / pugixml / OpenCL can be tried for usage
+    # so, system TBB / pugixml can be tried for usage
     set(ENABLE_SYSTEM_LIBS_DEFAULT ON)
 else()
     set(ENABLE_SYSTEM_LIBS_DEFAULT OFF)
@@ -234,7 +243,7 @@ ov_dependent_option(ENABLE_SYSTEM_FLATBUFFERS "Enables use of system flatbuffers
 if(APPLE)
     set(ENABLE_SYSTEM_OPENCL_DEFAULT ON)
 else()
-    set(ENABLE_SYSTEM_OPENCL_DEFAULT ${ENABLE_SYSTEM_LIBS_DEFAULT})
+    set(ENABLE_SYSTEM_OPENCL_DEFAULT OFF)
 endif()
 ov_dependent_option (ENABLE_SYSTEM_OPENCL "Enables use of system OpenCL" ${ENABLE_SYSTEM_OPENCL_DEFAULT}
     "ENABLE_INTEL_GPU" OFF)
