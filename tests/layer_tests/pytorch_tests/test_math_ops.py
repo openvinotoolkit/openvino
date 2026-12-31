@@ -90,7 +90,8 @@ class TestNextafter(PytorchLayerTest):
     def create_model(self):
         class aten_nextafter(torch.nn.Module):
             def forward(self, x, y):
-                return torch.nextafter(x, y)
+                result = torch.nextafter(x, y)
+                return result, torch.signbit(result)
 
         return aten_nextafter(), "aten::nextafter"
 
@@ -122,8 +123,11 @@ class TestLdexp(PytorchLayerTest):
     @pytest.mark.precommit_torch_export
     def test_ldexp(self, ie_device, precision, ir_version):
         self.input_data = (
-            np.array([1.0, -2.5, 0.0, 3.5, np.ldexp(1.0, -126)], dtype=np.float32),
-            np.array([3, -2, 128, 0, 128], dtype=np.int32),
+            np.array(
+                [1.0, -2.5, 0.0, 3.5, np.ldexp(1.0, -126), np.ldexp(5.0, -149), np.inf, -np.inf],
+                dtype=np.float32,
+            ),
+            np.array([3, -2, 128, 0, 128, -3, -600, -600], dtype=np.int32),
         )
         self._test(*self.create_model(), ie_device, precision, ir_version, use_convert_model=True)
 
@@ -132,36 +136,42 @@ class TestTriluIndices(PytorchLayerTest):
     def _prepare_input(self):
         return (np.zeros((self.rows, self.cols), dtype=np.float32),)
 
-    def create_model(self, op_fn, op_name, rows, cols, offset, dtype):
+    def create_model(self, upper, op_name, rows, cols, offset, dtype):
         class aten_trilu_indices(torch.nn.Module):
-            def __init__(self, rows_val, cols_val, offset_val, dtype_val):
+            def __init__(self, upper_val, rows_val, cols_val, offset_val, dtype_val):
                 super().__init__()
+                self.upper = upper_val
                 self.rows = rows_val
                 self.cols = cols_val
                 self.offset = offset_val
                 self.dtype = dtype_val
 
             def forward(self, x):
-                return x.sum().to(self.dtype) * 0 + op_fn(self.rows, self.cols, offset=self.offset, dtype=self.dtype)
+                if self.upper:
+                    idx = torch.triu_indices(self.rows, self.cols, offset=self.offset, dtype=self.dtype)
+                else:
+                    idx = torch.tril_indices(self.rows, self.cols, offset=self.offset, dtype=self.dtype)
+                return x.sum().to(self.dtype) * 0 + idx
 
-        return aten_trilu_indices(rows, cols, offset, dtype), op_name
+        return aten_trilu_indices(upper, rows, cols, offset, dtype), op_name
 
-    @pytest.mark.parametrize("op_fn,op_name", [
-        (torch.tril_indices, "aten::tril_indices"),
-        (torch.triu_indices, "aten::triu_indices"),
+    @pytest.mark.parametrize("upper,op_name", [
+        (False, "aten::tril_indices"),
+        (True, "aten::triu_indices"),
     ])
     @pytest.mark.parametrize("offset", [0, 1, -1])
     @pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    def test_trilu_indices(self, op_fn, op_name, offset, dtype, ie_device, precision, ir_version):
+    def test_trilu_indices(self, upper, op_name, offset, dtype, ie_device, precision, ir_version):
         self.rows = 4
         self.cols = 5
         self._test(
-            *self.create_model(op_fn, op_name, self.rows, self.cols, offset, dtype),
+            *self.create_model(upper, op_name, self.rows, self.cols, offset, dtype),
             ie_device,
             precision,
             ir_version,
             use_convert_model=True,
+            freeze_model=False,
         )

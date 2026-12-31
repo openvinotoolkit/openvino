@@ -10,6 +10,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/floor.hpp"
@@ -37,11 +38,15 @@ OutputVector translate_nextafter(const NodeContext& context) {
     Output<Node> y;
     std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
 
-    auto orig_type = x.get_element_type();
-    if (!orig_type.is_real()) {
-        orig_type = element::f32;
-        x = context.mark_node(std::make_shared<v0::Convert>(x, orig_type));
-        y = context.mark_node(std::make_shared<v0::Convert>(y, orig_type));
+    auto orig_type = get_input_element_type(context, 0);
+    if (orig_type.is_dynamic() || !orig_type.is_real()) {
+        if (orig_type.is_dynamic()) {
+            orig_type = element::f32;
+        } else {
+            orig_type = element::f32;
+            x = context.mark_node(std::make_shared<v0::Convert>(x, orig_type));
+            y = context.mark_node(std::make_shared<v0::Convert>(y, orig_type));
+        }
     }
 
     double mantissa_bits = 23.0;
@@ -154,6 +159,8 @@ OutputVector translate_nextafter(const NodeContext& context) {
     Output<Node> res =
         (orig_type == work_type) ? res_w : context.mark_node(std::make_shared<v0::Convert>(res_w, orig_type));
     if (!context.input_is_none(2)) {
+        auto out = context.get_input(2);
+        res = context.mark_node(std::make_shared<v1::ConvertLike>(res, out));
         context.mutate_input(2, res);
     }
     return {res};

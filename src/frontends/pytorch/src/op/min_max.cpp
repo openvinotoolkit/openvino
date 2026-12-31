@@ -6,6 +6,7 @@
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/is_nan.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
@@ -138,13 +139,21 @@ OutputVector translate_fmax_fmin(const NodeContext& context, bool is_max) {
     } else {
         res = context.mark_node(std::make_shared<v1::Minimum>(x, y));
     }
-    if (x.get_element_type().is_real()) {
-        auto x_nan = context.mark_node(std::make_shared<v10::IsNaN>(x));
-        auto y_nan = context.mark_node(std::make_shared<v10::IsNaN>(y));
+    if (x.get_element_type().is_dynamic() || x.get_element_type().is_real()) {
+        auto x_for_nan = x;
+        auto y_for_nan = y;
+        if (x.get_element_type().is_dynamic()) {
+            x_for_nan = context.mark_node(std::make_shared<v0::Convert>(x, element::f32));
+            y_for_nan = context.mark_node(std::make_shared<v0::Convert>(y, element::f32));
+        }
+        auto x_nan = context.mark_node(std::make_shared<v10::IsNaN>(x_for_nan));
+        auto y_nan = context.mark_node(std::make_shared<v10::IsNaN>(y_for_nan));
         res = context.mark_node(std::make_shared<v1::Select>(y_nan, x, res));
         res = context.mark_node(std::make_shared<v1::Select>(x_nan, y, res));
     }
     if (!context.input_is_none(2)) {
+        auto out = context.get_input(2);
+        res = context.mark_node(std::make_shared<v1::ConvertLike>(res, out));
         context.mutate_input(2, res);
     }
     return {res};
