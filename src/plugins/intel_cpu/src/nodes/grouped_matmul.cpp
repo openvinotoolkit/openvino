@@ -21,6 +21,9 @@
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
 #include "node_config.h"
+#if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
+#    include "nodes/executors/dnnl/dnnl_grouped_matmul_executor.hpp"
+#endif
 #ifdef OPENVINO_ARCH_X86_64
 #    include "nodes/executors/dnnl/dnnl_inner_product_gemm.hpp"
 #endif
@@ -257,6 +260,16 @@ void GroupedMatMul::prepareParams() {
 
     m_executor->update(m_memory);
     getSelectedPrimitiveDescriptor()->setImplementationType(m_executor->implType());
+}
+
+bool GroupedMatMul::isInputReleased([[maybe_unused]] size_t port) const {
+#if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
+    if (port == WEIGHTS) {
+        const auto* executor = dynamic_cast<const GroupedMatMulDnnlExecutor*>(m_executor.get());
+        return executor != nullptr && executor->usesIndependentWeights(*m_memory.at(ARG_GMM_WEIGHTS));
+    }
+#endif
+    return false;
 }
 
 bool GroupedMatMul::isExecutable() const {

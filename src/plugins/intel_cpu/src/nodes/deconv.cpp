@@ -762,6 +762,10 @@ bool Deconvolution::created() const {
     return getType() == Type::Deconvolution;
 }
 
+bool Deconvolution::isInputReleased(size_t port) const {
+    return port == 1 && !isDynamicNode() && !privateWeightCache->empty();
+}
+
 bool Deconvolution::needShapeInfer() const {
     if (inputShapesModified()) {
         return true;

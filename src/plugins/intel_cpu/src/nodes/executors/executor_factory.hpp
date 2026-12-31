@@ -41,6 +41,14 @@ public:
         OPENVINO_ASSERT(!m_suitableImplementations.empty(), "No suitable implementations found");
     }
 
+    [[nodiscard]] bool hasSuitableImplementation(OperationType operationType) const {
+        return std::any_of(m_suitableImplementations.begin(),
+                           m_suitableImplementations.end(),
+                           [operationType](const ExecutorImplementationRef& impl) {
+                               return impl.get().operationType() == operationType;
+                           });
+    }
+
     /**
      * @brief Retrieves the proper memory descriptors based on the provided memory descriptors.
      *

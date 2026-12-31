@@ -48,7 +48,8 @@ public:
                   const std::shared_ptr<const ov::IPlugin>& plugin,
                   Config cfg,
                   bool loaded_from_cache,
-                  std::shared_ptr<SubMemoryManager> sub_memory_manager = nullptr);
+                  std::shared_ptr<SubMemoryManager> sub_memory_manager = nullptr,
+                  const std::shared_ptr<ConstantEvictionPlan>& constant_eviction = nullptr);
 
     ~CompiledModel() override;
 
@@ -96,7 +97,7 @@ private:
      * NOTE: Main thread is interpreted as master thread of external stream so use this function to get access to graphs
      *       even from main thread
      */
-    GraphGuard::Lock get_graph() const;
+    GraphGuard::Lock get_graph(const std::shared_ptr<ConstantEvictionPlan>& constant_eviction = nullptr) const;
 
     std::vector<std::shared_ptr<CompiledModel>> get_sub_compiled_models() const {
         return m_sub_compiled_models;

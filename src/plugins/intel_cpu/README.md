@@ -25,6 +25,7 @@ CPU Plugin contains the following components:
 * [Selective build (Conditional Compilation)](./docs/selective_build.md)
 * [CPU plugin transformations](./src/transformations/README.md)
 * [Workaround for python stack size on AMX hosts](./docs/wa_amx_python_sigaltstack.md)
+* [Constant eviction](./docs/constant_eviction.md)
 
 ## See also
 

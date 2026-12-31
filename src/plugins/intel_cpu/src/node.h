@@ -322,6 +322,15 @@ public:
     int inPlaceInputPort(int portIdx) const;
     int inPlaceOutPort(int portIdx) const;
 
+    /**
+     * @brief Whether the node reads only its own copy of the input on \p port for all later input shapes.
+     * For example, oneDNN can read repacked weights from the node's private cache if no later shape needs another
+     * layout. This lets the graph evict the original constant data.
+     */
+    virtual bool isInputReleased([[maybe_unused]] size_t port) const {
+        return false;
+    }
+
     bool isDropped() {
         return (isEdgesEmpty(childEdges) && isEdgesEmpty(parentEdges));
     }

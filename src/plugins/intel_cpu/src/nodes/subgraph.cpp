@@ -1034,6 +1034,12 @@ bool Subgraph::created() const {
     return getType() == Type::Subgraph;
 }
 
+bool Subgraph::isInputReleased(size_t port) const {
+    // The compile-time repack replaced the input memory in srcMemPtrs, and it is not repacked again.
+    return port < sizeof(m_constant_repacked_mask) * CHAR_BIT && ((m_constant_repacked_mask >> port) & 1U) != 0 &&
+           srcMemPtrs[port]->getData() != getSrcMemoryAtPort(port)->getData();
+}
+
 void Subgraph::execute(const dnnl::stream& strm) {
     CPU_NODE_ASSERT(execPtr, "Can't execute Subgraph node. Primitive didn't created");
     execPtr->execute(strm, srcMemPtrs, dstMemPtrs);
