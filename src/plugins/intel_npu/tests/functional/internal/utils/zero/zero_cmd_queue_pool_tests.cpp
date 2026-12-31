@@ -43,9 +43,10 @@ constexpr std::array<ze_command_queue_qos_ext_t, 5> explicitQosLevels = {ZE_COMM
 constexpr const char* qosNotSupportedMessage = "The QoS property is not supported by the current Driver Version!";
 
 std::shared_ptr<::intel_npu::CommandQueue> getCommandQueue(
+    const std::shared_ptr<::intel_npu::IContext>& zero_context,
     const std::shared_ptr<::intel_npu::ZeroInitStructsHolder>& init_struct,
     const ::intel_npu::CommandQueueDesc& command_queue_desc) {
-    return ::intel_npu::ZeroCmdQueuePool::getInstance().getCommandQueue(init_struct->getZeroContext(),
+    return ::intel_npu::ZeroCmdQueuePool::getInstance().getCommandQueue(zero_context,
                                                                         init_struct->getZeroDevice(),
                                                                         command_queue_desc);
 }
@@ -59,6 +60,7 @@ class ZeroCmdQueuePoolTests : public ov::test::behavior::OVPluginTestBase,
 protected:
     ov::AnyMap configuration;
     std::shared_ptr<::intel_npu::ZeroInitStructsHolder> init_struct;
+    std::shared_ptr<::intel_npu::IContext> zero_context;
 
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<std::string>& obj) {
@@ -87,9 +89,11 @@ public:
         OVPluginTestBase::SetUp();
 
         init_struct = ::intel_npu::ZeroInitStructsHolder::getInstance();
+        zero_context = init_struct->getZeroContext();
     }
 
     void TearDown() override {
+        zero_context = nullptr;
         init_struct = nullptr;
         APIBaseTest::TearDown();
     }
@@ -104,9 +108,9 @@ TEST_P(ZeroCmdQueuePoolTests, SetWorkloadTypeForNewQueue) {
                                                      true};
 
     if (init_struct->getCommandQueueDdiTable().version() > 0) {
-        OV_ASSERT_NO_THROW(getCommandQueue(init_struct, command_queue_desc));
+        OV_ASSERT_NO_THROW(getCommandQueue(zero_context, init_struct, command_queue_desc));
     } else {
-        OV_EXPECT_THROW_HAS_SUBSTRING(getCommandQueue(init_struct, command_queue_desc),
+        OV_EXPECT_THROW_HAS_SUBSTRING(getCommandQueue(zero_context, init_struct, command_queue_desc),
                                       ov::Exception,
                                       "The WorkloadType property is not supported by the current Driver Version!");
     }
@@ -125,7 +129,7 @@ TEST_P(ZeroCmdQueuePoolTests, SetWorkloadTypeOnExistingQueue) {
                                                      &owner,
                                                      false};
 
-    auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+    auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
     ASSERT_NE(cmd_queue, nullptr);
 
     OV_ASSERT_NO_THROW(cmd_queue->setWorkloadType(ZE_WORKLOAD_TYPE_BACKGROUND));
@@ -145,7 +149,7 @@ TEST_P(ZeroCmdQueuePoolTests, SetPriorityOnExistingQueue) {
                                                      &owner,
                                                      false};
 
-    auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+    auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
     ASSERT_NE(cmd_queue, nullptr);
 
     OV_ASSERT_NO_THROW(cmd_queue->setPriority(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW));
@@ -163,14 +167,14 @@ TEST_P(ZeroCmdQueuePoolTests, CreateQueueWithQos) {
                                                          false};
 
         if (!init_struct->isCommandQueueQosSupported()) {
-            OV_EXPECT_THROW_HAS_SUBSTRING(getCommandQueue(init_struct, command_queue_desc),
+            OV_EXPECT_THROW_HAS_SUBSTRING(getCommandQueue(zero_context, init_struct, command_queue_desc),
                                           ov::Exception,
                                           qosNotSupportedMessage);
             continue;
         }
 
         std::shared_ptr<::intel_npu::CommandQueue> cmd_queue;
-        OV_ASSERT_NO_THROW(cmd_queue = getCommandQueue(init_struct, command_queue_desc));
+        OV_ASSERT_NO_THROW(cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc));
         ASSERT_NE(cmd_queue, nullptr);
 
         // The effective level may be adjusted by the driver/OS, so only check that it is reported as requested by the
@@ -193,7 +197,7 @@ TEST_P(ZeroCmdQueuePoolTests, CreateQueueWithoutQosReportsDriverDefault) {
 
     // Not requesting a QoS level must work on every driver.
     std::shared_ptr<::intel_npu::CommandQueue> cmd_queue;
-    OV_ASSERT_NO_THROW(cmd_queue = getCommandQueue(init_struct, command_queue_desc));
+    OV_ASSERT_NO_THROW(cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc));
     ASSERT_NE(cmd_queue, nullptr);
 
     if (!init_struct->isCommandQueueQosSupported()) {
@@ -221,7 +225,7 @@ TEST_P(ZeroCmdQueuePoolTests, CreateQueueWithExplicitDefaultQosReportsDriverDefa
                                                      &owner,
                                                      false};
 
-    auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+    auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
     ASSERT_NE(cmd_queue, nullptr);
 
     auto qos_properties = cmd_queue->getQos();
@@ -238,7 +242,7 @@ TEST_P(ZeroCmdQueuePoolTests, SetQosOnExistingQueue) {
                                                      &owner,
                                                      false};
 
-    auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+    auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
     ASSERT_NE(cmd_queue, nullptr);
 
     if (!init_struct->isCommandQueueQosSupported()) {
@@ -274,7 +278,7 @@ TEST_P(ZeroCmdQueuePoolTests, SetQosOnQueueCreatedWithQos) {
                                                      &owner,
                                                      false};
 
-    auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+    auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
     ASSERT_NE(cmd_queue, nullptr);
     ASSERT_TRUE(cmd_queue->getQos().isOverridden);
 
@@ -306,7 +310,7 @@ TEST_P(ZeroCmdQueuePoolTests, SetPriorityOnQueueCreatedWithQosKeepsQos) {
                                                      &owner,
                                                      false};
 
-    auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+    auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
     ASSERT_NE(cmd_queue, nullptr);
 
     // The effective QoS level may be adjusted by the driver/OS based on other properties, so only check that the
@@ -347,8 +351,8 @@ TEST_P(ZeroCmdQueuePoolTests, SetQosDoesNotAffectOtherQueues) {
                                          &owner_b,
                                          false};
 
-    auto queue_a = getCommandQueue(init_struct, desc_a);
-    auto queue_b = getCommandQueue(init_struct, desc_b);
+    auto queue_a = getCommandQueue(zero_context, init_struct, desc_a);
+    auto queue_b = getCommandQueue(zero_context, init_struct, desc_b);
     ASSERT_NE(queue_a.get(), queue_b.get());
 
     OV_ASSERT_NO_THROW(queue_a->setQos(ZE_COMMAND_QUEUE_QOS_EXT_LOW));
@@ -373,11 +377,12 @@ TEST_P(ZeroCmdQueuePoolTests, QosParticipatesInPooling) {
                                                  shared_common_queue};
         };
 
-        auto no_qos_queue = getCommandQueue(init_struct, make_desc(std::nullopt));
-        auto default_qos_queue = getCommandQueue(init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_DEFAULT));
-        auto low_qos_queue = getCommandQueue(init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_LOW));
-        auto same_low_qos_queue = getCommandQueue(init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_LOW));
-        auto high_qos_queue = getCommandQueue(init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_HIGH));
+        auto no_qos_queue = getCommandQueue(zero_context, init_struct, make_desc(std::nullopt));
+        auto default_qos_queue =
+            getCommandQueue(zero_context, init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_DEFAULT));
+        auto low_qos_queue = getCommandQueue(zero_context, init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_LOW));
+        auto same_low_qos_queue = getCommandQueue(zero_context, init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_LOW));
+        auto high_qos_queue = getCommandQueue(zero_context, init_struct, make_desc(ZE_COMMAND_QUEUE_QOS_EXT_HIGH));
 
         EXPECT_EQ(low_qos_queue.get(), same_low_qos_queue.get())
             << "Same QoS level should reuse the same queue, shared_common_queue=" << shared_common_queue;
@@ -418,7 +423,7 @@ TEST_P(ZeroCmdQueuePoolTests, AllQosLevelsWithCommandQueueOptions) {
                                                    false};
 
             std::shared_ptr<::intel_npu::CommandQueue> cmd_queue;
-            OV_ASSERT_NO_THROW(cmd_queue = getCommandQueue(init_struct, cmd_desc));
+            OV_ASSERT_NO_THROW(cmd_queue = getCommandQueue(zero_context, init_struct, cmd_desc));
             ASSERT_NE(cmd_queue, nullptr);
             EXPECT_TRUE(cmd_queue->getQos().isOverridden) << "qos=" << (int)qos << " options=" << options;
         }
@@ -446,17 +451,17 @@ TEST_P(ZeroCmdQueuePoolTests, PoolReusabilityTest) {
                                                      true};
 
     // First allocation
-    std::shared_ptr<::intel_npu::CommandQueue> queue1 = getCommandQueue(init_struct, command_queue_desc);
+    std::shared_ptr<::intel_npu::CommandQueue> queue1 = getCommandQueue(zero_context, init_struct, command_queue_desc);
     EXPECT_NE(queue1, nullptr);
 
     // Second allocation with same descriptor should return the same instance (while ref is held)
-    std::shared_ptr<::intel_npu::CommandQueue> queue2 = getCommandQueue(init_struct, command_queue_desc);
+    std::shared_ptr<::intel_npu::CommandQueue> queue2 = getCommandQueue(zero_context, init_struct, command_queue_desc);
     EXPECT_EQ(queue1.get(), queue2.get()) << "Same descriptor should return pooled queue while alive";
 
     // Release first reference
     queue1.reset();
 
-    std::shared_ptr<::intel_npu::CommandQueue> queue3 = getCommandQueue(init_struct, command_queue_desc);
+    std::shared_ptr<::intel_npu::CommandQueue> queue3 = getCommandQueue(zero_context, init_struct, command_queue_desc);
     EXPECT_NE(queue3, nullptr) << "Should always be able to allocate a queue";
     EXPECT_EQ(queue2.get(), queue3.get()) << "Same descriptor should return pooled queue while alive";
 
@@ -475,7 +480,7 @@ TEST_P(ZeroCmdQueuePoolTests, PoolReusabilityDisabledTest) {
                                                       false};
 
     // First allocation
-    std::shared_ptr<::intel_npu::CommandQueue> queue1 = getCommandQueue(init_struct, command_queue_desc1);
+    std::shared_ptr<::intel_npu::CommandQueue> queue1 = getCommandQueue(zero_context, init_struct, command_queue_desc1);
     EXPECT_NE(queue1, nullptr);
 
     int pointer2 = 2;  // Just a dummy pointer value for testing
@@ -487,7 +492,7 @@ TEST_P(ZeroCmdQueuePoolTests, PoolReusabilityDisabledTest) {
                                                       false};
 
     // Second allocation with same descriptor should return the same instance (while ref is held)
-    std::shared_ptr<::intel_npu::CommandQueue> queue2 = getCommandQueue(init_struct, command_queue_desc2);
+    std::shared_ptr<::intel_npu::CommandQueue> queue2 = getCommandQueue(zero_context, init_struct, command_queue_desc2);
     EXPECT_NE(queue2, nullptr) << "Should always be able to allocate a queue";
     EXPECT_NE(queue1.get(), queue2.get()) << "Same descriptor with different owner_tag should not return the same "
                                              "pooled queue when shared_common_queue is false";
@@ -500,7 +505,7 @@ TEST_P(ZeroCmdQueuePoolTests, PoolReusabilityDisabledTest) {
                                                       &pointer3,
                                                       false};
 
-    std::shared_ptr<::intel_npu::CommandQueue> queue3 = getCommandQueue(init_struct, command_queue_desc3);
+    std::shared_ptr<::intel_npu::CommandQueue> queue3 = getCommandQueue(zero_context, init_struct, command_queue_desc3);
     EXPECT_NE(queue3, nullptr) << "Should always be able to allocate a queue";
     EXPECT_NE(queue1.get(), queue3.get()) << "Same descriptor with different owner_tag should not return the same "
                                              "pooled queue when shared_common_queue is false";
@@ -521,8 +526,8 @@ TEST_P(ZeroCmdQueuePoolTests, SharedCommonQueueDisabledUsesNewQueueWhenDescripto
                                             0,
                                             &owner,
                                             false};
-    auto base_queue = getCommandQueue(init_struct, base_desc);
-    auto same_base_queue = getCommandQueue(init_struct, base_desc);
+    auto base_queue = getCommandQueue(zero_context, init_struct, base_desc);
+    auto same_base_queue = getCommandQueue(zero_context, init_struct, base_desc);
 
     ASSERT_NE(base_queue, nullptr);
     ASSERT_EQ(base_queue.get(), same_base_queue.get()) << "Same descriptor and owner_tag should reuse the same queue";
@@ -535,7 +540,7 @@ TEST_P(ZeroCmdQueuePoolTests, SharedCommonQueueDisabledUsesNewQueueWhenDescripto
         &owner,
         false,
     };
-    auto priority_queue = getCommandQueue(init_struct, priority_desc);
+    auto priority_queue = getCommandQueue(zero_context, init_struct, priority_desc);
 
     ASSERT_NE(priority_queue, nullptr);
     EXPECT_NE(base_queue.get(), priority_queue.get())
@@ -550,7 +555,7 @@ TEST_P(ZeroCmdQueuePoolTests, SharedCommonQueueDisabledUsesNewQueueWhenDescripto
             &owner,
             false,
         };
-        auto workload_queue = getCommandQueue(init_struct, workload_desc);
+        auto workload_queue = getCommandQueue(zero_context, init_struct, workload_desc);
 
         ASSERT_NE(workload_queue, nullptr);
         EXPECT_NE(base_queue.get(), workload_queue.get())
@@ -566,7 +571,7 @@ TEST_P(ZeroCmdQueuePoolTests, SharedCommonQueueDisabledUsesNewQueueWhenDescripto
             &owner,
             false,
         };
-        auto qos_queue = getCommandQueue(init_struct, qos_desc);
+        auto qos_queue = getCommandQueue(zero_context, init_struct, qos_desc);
 
         ASSERT_NE(qos_queue, nullptr);
         EXPECT_NE(base_queue.get(), qos_queue.get())
@@ -582,7 +587,7 @@ TEST_P(ZeroCmdQueuePoolTests, SharedCommonQueueDisabledUsesNewQueueWhenDescripto
             &owner,
             false,
         };
-        auto option_queue = getCommandQueue(init_struct, option_desc);
+        auto option_queue = getCommandQueue(zero_context, init_struct, option_desc);
 
         ASSERT_NE(option_queue, nullptr);
         EXPECT_NE(base_queue.get(), option_queue.get())
@@ -617,14 +622,14 @@ TEST_P(ZeroCmdQueuePoolTests, AllCommandQueueOptionsCombinations) {
                 static int owner = 1;  // Just a dummy pointer value for testing
                 ::intel_npu::CommandQueueDesc cmd_desc{priority, workload_type, std::nullopt, options, &owner, true};
 
-                auto cmd_queue = getCommandQueue(init_struct, cmd_desc);
+                auto cmd_queue = getCommandQueue(zero_context, init_struct, cmd_desc);
 
                 EXPECT_NE(cmd_queue, nullptr) << "Failed to allocate command queue for priority=" << (int)priority
                                               << " workload_type=" << (int)workload_type << " options=" << options;
                 successful_allocations++;
 
                 // Verify we get the same instance for the same descriptor
-                auto cmd_queue2 = getCommandQueue(init_struct, cmd_desc);
+                auto cmd_queue2 = getCommandQueue(zero_context, init_struct, cmd_desc);
                 EXPECT_EQ(cmd_queue.get(), cmd_queue2.get()) << "Same descriptor should return the same pooled queue";
             }
         }
@@ -654,8 +659,8 @@ TEST_P(ZeroCmdQueuePoolTests, OwnerTagAffectsPoolingOnlyWhenSharedCommonQueueIsD
                                                      ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC,
                                                      &owner_a,
                                                      true};
-    auto queue_device_sync_a_1 = getCommandQueue(init_struct, device_sync_desc_a);
-    auto queue_device_sync_a_2 = getCommandQueue(init_struct, device_sync_desc_a);
+    auto queue_device_sync_a_1 = getCommandQueue(zero_context, init_struct, device_sync_desc_a);
+    auto queue_device_sync_a_2 = getCommandQueue(zero_context, init_struct, device_sync_desc_a);
 
     EXPECT_NE(queue_device_sync_a_1, nullptr);
     EXPECT_EQ(queue_device_sync_a_1.get(), queue_device_sync_a_2.get())
@@ -667,7 +672,7 @@ TEST_P(ZeroCmdQueuePoolTests, OwnerTagAffectsPoolingOnlyWhenSharedCommonQueueIsD
                                                      ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC,
                                                      &owner_b,
                                                      true};
-    auto queue_device_sync_b = getCommandQueue(init_struct, device_sync_desc_b);
+    auto queue_device_sync_b = getCommandQueue(zero_context, init_struct, device_sync_desc_b);
 
     EXPECT_NE(queue_device_sync_b, nullptr);
     EXPECT_EQ(queue_device_sync_a_1.get(), queue_device_sync_b.get())
@@ -686,8 +691,8 @@ TEST_P(ZeroCmdQueuePoolTests, OwnerTagAffectsPoolingOnlyWhenSharedCommonQueueIsD
                                                         0,
                                                         &owner_b,
                                                         true};
-    auto queue_no_device_sync_a = getCommandQueue(init_struct, no_device_sync_desc_a);
-    auto queue_no_device_sync_b = getCommandQueue(init_struct, no_device_sync_desc_b);
+    auto queue_no_device_sync_a = getCommandQueue(zero_context, init_struct, no_device_sync_desc_a);
+    auto queue_no_device_sync_b = getCommandQueue(zero_context, init_struct, no_device_sync_desc_b);
 
     EXPECT_NE(queue_no_device_sync_a, nullptr);
     EXPECT_EQ(queue_no_device_sync_a.get(), queue_no_device_sync_b.get())
@@ -706,8 +711,8 @@ TEST_P(ZeroCmdQueuePoolTests, OwnerTagAffectsPoolingOnlyWhenSharedCommonQueueIsD
                                                     0,
                                                     &owner_b,
                                                     false};
-    auto queue_non_shared_a = getCommandQueue(init_struct, non_shared_desc_a);
-    auto queue_non_shared_b = getCommandQueue(init_struct, non_shared_desc_b);
+    auto queue_non_shared_a = getCommandQueue(zero_context, init_struct, non_shared_desc_a);
+    auto queue_non_shared_b = getCommandQueue(zero_context, init_struct, non_shared_desc_b);
 
     EXPECT_NE(queue_non_shared_a, nullptr);
     EXPECT_NE(queue_non_shared_b, nullptr);
@@ -765,7 +770,7 @@ TEST_P(ZeroCmdQueuePoolTests, MultiThreadingTest) {
                                                              commandQueueOptions,
                                                              nullptr,
                                                              true};
-            auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+            auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
 
             {
                 std::lock_guard<std::mutex> lock(results_mutex);
@@ -836,7 +841,7 @@ TEST_P(ZeroCmdQueuePoolTests, MultiThreadingTestWithDestroyCmdQueue) {
                                                                  commandQueueOptions,
                                                                  nullptr,
                                                                  true};
-                auto cmd_queue = getCommandQueue(init_struct, command_queue_desc);
+                auto cmd_queue = getCommandQueue(zero_context, init_struct, command_queue_desc);
                 ASSERT_NE(cmd_queue, nullptr);
 
                 // Explicitly release right after creation to stress the pool deleter path.

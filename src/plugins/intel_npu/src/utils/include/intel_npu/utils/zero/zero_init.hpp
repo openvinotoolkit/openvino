@@ -9,7 +9,6 @@
 #include "intel_npu/utils/zero/zero_context.hpp"
 #include "intel_npu/utils/zero/zero_device.hpp"
 #include "intel_npu/utils/zero/zero_driver.hpp"
-#include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
 namespace intel_npu {
@@ -81,9 +80,6 @@ public:
     inline bool isExternalMemoryStandardAllocationSupported() const {
         return _device->isExternalMemoryStandardAllocationSupported();
     }
-    inline bool isExternalMemoryFdWin32Supported() const {
-        return _device->isExternalMemoryFdWin32Supported();
-    }
     inline bool isCommandQueueSetPrioritySupported() const {
         return _driver->isCommandQueueSetPrioritySupported();
     }
@@ -92,9 +88,6 @@ public:
     }
     inline bool isCommandQueueDeviceSyncSupported() const {
         return _driver->isCommandQueueDeviceSyncSupported();
-    }
-    inline uint32_t getCommandQueueGroupOrdinal() const {
-        return _device->getCommandQueueGroupOrdinal();
     }
 
     inline void setContextOptions(const uint32_t options) {
@@ -110,14 +103,6 @@ public:
      * @brief Destroys the level zero context held by the instance, and clears the memory pool.
      */
     static void destroyContextForInstance(std::shared_ptr<ZeroInitStructsHolder>& instance);
-
-    /**
-     * @brief The registry of the memory allocated on the context. The allocations are made and tracked through the
-     * zero_mem helpers, this is exposed so that the tests can check what is registered.
-     */
-    inline ZeroMemPool& getZeroMemPool() {
-        return _context->getZeroMemPool();
-    }
 
     inline IDevice::CompilerProperties getCompilerProperties() {
         return _device->getCompilerProperties();

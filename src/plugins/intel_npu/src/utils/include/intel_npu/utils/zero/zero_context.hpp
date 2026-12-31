@@ -21,7 +21,7 @@ namespace intel_npu {
  * memory allocated on it.
  * @details The context is destroyed together with this object, or earlier through destroy().
  */
-class ZeroContext final : public IContext {
+class ZeroContext final : public IContext, public std::enable_shared_from_this<ZeroContext> {
 public:
     /**
      * @param driver The driver the context is created on. It gives the graph extension table.
@@ -43,14 +43,6 @@ public:
     }
 
     /**
-     * @brief The registry of the memory allocated on the context. The allocations are made and tracked through the
-     * zero_mem helpers, this is exposed so that they can reach the registry.
-     */
-    inline ZeroMemPool& getZeroMemPool() {
-        return _zero_mem_pool;
-    }
-
-    /**
      * @brief The memory allocated by the driver on the DDR, queried on this context.
      */
     uint64_t getAllocMemSize() const override;
@@ -62,6 +54,32 @@ public:
 
     void setOptions(const uint32_t options) override;
     void clearOptions(const uint32_t options) override;
+
+    /**
+     * @brief The memory allocations of IContext, with the same default values. The object must be owned by a
+     * std::shared_ptr, the returned memory shares the ownership of the context.
+     */
+    std::shared_ptr<ZeroMem> allocateMemory(const size_t bytes,
+                                            const size_t alignment,
+                                            const bool is_input = false,
+                                            const AllocationInfo& info = {}) override;
+    std::shared_ptr<ZeroMem> importSharedMemory(const bool is_import_supported,
+                                                const void* data,
+                                                const size_t bytes,
+                                                const AllocationInfo& info = {}) override;
+    std::shared_ptr<ZeroMem> importStandardAllocation(const bool is_import_supported,
+                                                      const void* data,
+                                                      const size_t bytes,
+                                                      const bool is_input = false,
+                                                      const AllocationInfo& info = {}) override;
+
+    /**
+     * @brief The registry of the memory allocated on this context, exposed so that the tests can check what is
+     * registered.
+     */
+    ZeroMemPool& getZeroMemPool() {
+        return _zero_mem_pool;
+    }
 
     /**
      * @brief Clears the memory pool and destroys the level zero context. Does nothing if it is already destroyed.
@@ -80,7 +98,7 @@ private:
 
     // Per-context global registry for ZeroMem tracking.
     // The pool object lives in the context, while all create/import/look-up operations
-    // are performed through zero_mem helper APIs, which also synchronize updates and cleanup.
+    // are performed by the pool itself, which also synchronizes updates and cleanup.
     ZeroMemPool _zero_mem_pool;
 
     std::mutex _mutex;

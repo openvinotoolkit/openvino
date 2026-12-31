@@ -22,6 +22,7 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
+#include "intel_npu/utils/zero/zero_context.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
@@ -53,12 +54,18 @@ using ::testing::HasSubstr;
 namespace ov {
 namespace test {
 namespace behavior {
+// The pool of the memory allocated on the context of the holder.
+inline ::intel_npu::ZeroMemPool& getMemPool(const std::shared_ptr<::intel_npu::ZeroInitStructsHolder>& init_struct) {
+    return std::dynamic_pointer_cast<::intel_npu::ZeroContext>(init_struct->getZeroContext())->getZeroMemPool();
+}
+
 class ZeroMemPoolTests : public ov::test::behavior::OVPluginTestBase,
                          public testing::WithParamInterface<CompilationParams> {
 protected:
     std::shared_ptr<ov::Core> core = utils::PluginCache::get().core();
     ov::AnyMap configuration;
     std::shared_ptr<::intel_npu::ZeroInitStructsHolder> init_struct;
+    std::shared_ptr<::intel_npu::IContext> zero_context;
     std::shared_ptr<::intel_npu::OptionsDesc> options = std::make_shared<::intel_npu::OptionsDesc>();
     ::intel_npu::Config npu_config = ::intel_npu::Config(options);
 
@@ -90,6 +97,7 @@ public:
         OVPluginTestBase::SetUp();
 
         init_struct = ::intel_npu::ZeroInitStructsHolder::getInstance();
+        zero_context = init_struct->getZeroContext();
     }
 
     void TearDown() override {
@@ -97,6 +105,7 @@ public:
             utils::PluginCache::get().reset();
         }
 
+        zero_context = nullptr;
         init_struct = nullptr;
         APIBaseTest::TearDown();
     }
@@ -110,11 +119,16 @@ TEST_P(ZeroMemPoolTests, GetZeroMemoryData) {
     std::shared_ptr<::intel_npu::ZeroMem> get_zero_mem;
 
     if (init_struct->isExternalMemoryStandardAllocationSupported()) {
-        OV_ASSERT_NO_THROW(get_zero_mem =
-                               ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, data, 4096));
+        OV_ASSERT_NO_THROW(get_zero_mem = zero_context->importStandardAllocation(
+                               init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                               data,
+                               4096));
         ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), data));
     } else {
-        ASSERT_THROW(get_zero_mem = ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, data, 4096),
+        ASSERT_THROW(get_zero_mem = zero_context->importStandardAllocation(
+                         init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                         data,
+                         4096),
                      ::intel_npu::ZeroMemException);
         ASSERT_FALSE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), data));
     }
@@ -137,19 +151,22 @@ TEST_P(ZeroMemPoolTests, MultiThreadingReUseAlreadyAllocatedImportedMemory) {
         // Prep: add few entries in the pool
         for (int i = 0; i < 3; i++) {
             data[i] = ::operator new(4096, std::align_val_t(4096));
-            zero_mem[i] = ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, data[i], 4096);
+            zero_mem[i] = zero_context->importStandardAllocation(
+                init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                data[i],
+                4096);
         }
-        zero_mem[3] = ::intel_npu::zero_mem::allocate_memory(init_struct, 4096, 4096);
-        zero_mem[4] = ::intel_npu::zero_mem::allocate_memory(init_struct, 4096, 4096);
+        zero_mem[3] = zero_context->allocateMemory(4096, 4096);
+        zero_mem[4] = zero_context->allocateMemory(4096, 4096);
 
         for (int i = 0; i < threads_no; ++i) {
             threads[i] = std::thread([this, &zero_mem, i]() -> void {
                 for (int j = 0; j < 256; j++) {
                     std::shared_ptr<::intel_npu::ZeroMem> get_zero_mem;
-                    OV_ASSERT_NO_THROW(
-                        get_zero_mem = ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct,
-                                                                                                zero_mem[i % 5]->data(),
-                                                                                                4096));
+                    OV_ASSERT_NO_THROW(get_zero_mem = zero_context->importStandardAllocation(
+                                           init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                                           zero_mem[i % 5]->data(),
+                                           4096));
                     SLEEP_MS(0);
                 }
             });
@@ -183,10 +200,10 @@ TEST_P(ZeroMemPoolTests, MultiThreadingImportMemoryReUseAndDestroyIt) {
             threads[i] = std::thread([&]() -> void {
                 std::shared_ptr<::intel_npu::ZeroMem> zero_mem;
                 for (int j = 0; j < threads_no; j++) {
-                    OV_ASSERT_NO_THROW(
-                        zero_mem = ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct,
-                                                                                            data[j % no_of_buffers],
-                                                                                            4096));
+                    OV_ASSERT_NO_THROW(zero_mem = zero_context->importStandardAllocation(
+                                           init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                                           data[j % no_of_buffers],
+                                           4096));
                     SLEEP_MS(0);
                     if (j % 2 == 0) {
                         zero_mem = {};
@@ -213,14 +230,16 @@ TEST_P(ZeroMemPoolTests, GetPoolReturnsSamePoolForSameInitStruct) {
     auto zero_init = std::make_shared<::intel_npu::ZeroInitStructsHolder>();
     auto local_init_struct_0 = zero_init;
     auto local_init_struct_1 = zero_init;
+    auto local_context_0 = local_init_struct_0->getZeroContext();
+    auto local_context_1 = local_init_struct_1->getZeroContext();
 
-    auto mem0 = ::intel_npu::zero_mem::allocate_memory(local_init_struct_0, 4096, 4096);
-    auto mem1 = ::intel_npu::zero_mem::allocate_memory(local_init_struct_1, 4096, 4096);
-    ASSERT_EQ(zero_init->getZeroMemPool().mem_pool.size(), 2u);
+    auto mem0 = local_context_0->allocateMemory(4096, 4096);
+    auto mem1 = local_context_1->allocateMemory(4096, 4096);
+    ASSERT_EQ(getMemPool(zero_init).mem_pool.size(), 2u);
 
     mem0 = {};
     mem1 = {};
-    ASSERT_EQ(zero_init->getZeroMemPool().mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init).mem_pool.size(), 0u);
 }
 
 TEST_P(ZeroMemPoolTests, CheckDifferentZeroStructsHolderPools) {
@@ -233,15 +252,18 @@ TEST_P(ZeroMemPoolTests, CheckDifferentZeroStructsHolderPools) {
     auto local_init_struct_0 = zero_init_0;
     auto local_init_struct_1 = zero_init_1;
     auto local_init_struct_2 = zero_init_2;
+    auto local_context_0 = local_init_struct_0->getZeroContext();
+    auto local_context_1 = local_init_struct_1->getZeroContext();
+    auto local_context_2 = local_init_struct_2->getZeroContext();
 
-    auto& pool_init_0 = zero_init_0->getZeroMemPool().mem_pool;
-    auto& pool_init_1 = zero_init_1->getZeroMemPool().mem_pool;
-    auto& pool_init_2 = zero_init_2->getZeroMemPool().mem_pool;
+    auto& pool_init_0 = getMemPool(zero_init_0).mem_pool;
+    auto& pool_init_1 = getMemPool(zero_init_1).mem_pool;
+    auto& pool_init_2 = getMemPool(zero_init_2).mem_pool;
 
-    auto mem0_struct_global = ::intel_npu::zero_mem::allocate_memory(local_init_struct_0, 4096, 4096);
-    auto mem0_struct_1 = ::intel_npu::zero_mem::allocate_memory(local_init_struct_1, 4096, 4096);
-    auto mem0_struct_2 = ::intel_npu::zero_mem::allocate_memory(local_init_struct_2, 4096, 4096);
-    auto mem1_struct_2 = ::intel_npu::zero_mem::allocate_memory(local_init_struct_2, 4096, 4096);
+    auto mem0_struct_global = local_context_0->allocateMemory(4096, 4096);
+    auto mem0_struct_1 = local_context_1->allocateMemory(4096, 4096);
+    auto mem0_struct_2 = local_context_2->allocateMemory(4096, 4096);
+    auto mem1_struct_2 = local_context_2->allocateMemory(4096, 4096);
 
     ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(local_init_struct_0->getContext(),
                                                                             mem0_struct_global->data()));
@@ -256,6 +278,7 @@ TEST_P(ZeroMemPoolTests, CheckDifferentZeroStructsHolderPools) {
 
     mem0_struct_2 = {};
     ASSERT_EQ(pool_init_2.size(), 1u);
+    local_context_2 = {};
     local_init_struct_2 = {};
     zero_init_2 = {};
     ASSERT_EQ(pool_init_2.size(), 1u);
@@ -274,6 +297,9 @@ TEST_P(ZeroMemPoolTests, MultiThreadingDifferentZeroInitStructsHaveIsolatedPools
     auto local_init_struct_0 = zero_init_0;
     auto local_init_struct_1 = zero_init_1;
     auto local_init_struct_2 = zero_init_2;
+    auto local_context_0 = local_init_struct_0->getZeroContext();
+    auto local_context_1 = local_init_struct_1->getZeroContext();
+    auto local_context_2 = local_init_struct_2->getZeroContext();
 
     std::array<std::thread, total_threads> threads;
     std::array<std::shared_ptr<::intel_npu::ZeroMem>, threads_per_pool> mem_pool_0;
@@ -282,13 +308,13 @@ TEST_P(ZeroMemPoolTests, MultiThreadingDifferentZeroInitStructsHaveIsolatedPools
 
     for (size_t i = 0; i < threads_per_pool; ++i) {
         threads[i] = std::thread([&, i]() -> void {
-            OV_ASSERT_NO_THROW(mem_pool_0[i] = ::intel_npu::zero_mem::allocate_memory(local_init_struct_0, 4096, 4096));
+            OV_ASSERT_NO_THROW(mem_pool_0[i] = local_context_0->allocateMemory(4096, 4096));
         });
         threads[i + threads_per_pool] = std::thread([&, i]() -> void {
-            OV_ASSERT_NO_THROW(mem_pool_1[i] = ::intel_npu::zero_mem::allocate_memory(local_init_struct_1, 4096, 4096));
+            OV_ASSERT_NO_THROW(mem_pool_1[i] = local_context_1->allocateMemory(4096, 4096));
         });
         threads[i + (threads_per_pool * 2)] = std::thread([&, i]() -> void {
-            OV_ASSERT_NO_THROW(mem_pool_2[i] = ::intel_npu::zero_mem::allocate_memory(local_init_struct_2, 4096, 4096));
+            OV_ASSERT_NO_THROW(mem_pool_2[i] = local_context_2->allocateMemory(4096, 4096));
         });
     }
 
@@ -296,9 +322,9 @@ TEST_P(ZeroMemPoolTests, MultiThreadingDifferentZeroInitStructsHaveIsolatedPools
         t.join();
     }
 
-    ASSERT_EQ(zero_init_0->getZeroMemPool().mem_pool.size(), threads_per_pool);
-    ASSERT_EQ(zero_init_1->getZeroMemPool().mem_pool.size(), threads_per_pool);
-    ASSERT_EQ(zero_init_2->getZeroMemPool().mem_pool.size(), threads_per_pool);
+    ASSERT_EQ(getMemPool(zero_init_0).mem_pool.size(), threads_per_pool);
+    ASSERT_EQ(getMemPool(zero_init_1).mem_pool.size(), threads_per_pool);
+    ASSERT_EQ(getMemPool(zero_init_2).mem_pool.size(), threads_per_pool);
 
     for (size_t i = 0; i < threads_per_pool; ++i) {
         mem_pool_0[i] = {};
@@ -306,9 +332,9 @@ TEST_P(ZeroMemPoolTests, MultiThreadingDifferentZeroInitStructsHaveIsolatedPools
         mem_pool_2[i] = {};
     }
 
-    ASSERT_EQ(zero_init_0->getZeroMemPool().mem_pool.size(), 0u);
-    ASSERT_EQ(zero_init_1->getZeroMemPool().mem_pool.size(), 0u);
-    ASSERT_EQ(zero_init_2->getZeroMemPool().mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init_0).mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init_1).mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init_2).mem_pool.size(), 0u);
 }
 
 TEST_P(ZeroMemPoolTests, MultiThreadingImportMemoryReUseAndDestroyItWithMultipleInitStructs) {
@@ -330,6 +356,9 @@ TEST_P(ZeroMemPoolTests, MultiThreadingImportMemoryReUseAndDestroyItWithMultiple
     std::array<std::shared_ptr<::intel_npu::ZeroInitStructsHolder>, init_structs_no> init_structs = {zero_init_0,
                                                                                                      zero_init_1,
                                                                                                      zero_init_2};
+    std::array<std::shared_ptr<::intel_npu::IContext>, init_structs_no> zero_contexts = {zero_init_0->getZeroContext(),
+                                                                                         zero_init_1->getZeroContext(),
+                                                                                         zero_init_2->getZeroContext()};
 
     std::array<std::array<void*, no_of_buffers>, init_structs_no> data = {};
     for (size_t s = 0; s < init_structs_no; ++s) {
@@ -345,9 +374,10 @@ TEST_P(ZeroMemPoolTests, MultiThreadingImportMemoryReUseAndDestroyItWithMultiple
                 std::shared_ptr<::intel_npu::ZeroMem> zero_mem;
                 for (size_t j = 0; j < threads_per_pool; ++j) {
                     OV_ASSERT_NO_THROW(
-                        zero_mem = ::intel_npu::zero_mem::import_standard_allocation_memory(init_structs[s],
-                                                                                            data[s][j % no_of_buffers],
-                                                                                            4096));
+                        zero_mem = zero_contexts[s]->importStandardAllocation(
+                            init_structs[s]->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                            data[s][j % no_of_buffers],
+                            4096));
                     SLEEP_MS(0);
                     if (j % 2 == 0) {
                         zero_mem = {};
@@ -362,9 +392,9 @@ TEST_P(ZeroMemPoolTests, MultiThreadingImportMemoryReUseAndDestroyItWithMultiple
         t.join();
     }
 
-    ASSERT_EQ(zero_init_0->getZeroMemPool().mem_pool.size(), 0u);
-    ASSERT_EQ(zero_init_1->getZeroMemPool().mem_pool.size(), 0u);
-    ASSERT_EQ(zero_init_2->getZeroMemPool().mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init_0).mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init_1).mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init_2).mem_pool.size(), 0u);
 
     for (size_t s = 0; s < init_structs_no; ++s) {
         for (size_t i = 0; i < no_of_buffers; ++i) {
@@ -389,13 +419,19 @@ TEST_P(ZeroMemPoolTests, ImportMemoryAdjacentToAlreadyImportedAllocation) {
 
     // Import the upper page first so that it is a registered allocation in the L0 context.
     std::shared_ptr<::intel_npu::ZeroMem> upper_mem;
-    OV_ASSERT_NO_THROW(upper_mem = ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, upper, page));
+    OV_ASSERT_NO_THROW(upper_mem = zero_context->importStandardAllocation(
+                           init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                           upper,
+                           page));
 
     // The lower page's exclusive end pointer (lower + page) aliases the base of the already-imported upper page.
     // This must NOT be treated as an overlap: the regions merely abut, they do not overlap. Importing the lower
     // page must succeed.
     std::shared_ptr<::intel_npu::ZeroMem> lower_mem;
-    OV_ASSERT_NO_THROW(lower_mem = ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, lower, page));
+    OV_ASSERT_NO_THROW(lower_mem = zero_context->importStandardAllocation(
+                           init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                           lower,
+                           page));
 
     ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), lower));
     ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), upper));
@@ -421,12 +457,13 @@ TEST_P(ZeroMemPoolTests, DontDestroyZeroMemoryWhenZeroContextIsDestroyed) {
     auto zero_init = std::make_shared<::intel_npu::ZeroInitStructsHolder>();
 
     std::shared_ptr<::intel_npu::ZeroInitStructsHolder> zero_init_struct = zero_init;
+    auto local_context = zero_init_struct->getZeroContext();
 
     {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto zero_memory = ::intel_npu::zero_mem::allocate_memory(zero_init_struct, 4096, 4096);
+        auto zero_memory = local_context->allocateMemory(4096, 4096);
         ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 
         try {
@@ -444,21 +481,22 @@ TEST_P(ZeroMemPoolTests, PoolIsEmptiedAfterContextIsDestroyed) {
 
     auto zero_init = std::make_shared<::intel_npu::ZeroInitStructsHolder>();
     std::shared_ptr<::intel_npu::ZeroInitStructsHolder> zero_init_struct = zero_init;
+    auto local_context = zero_init_struct->getZeroContext();
 
     // Keep the ZeroMem objects alive on purpose: the pool must be cleared regardless of whether the
     // tracked instances are still referenced elsewhere.
-    auto mem0 = ::intel_npu::zero_mem::allocate_memory(zero_init_struct, 4096, 4096);
-    auto mem1 = ::intel_npu::zero_mem::allocate_memory(zero_init_struct, 4096, 4096);
-    ASSERT_EQ(zero_init->getZeroMemPool().mem_pool.size(), 2u);
+    auto mem0 = local_context->allocateMemory(4096, 4096);
+    auto mem1 = local_context->allocateMemory(4096, 4096);
+    ASSERT_EQ(getMemPool(zero_init).mem_pool.size(), 2u);
 
     ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init);
 
-    ASSERT_EQ(zero_init->getZeroMemPool().mem_pool.size(), 0u);
-    ASSERT_EQ(zero_init->getZeroMemPool().notify_mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init).mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init).notify_mem_pool.size(), 0u);
 
     // Destroying an already-destroyed context must be a no-op and must not crash.
     OV_ASSERT_NO_THROW(::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(zero_init));
-    ASSERT_EQ(zero_init->getZeroMemPool().mem_pool.size(), 0u);
+    ASSERT_EQ(getMemPool(zero_init).mem_pool.size(), 0u);
 
     mem0 = {};
     mem1 = {};
@@ -480,7 +518,7 @@ TEST_P(ZeroMemPoolTests, AllocateMemoryLogsPurposeNameAndType) {
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
         const AllocationInfo info(memory_purpose::input, "port:my_input_port");
-        auto zero_memory = ::intel_npu::zero_mem::allocate_memory(init_struct, 4096, 4096, true, info);
+        auto zero_memory = zero_context->allocateMemory(4096, 4096, true, info);
         const auto id_str = "alloc id=" + std::to_string(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(
                                               init_struct->getContext(),
                                               zero_memory->data()));
@@ -514,7 +552,7 @@ TEST_P(ZeroMemPoolTests, AllocateMemoryWithDefaultArgumentsLogsUnknownPurposeAnd
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
-        auto zero_memory = ::intel_npu::zero_mem::allocate_memory(init_struct, 4096, 4096);
+        auto zero_memory = zero_context->allocateMemory(4096, 4096);
         zero_memory = {};
     }
 
@@ -542,8 +580,12 @@ TEST_P(ZeroMemPoolTests, ImportStandardAllocationLogsTypePurposeAndName) {
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
         const AllocationInfo info(memory_purpose::unknown, "other:user_buffer");
-        auto zero_memory =
-            ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, data, 4096, false, info);
+        auto zero_memory = zero_context->importStandardAllocation(
+            init_struct->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+            data,
+            4096,
+            false,
+            info);
         zero_memory = {};
     }
     ::operator delete(data, std::align_val_t(4096));
@@ -568,7 +610,7 @@ TEST_P(ZeroMemPoolTests, MemoryLogsAreNotEmittedBelowInfoLevel) {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto zero_memory = ::intel_npu::zero_mem::allocate_memory(init_struct, 4096, 4096);
+        auto zero_memory = zero_context->allocateMemory(4096, 4096);
         zero_memory = {};
     }
 

@@ -55,9 +55,10 @@ graph TD
     ZeroInferRequest --> ZeroTensor
     ZeroHostTensor --> ZeroRemoteTensor
 
-    ZeroTensor --> ZeroMemPool
-    ZeroRemoteTensor --> ZeroMemPool
+    ZeroTensor --> IContext
+    ZeroRemoteTensor --> IContext
 
+    IContext --> ZeroMemPool
     ZeroMemPool --> ZeroMem
     ZeroMem --> LevelZero
 
@@ -86,7 +87,7 @@ It enables:
 - Correct lifetime tracking when buffers are shared between multiple requests
 
 ### ZeroMem
-`ZeroMem` wraps all Level Zero API calls to allocate or import memory. Such objects can only be created by the `ZeroMemPool`. ZeroTensor and ZeroRemote tensor must always allocate or import memory through the pool.
+`ZeroMem` wraps all Level Zero API calls to allocate or import memory. Such objects can only be created by the `ZeroMemPool`, and only the context can use the pool to create them. ZeroTensor and ZeroRemote tensor must always allocate or import memory through the context (`IContext`), which registers it in its pool.
 
 ### ZeroRemoteTensor
 

@@ -38,6 +38,18 @@ constexpr std::string_view ONNX_EXTENSION = ".onnx";
 
 constexpr std::string_view CONSTANT_OVERFLOW_MESSAGE = "Overflow while computing byte size for constant: ";
 
+/**
+ * @brief The name of a buffer of an init schedule, only reported in the memory allocation logs. It is empty if those
+ * logs are not printed.
+ */
+std::string make_init_buffer_name(const std::string_view label, const size_t byte_size) {
+    if (!Logger::global().isActive(ov::log::Level::INFO)) {
+        return {};
+    }
+
+    return "weightless_init:" + std::string(label) + ":u8[" + std::to_string(byte_size) + "]";
+}
+
 std::unordered_map<size_t, std::shared_ptr<ov::op::v0::Constant>> get_all_constants_in_topological_order(
     const std::shared_ptr<const ov::Model>& model) {
     std::unordered_map<size_t, std::shared_ptr<ov::op::v0::Constant>> constants;
@@ -393,24 +405,18 @@ WeightlessGraph::InputData WeightlessGraph::allocate_inputs(
 
     // Due to the large number of init inputs, allocating a single buffer for all of them is more efficient. "View
     // tensors" are used for separating them.
-    const ov::Shape initInputsShape({initInputsByteSize});
-    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor = std::make_shared<ZeroTensor>(
-        _zeroInitStruct,
-        ov::element::Type_t::u8,
-        initInputsShape,
+    const std::shared_ptr<ZeroMem> initInputsMemory = _context->allocateMemory(
+        initInputsByteSize,
+        utils::STANDARD_PAGE_SIZE,
         true,
-        AllocationInfo(
-            memory_purpose::input,
-            make_allocation_name(name_origin::weightless_init, "inputs", ov::element::Type_t::u8, initInputsShape)));
+        AllocationInfo(memory_purpose::input, make_init_buffer_name("inputs", initInputsByteSize)));
 
     std::vector<size_t> noLongerRequiredIds;
     noLongerRequiredIds.reserve(_initsMetadata.at(initIndex).inputs.size());
 
     size_t offset = 0;
     for (const IODescriptor& descriptor : _initsMetadata.at(initIndex).inputs) {
-        auto currentInputBufferLocation =
-            static_cast<unsigned char*>(const_cast<void*>(initInputsAllocatedTensor->data(ov::element::Type_t::u8))) +
-            offset;
+        auto currentInputBufferLocation = static_cast<unsigned char*>(initInputsMemory->data()) + offset;
         const auto tensorShapeFromCompiler = descriptor.shapeFromCompiler.to_shape();
         const size_t currentInputSize =
             ov::util::get_memory_size(descriptor.precision, shape_size(tensorShapeFromCompiler));
@@ -459,7 +465,7 @@ WeightlessGraph::InputData WeightlessGraph::allocate_inputs(
         }
     }
 
-    return {std::move(initInputsViewTensors), initInputsAllocatedTensor};
+    return {std::move(initInputsViewTensors), initInputsMemory};
 }
 
 WeightlessGraph::OutputData WeightlessGraph::allocate_outputs(const size_t initIndex) {
@@ -477,21 +483,15 @@ WeightlessGraph::OutputData WeightlessGraph::allocate_outputs(const size_t initI
         initOutputsByteSize += size.value();
     }
 
-    const ov::Shape initOutputsShape({initOutputsByteSize});
-    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor = std::make_shared<ZeroTensor>(
-        _zeroInitStruct,
-        ov::element::Type_t::u8,
-        initOutputsShape,
+    const std::shared_ptr<ZeroMem> initOutputsMemory = _context->allocateMemory(
+        initOutputsByteSize,
+        utils::STANDARD_PAGE_SIZE,
         false,
-        AllocationInfo(
-            memory_purpose::output,
-            make_allocation_name(name_origin::weightless_init, "outputs", ov::element::Type_t::u8, initOutputsShape)));
+        AllocationInfo(memory_purpose::output, make_init_buffer_name("outputs", initOutputsByteSize)));
 
     size_t offset = 0;
     for (const IODescriptor& descriptor : _initsMetadata.at(initIndex).outputs) {
-        const auto currentOutputBufferLocation =
-            static_cast<unsigned char*>(const_cast<void*>(initOutputsAllocatedTensor->data(ov::element::Type_t::u8))) +
-            offset;
+        const auto currentOutputBufferLocation = static_cast<unsigned char*>(initOutputsMemory->data()) + offset;
 
         const std::shared_ptr<ov::ITensor> hostTensor =
             ov::make_tensor(descriptor.precision, descriptor.shapeFromCompiler.to_shape(), currentOutputBufferLocation);
@@ -501,23 +501,22 @@ WeightlessGraph::OutputData WeightlessGraph::allocate_outputs(const size_t initI
         offset += ov::util::get_memory_size(descriptor.precision, shape_size(descriptor.shapeFromCompiler.to_shape()));
     }
 
-    return {std::move(initOutputsViewTensorsVector), initOutputsAllocatedTensor, std::move(initOutputsViewTensorsMap)};
+    return {std::move(initOutputsViewTensorsVector), initOutputsMemory, std::move(initOutputsViewTensorsMap)};
 }
 
 void WeightlessGraph::run_init_single_threaded() {
     const size_t numberOfInits = _initsGraphDesc.size();
 
     for (size_t initIndex = 0; initIndex < numberOfInits; ++initIndex) {
-        auto [initInputsViewTensors, initInputsAllocatedTensor] = allocate_inputs(initIndex, _constants);
-        auto [initOutputsViewTensors, initOutputsAllocatedTensor, initOutputsViewTensorsMap] =
-            allocate_outputs(initIndex);
+        auto [initInputsViewTensors, initInputsMemory] = allocate_inputs(initIndex, _constants);
+        auto [initOutputsViewTensors, initOutputsMemory, initOutputsViewTensorsMap] = allocate_outputs(initIndex);
 
         // Create zero-pipeline and run it (infer init schedule)
         create_pipeline(initIndex, initInputsViewTensors, initOutputsViewTensors);
         run_pipeline(initIndex);
 
         merge_two_maps(_mainInputsViewTensors, initOutputsViewTensorsMap);
-        _mainInputsAllocatedTensors.push_back(std::move(initOutputsAllocatedTensor));
+        _mainInputsMemory.push_back(std::move(initOutputsMemory));
     }
     // Ensure constants are no longer kept in memory after all init schedules have been run
     _constants.clear();
@@ -555,7 +554,7 @@ void WeightlessGraph::run_init_multi_threaded() {
 
             // TODO: pre-allocate those well in advance? (outside of this loop)
             merge_two_maps(_mainInputsViewTensors, data.outputs.tensorsMap);
-            _mainInputsAllocatedTensors.push_back(data.outputs.hostTensor);
+            _mainInputsMemory.push_back(data.outputs.hostMemory);
         },
         _wgLogger);
 

@@ -142,6 +142,7 @@ private:
     size_t get_bytes_capacity() const;
 
     std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    std::shared_ptr<IContext> _zero_context;
     Logger _logger;
 
     ov::SoPtr<ov::ITensor> _user_tensor;

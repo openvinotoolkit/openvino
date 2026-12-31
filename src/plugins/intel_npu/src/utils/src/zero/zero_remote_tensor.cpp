@@ -7,7 +7,6 @@
 #include <fstream>
 
 #include "intel_npu/utils/utils.hpp"
-#include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
@@ -230,6 +229,7 @@ ZeroRemoteTensor::ZeroRemoteTensor(const std::shared_ptr<ov::IRemoteContext>& co
                                    std::optional<size_t> import_size)
     : _context(context),
       _init_structs(init_structs),
+      _zero_context(init_structs->getZeroContext()),
       _element_type(element_type),
       _shape(shape),
       _capacity(shape),
@@ -341,8 +341,7 @@ void ZeroRemoteTensor::copy_file_data_to_level_zero_memory(const size_t size_to_
 
     const auto purpose = tensor_purpose(_tensor_type);
 
-    _host_memory = zero_mem::allocate_memory(
-        _init_structs,
+    _host_memory = _zero_context->allocateMemory(
         size_to_read,
         utils::STANDARD_PAGE_SIZE,
         _tensor_type == TensorType::INPUT ? true : false,
@@ -363,8 +362,7 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
 
     switch (_mem_type) {
     case MemType::L0_INTERNAL_BUF: {
-        _host_memory = zero_mem::allocate_memory(
-            _init_structs,
+        _host_memory = _zero_context->allocateMemory(
             bytes,
             utils::STANDARD_PAGE_SIZE,
             _tensor_type == TensorType::INPUT ? true : false,
@@ -374,8 +372,8 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
     }
     case MemType::SHARED_BUF: {
         // set up the request to import the external memory handle
-        _host_memory = zero_mem::import_shared_memory(
-            _init_structs,
+        _host_memory = _zero_context->importSharedMemory(
+            _init_structs->getZeroDevice()->isExternalMemoryFdWin32Supported(),
             _mem,
             bytes,
             AllocationInfo(purpose, make_allocation_name(name_origin::remote_shared, "", _element_type, _shape)));
@@ -415,11 +413,12 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
             size_t aligned_size = utils::align_size_to_standard_page_size(bytes);
             const AllocationInfo info(tensor_purpose(_tensor_type),
                                       make_allocation_name(name_origin::remote_mmap, "", _element_type, _shape));
-            _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
-                                                                       std::as_const(_mmap_tensor).data(),
-                                                                       aligned_size,
-                                                                       _tensor_type == TensorType::INPUT ? true : false,
-                                                                       info);
+            _host_memory = _zero_context->importStandardAllocation(
+                _init_structs->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+                std::as_const(_mmap_tensor).data(),
+                aligned_size,
+                _tensor_type == TensorType::INPUT ? true : false,
+                info);
             _data = _host_memory->data();
         } catch (const ZeroMemException&) {
             _logger.info("Failed to import mmaped memory. File data will be copied to the level zero memory");
@@ -430,11 +429,12 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
     }
     case MemType::CPU_VA: {
         const AllocationInfo info(purpose, make_allocation_name(name_origin::remote_cpu_va, "", _element_type, _shape));
-        _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
-                                                                   _mem,
-                                                                   bytes,
-                                                                   _tensor_type == TensorType::INPUT ? true : false,
-                                                                   info);
+        _host_memory = _zero_context->importStandardAllocation(
+            _init_structs->getZeroDevice()->isExternalMemoryStandardAllocationSupported(),
+            _mem,
+            bytes,
+            _tensor_type == TensorType::INPUT ? true : false,
+            info);
         _data = _host_memory->data();
         break;
     }
@@ -472,7 +472,7 @@ void* ZeroRemoteTensor::get_original_memory() const {
 }
 
 ze_context_handle_t ZeroRemoteTensor::get_zero_context_handle() const {
-    return _init_structs->getContext();
+    return static_cast<ze_context_handle_t>(_zero_context->getHandle());
 }
 
 void ZeroRemoteTensor::copy_to(const std::shared_ptr<ov::ITensor>& dst,

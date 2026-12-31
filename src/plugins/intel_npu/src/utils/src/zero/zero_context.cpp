@@ -86,6 +86,29 @@ void ZeroContext::setOptions(const uint32_t options) {
     setProperties();
 }
 
+std::shared_ptr<ZeroMem> ZeroContext::allocateMemory(const size_t bytes,
+                                                     const size_t alignment,
+                                                     const bool is_input,
+                                                     const AllocationInfo& info) {
+    return _zero_mem_pool.allocate_memory(shared_from_this(), bytes, alignment, is_input, info);
+}
+
+std::shared_ptr<ZeroMem> ZeroContext::importSharedMemory(const bool is_import_supported,
+                                                         const void* data,
+                                                         const size_t bytes,
+                                                         const AllocationInfo& info) {
+    return _zero_mem_pool.import_shared_memory(shared_from_this(), is_import_supported, data, bytes, info);
+}
+
+std::shared_ptr<ZeroMem> ZeroContext::importStandardAllocation(const bool is_import_supported,
+                                                               const void* data,
+                                                               const size_t bytes,
+                                                               const bool is_input,
+                                                               const AllocationInfo& info) {
+    return _zero_mem_pool
+        .import_standard_allocation_memory(shared_from_this(), is_import_supported, data, bytes, is_input, info);
+}
+
 void ZeroContext::destroy() {
     std::lock_guard<std::mutex> lock(_mutex);
     destroyLocked();
