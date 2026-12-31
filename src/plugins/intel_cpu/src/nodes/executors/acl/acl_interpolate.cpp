@@ -251,5 +251,13 @@ bool ov::intel_cpu::ACLInterpolateExecutorBuilder::isSupported(const ov::intel_c
         DEBUG_LOG("ACL Interpolate does not support pytorch_half_pixel mode");
         return false;
     }
+
+    // NEScale accepts S8 only for bilinear interpolation in NHWC layout
+    if (srcDescs[0]->getPrecision() == ov::element::i8 &&
+        (!srcDescs[0]->hasLayoutType(LayoutType::nspc) ||
+         none_of(interpolateAttrs.mode, InterpolateMode::linear, InterpolateMode::linear_onnx))) {
+        DEBUG_LOG("ACL Interpolate does not support i8 except for linear, linear_onnx modes in nspc layout");
+        return false;
+    }
     return true;
 }
