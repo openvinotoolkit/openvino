@@ -1158,7 +1158,52 @@ EliminateSliceBeforeGatherElements::EliminateSliceBeforeGatherElements() {
         bool step_is_one = op_util::is_constant_and_all_values_equal_int(slice_node->input_value(3), 1);
         if (!start_from_zero || !step_is_one)
             return false;
-        const auto& gather_node = pattern_to_node.at(gather);
+        const auto gather_node = ov::as_type_ptr<ov::op::v6::GatherElements>(pattern_to_node.at(gather));
+        const auto& source_shape = slice_node->get_input_partial_shape(0);
+        const auto& sliced_shape = slice_node->get_output_partial_shape(0);
+        bool gather_extent_unchanged = false;
+        if (source_shape.rank().is_static() && sliced_shape.rank().is_static()) {
+            const auto rank = source_shape.rank().get_length();
+            const auto normalize = [rank](int64_t axis) {
+                return axis < 0 ? axis + rank : axis;
+            };
+            const auto axis = normalize(gather_node->get_axis());
+            const auto& before = source_shape[axis];
+            const auto& after = sliced_shape[axis];
+            gather_extent_unchanged = before.is_static() && after.is_static() && before == after;
+            if (!gather_extent_unchanged) {
+                const auto stop = ov::as_type_ptr<v0::Constant>(slice_node->get_input_node_shared_ptr(2));
+                const auto stops = stop ? stop->cast_vector<int64_t>() : std::vector<int64_t>{};
+                // With start zero and step one, a stop covering the finite
+                // upper bound keeps every possible extent on this axis.
+                const auto covers_extent = [&](size_t offset) {
+                    return offset < stops.size() && before.get_interval().has_upper_bound() &&
+                           stops[offset] >= before.get_max_length();
+                };
+
+                if (slice_node->get_input_size() == 4) {
+                    gather_extent_unchanged = stop && (static_cast<size_t>(axis) >= stops.size() ||
+                                                       covers_extent(static_cast<size_t>(axis)));
+                } else if (const auto axes = ov::as_type_ptr<v0::Constant>(slice_node->get_input_node_shared_ptr(4))) {
+                    const auto values = axes->cast_vector<int64_t>();
+                    const auto it = std::find_if(values.begin(), values.end(), [&](int64_t slice_axis) {
+                        return normalize(slice_axis) == axis;
+                    });
+                    gather_extent_unchanged =
+                        it == values.end() || covers_extent(static_cast<size_t>(it - values.begin()));
+                }
+            }
+        }
+
+        // Negative indices are relative to the end of the sliced axis.
+        if (!gather_extent_unchanged) {
+            const auto indices = ov::as_type_ptr<v0::Constant>(gather_node->get_input_node_shared_ptr(1));
+            if (!indices)
+                return false;
+            const auto values = indices->cast_vector<int64_t>();
+            if (std::any_of(values.begin(), values.end(), [](int64_t index) { return index < 0; }))
+                return false;
+        }
         gather_node->input(0).replace_source_output(slice_node->input_value(0));
         return true;
     };
