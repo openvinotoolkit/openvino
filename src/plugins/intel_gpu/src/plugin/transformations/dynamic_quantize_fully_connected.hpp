@@ -22,6 +22,8 @@ public:
     static bool ShouldUseGs128(bool is_wei_i8u8, bool use_gs128_for_int8_per_token, uint64_t group_size, bool use_gs128_for_linear_attention) {
         return group_size == UINT64_MAX && (use_gs128_for_linear_attention || (is_wei_i8u8 && use_gs128_for_int8_per_token));
     }
+    // Weights per scale along K; 0 when the scale shape does not give a static group count.
+    static size_t WeightScaleGroupSize(const op::FullyConnectedCompressed& fc, size_t k);
     static bool u2_fc_takes_int8_activations(const op::FullyConnectedCompressed& fc,
                                              cldnn::gpu_arch arch,
                                              uint64_t group_size,
