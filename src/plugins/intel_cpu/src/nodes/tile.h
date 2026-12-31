@@ -40,9 +40,6 @@ private:
     static constexpr size_t TILE_INPUT = 0LU;
     static constexpr size_t TILE_REPEATS = 1LU;
 
-    int axis = -1;
-    int tiles = 0;
-    bool noTiling = false;
     VectorDims originRepeats;
 };
 

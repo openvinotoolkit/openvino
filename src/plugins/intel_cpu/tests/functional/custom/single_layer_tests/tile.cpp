@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <numeric>
+
 #include "utils/cpu_test_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -264,6 +266,57 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicShape5D,
                                                               ::testing::Values(ov::test::utils::DEVICE_CPU)),
                                            ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
                         TileLayerCPUTest::getTestCaseName);
+
+// Repeats are not constant, so Tile is not split. {2, 16, 3, 4}, {3, 15, 5, 7} and {4, 55, 8, 24} leave 8 dimensions
+// after merging and use the fallback implementation, the other shapes use the optimized one.
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicShape4DFallback,
+                        TileLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::ValuesIn(dynamicInputShapes4D),
+                                                              ::testing::Values(std::vector<int64_t>{2, 2, 2, 2}),
+                                                              ::testing::ValuesIn(netPrecisions),
+                                                              ::testing::Values(false),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
+                        TileLayerCPUTest::getTestCaseName);
+
+// With dynamic channel and width, the check for ndhwc finds fewer dimensions than there are at runtime, so this layout
+// can be selected and the fallback implementation has to support it.
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicShape5DFallbackNspc,
+                        TileLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::Values(dynamicInputShapes5D[1]),
+                                                              ::testing::Values(std::vector<int64_t>{2, 2, 2}),
+                                                              ::testing::ValuesIn(netPrecisions),
+                                                              ::testing::Values(true),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(cpuParams_ndhwc)),
+                        TileLayerCPUTest::getTestCaseName);
+
+// Repeats change between two inferences on the same request, the second one needs the fallback implementation.
+TEST(smoke_TileFallbackCPUTest, ChangedRepeatsOnSameRequest) {
+    const auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape::dynamic(4));
+    const auto repeats = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{4});
+    const auto tile = std::make_shared<ov::op::v0::Tile>(data, repeats);
+    const auto model = std::make_shared<ov::Model>(tile->outputs(), ov::ParameterVector{data, repeats});
+
+    ov::Core core;
+    auto request = core.compile_model(model, ov::test::utils::DEVICE_CPU).create_infer_request();
+
+    float start = 0.f;
+    for (auto repeatsData : {std::vector<int64_t>{1, 1, 1, 8}, std::vector<int64_t>{1, 2, 2, 2}}) {
+        ov::Tensor dataTensor(ov::element::f32, {2, 3, 4, 2});
+        std::iota(dataTensor.data<float>(), dataTensor.data<float>() + dataTensor.get_size(), start);
+        start += 100.f;
+        const ov::Tensor repeatsTensor(ov::element::i64, {4}, repeatsData.data());
+
+        ov::TensorVector expected{ov::Tensor(ov::element::f32, {0})};
+        ASSERT_TRUE(model->evaluate(expected, {dataTensor, repeatsTensor}));
+
+        request.set_input_tensor(0, dataTensor);
+        request.set_input_tensor(1, repeatsTensor);
+        request.infer();
+        ov::test::utils::compare(expected[0], request.get_output_tensor());
+    }
+}
 /* ========= */
 
 }  // namespace

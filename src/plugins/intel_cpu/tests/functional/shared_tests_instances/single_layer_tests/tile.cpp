@@ -72,4 +72,23 @@ INSTANTIATE_TEST_SUITE_P(smoke_Tile6d, TileLayerTest,
                 ::testing::Values(ov::test::utils::DEVICE_CPU)),
         TileLayerTest::getTestCaseName);
 
+// More than 6 dimensions are left after merging, and the repeats rank differs from the input rank,
+// so Tile is not split and has to use the fallback implementation.
+INSTANTIATE_TEST_SUITE_P(smoke_TileFallbackLongerRepeats, TileLayerTest,
+        ::testing::Combine(
+                ::testing::Values(std::vector<int64_t>{1, 2, 2, 2, 2}),
+                ::testing::ValuesIn(model_types),
+                ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{ov::Shape{2, 3, 4, 2}}),
+                                  ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{ov::Shape{2, 3, 4, 1}})),
+                ::testing::Values(ov::test::utils::DEVICE_CPU)),
+        TileLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_TileFallbackShorterRepeats, TileLayerTest,
+        ::testing::Combine(
+                ::testing::Values(std::vector<int64_t>{2, 2, 2}),
+                ::testing::ValuesIn(model_types),
+                ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{ov::Shape{5, 2, 3, 4}})),
+                ::testing::Values(ov::test::utils::DEVICE_CPU)),
+        TileLayerTest::getTestCaseName);
+
 }  // namespace
