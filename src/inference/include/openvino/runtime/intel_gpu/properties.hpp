@@ -140,6 +140,17 @@ static constexpr Property<int64_t> available_device_mem{"AVAILABLE_DEVICE_MEM_SI
 static constexpr Property<bool> enable_sdpa_optimization{"GPU_ENABLE_SDPA_OPTIMIZATION"};
 
 /**
+ * @brief Turning on this key enables the SageAttention (INT8 Q*K^T with per-token scales and K centering,
+ * FP16/BF16 P*V with FP32 accumulation) SDPA implementation on supported Intel Xe2/Xe3 GPUs.
+ * This property is disabled (false) by default so users can explicitly opt in when INT8 Q*K^T attention
+ * quantization is acceptable. When enabled, eligible SDPA primitives (FP16/BF16, head_dim 64 or 128,
+ * default scale, no arbitrary attention mask) are dispatched using hardware- and sequence-length-aware
+ * static kernel selection; unsupported primitives fall back automatically to the standard SDPA kernels.
+ * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
+ */
+static constexpr Property<bool> enable_sage_attention{"GPU_ENABLE_SAGE_ATTENTION"};
+
+/**
  * @brief Turning on this key enables LoRA operation,
  * otherwise the graph will remain in its original form with the decomposed LoRA subgraph.
  * Enabling LoRA operation may provide performance improvements, but has stricter restrictions:
