@@ -6,6 +6,8 @@
 #include "exceptions.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/select.hpp"
 #include "utils/common.hpp"
 #include "utils/norm.hpp"
 using namespace ov::op;
@@ -26,13 +28,24 @@ ov::OutputVector lp_norm(const ov::frontend::onnx::Node& node) {
                      " Only normalization of 1st or 2nd order is supported.");
 
     const auto normalize_axis_const = v0::Constant::create(ov::element::i64, {}, {normalize_axis});
-    std::shared_ptr<ov::Node> norm = ov::op::util::lp_norm(data,
-                                                           normalize_axis_const,
-                                                           static_cast<std::size_t>(p_norm),
-                                                           std::numeric_limits<float>::epsilon(),
-                                                           true);
+    const auto& data_type = data.get_element_type();
 
-    return {std::make_shared<v1::Divide>(data, norm)};
+    if (p_norm == 2) {
+        // Keep the Add(eps) form so NormalizeL2Fusion and GPU L2NormToRMS still match.
+        // 1e-30 is 0 in f16, so f16 keeps FLT_EPSILON.
+        const bool small_eps_fits =
+            data_type == ov::element::f32 || data_type == ov::element::f64 || data_type == ov::element::bf16;
+        const float eps = small_eps_fits ? 1e-30f : std::numeric_limits<float>::epsilon();
+        const auto norm = ov::op::util::lp_norm(data, normalize_axis_const, 2, eps, true);
+        return {std::make_shared<v1::Divide>(data, norm)};
+    }
+
+    // ONNX: output is 0 where the norm is 0. The Add(..., 0) in the norm keeps MarkDivWithEps matching.
+    const auto norm = ov::op::util::lp_norm(data, normalize_axis_const, 1, 0.0f, true);
+    const auto zero = v0::Constant::create(data_type, {}, {0});
+    const auto norm_is_zero = std::make_shared<v1::Equal>(norm, zero);
+    const auto normalized = std::make_shared<v1::Divide>(data, norm);
+    return {std::make_shared<v1::Select>(norm_is_zero, zero, normalized)};
 }
 
 ONNX_OP("LpNormalization", OPSET_SINCE(1), ai_onnx::opset_1::lp_norm);

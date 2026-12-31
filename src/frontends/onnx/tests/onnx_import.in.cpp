@@ -4050,6 +4050,90 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_lp_norm_zero_norm) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_lp_norm_p1_small_norm) {
+    // Same data as onnx_model_lp_norm_p1, scaled by 1e-6. Scaling does not change the normalized output.
+    const auto model = convert_model("lp_norm_p1.onnx");
+
+    Shape data_shape{2, 3, 4};
+    std::vector<float> data(shape_size(data_shape));
+    std::iota(std::begin(data), std::end(data), 1.f);
+    for (auto& value : data) {
+        value *= 1e-6f;
+    }
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(data);
+    test_case.add_expected_output<float>(
+        data_shape,
+        {0.07142857f, 0.125f,  0.16666667f, 0.2f,        0.22727273f, 0.25f,   0.26923078f, 0.2857143f,
+         0.3f,        0.3125f, 0.32352942f, 0.33333334f, 0.9285714f,  0.875f,  0.8333333f,  0.8f,
+         0.77272725f, 0.75f,   0.7307692f,  0.71428573f, 0.7f,        0.6875f, 0.6764706f,  0.6666667f});
+
+    test_case.run_with_tolerance_as_fp(1e-6f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_lp_norm_p2_small_norm) {
+    // Same data as onnx_model_lp_norm_p2, scaled by 1e-6. Scaling does not change the normalized output.
+    const auto model = convert_model("lp_norm_p2.onnx");
+
+    Shape data_shape{2, 3, 4};
+    std::vector<float> data(shape_size(data_shape));
+    std::iota(std::begin(data), std::end(data), 1.f);
+    for (auto& value : data) {
+        value *= 1e-6f;
+    }
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(data);
+    test_case.add_expected_output<float>(
+        data_shape,
+        {0.0766965f,  0.14142136f, 0.19611613f, 0.24253564f, 0.28216633f, 0.31622776f, 0.34570536f, 0.37139067f,
+         0.39391932f, 0.41380295f, 0.4314555f,  0.4472136f,  0.9970545f,  0.98994946f, 0.9805807f,  0.97014254f,
+         0.9593655f,  0.9486833f,  0.9383431f,  0.9284767f,  0.91914505f, 0.9103665f,  0.9021342f,  0.8944272f});
+
+    test_case.run_with_tolerance_as_fp(1e-6f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_lp_norm_p1_zero_norm) {
+    const auto model = convert_model("lp_norm_p1.onnx");
+
+    const Shape data_shape{2, 3, 4};
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(data_shape, {1.f,  2.f,  3.f,  4.f,  5.f,  6.f,  7.f,  8.f,  9.f,  10.f, 0.f, 0.f,
+                                            13.f, 14.f, 15.f, 16.f, 17.f, 18.f, 19.f, 20.f, 21.f, 22.f, 0.f, 0.f});
+    test_case.add_expected_output<float>(
+        data_shape,
+        {0.07142857f, 0.125f,  0.16666667f, 0.2f,        0.22727273f, 0.25f,   0.26923078f, 0.2857143f,
+         0.3f,        0.3125f, 0.0f,        0.0f,        0.9285714f,  0.875f,  0.8333333f,  0.8f,
+         0.77272725f, 0.75f,   0.7307692f,  0.71428573f, 0.7f,        0.6875f, 0.0f,        0.0f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_lp_norm_p2_f64) {
+    const auto model = convert_model("lp_norm_p2_f64.onnx");
+
+    // 2^-20, a small norm with exact results also in f32 (TestCase infers in f32).
+    const double small = 9.5367431640625e-7;
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{3, 3}, {small, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0});
+    test_case.add_expected_output<double>(Shape{3, 3}, {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_lp_norm_p2_f16) {
+    // A zero row must give 0, not NaN: the eps used for f32 would underflow to 0 in f16.
+    const auto model = convert_model("lp_norm_p2_f16.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{3, 3}, {2.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 4.f});
+    test_case.add_expected_output<ov::float16>(Shape{3, 3}, {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f});
+
+    // run() compares bits and reports NaN; run_with_tolerance_as_fp() would let a NaN pass.
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_instance_normalization) {
     const auto model = convert_model("instance_norm.onnx");
 
