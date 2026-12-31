@@ -138,7 +138,25 @@ protected:
 };
 
 TEST_P(MatMulLayerGPUTest, Inference) {
+    const auto& shape_related_params = std::get<0>(GetParam());
+    const auto model_type = std::get<1>(GetParam());
+    const auto secondary_input_type = std::get<4>(GetParam());
+    const bool is_f32_tiled_fc_case = model_type == ov::element::f32 &&
+                                      secondary_input_type == ov::test::utils::InputLayerType::CONSTANT &&
+                                      shape_related_params.transpose == std::make_pair(false, false) &&
+                                      shape_related_params.inputShapes.size() == 2 &&
+                                      shape_related_params.inputShapes[0].second == std::vector<ov::Shape>{{64, 64}} &&
+                                      shape_related_params.inputShapes[1].second == std::vector<ov::Shape>{{64, 64}};
     run();
+
+    if (is_f32_tiled_fc_case) {
+        const auto nodes = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"FullyConnected"});
+        ASSERT_EQ(nodes.size(), 1u);
+        const auto& implementation = nodes.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_TRUE(implementation.find("fully_connected_gpu_f32_tiled") != std::string::npos ||
+                    implementation.find("fully_connected_gpu_bf_tiled") != std::string::npos)
+            << implementation;
+    }
 }
 
 /* ============= Common params ============= */
@@ -172,6 +190,7 @@ const std::vector<ShapeRelatedParams> IS2D_smoke = {
 
     {ov::test::static_shapes_to_test_representation({{71, 128}, {128, 20}}), {true, false}},
     {ov::test::static_shapes_to_test_representation({{71, 128}, {128, 20}}), {false, true}},
+    {ov::test::static_shapes_to_test_representation({{64, 64}, {64, 64}}), {false, false}},
 
     {
         {
@@ -228,7 +247,7 @@ const std::vector<ShapeRelatedParams> IS2D_nightly = {
 INSTANTIATE_TEST_SUITE_P(smoke_FC_2D,
                          MatMulLayerGPUTest,
                          ::testing::Combine(::testing::ValuesIn(IS2D_smoke),
-                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::f16, ov::element::f32),
                                             ::testing::Values(ov::element::dynamic),
                                             ::testing::Values(ov::element::dynamic),
                                             ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
