@@ -726,6 +726,30 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_singleton_weight_par
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_dynamic_weight_params) {
+    const auto model = convert_model("qlinear_conv_dynamic_weight_params.onnx");
+    ASSERT_EQ(model->get_parameters().size(), 3);
+    ASSERT_EQ(model->get_parameters()[1]->get_partial_shape(), ov::PartialShape{ov::Dimension::dynamic()});
+    ASSERT_EQ(model->get_parameters()[2]->get_partial_shape(), ov::PartialShape{ov::Dimension::dynamic()});
+
+    {
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input(std::vector<uint8_t>{5, 6});
+        test_case.add_input<float>({1}, {0.25f});
+        test_case.add_input<uint8_t>({1}, {3});
+        test_case.add_expected_output<uint8_t>({1, 3, 1, 2}, {33, 35, 32, 35, 36, 40});
+        test_case.run();
+    }
+    {
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input(std::vector<uint8_t>{5, 6});
+        test_case.add_input<float>({3}, {0.25f, 0.5f, 1.0f});
+        test_case.add_input<uint8_t>({3}, {3, 4, 6});
+        test_case.add_expected_output<uint8_t>({1, 3, 1, 2}, {33, 35, 32, 36, 42, 46});
+        test_case.run();
+    }
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_onnx_example) {
     auto model = convert_model("quantization/quant_conv_linear_onnx_example.onnx");
 
