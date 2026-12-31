@@ -655,6 +655,7 @@ private:
 
         OPENVINO_ASSERT(m_selected_main_schedule != nullptr,
                         "Did not find any supported set of compiler schedule sections that was successfully parsed");
+        OPENVINO_ASSERT(!priority_queue.empty(), "All compiler schedule sections were removed from the priority queue");
     }
 
     /**

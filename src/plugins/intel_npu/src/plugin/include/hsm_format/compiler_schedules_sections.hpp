@@ -137,15 +137,6 @@ public:
         const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
-     * @details The plugin importer needs to know how to handle ELF schedules to properly work with the content of this
-     * section. Each schedule has individual requirements that need to be interpreted by the compiler, thus the need to
-     * add the id token as well.
-     * @return The section type and id as CRE tokens
-     */
-    std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
-        const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
-
-    /**
      * @details The plugin importer needs to know how to handle ELF init schedules to properly work with the content of
      * this section. Unlike the main schedule, init schedules do not have individual requirements that need to go
      * through the compiler for validation. The ID was appended to assure the section is mandatory. The import should

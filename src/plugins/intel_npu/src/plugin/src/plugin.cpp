@@ -116,8 +116,11 @@ void register_compiler_schedules(HSMSectionsRegistry& registry, std::vector<std:
         }
     }
 
-    registry.register_section(
-        std::make_shared<CompilerSchedulesPackInfoSection>(std::move(priorityQueue), std::move(mainToInits)));
+    // This section is redundant if we got a single main schedule
+    if (priorityQueue.size() > 1) {
+        registry.register_section(
+            std::make_shared<CompilerSchedulesPackInfoSection>(std::move(priorityQueue), std::move(mainToInits)));
+    }
 }
 
 /**
