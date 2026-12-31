@@ -4,6 +4,10 @@
 
 #include "transformations/common_optimizations/sdpa_fusion.hpp"
 
+#include <algorithm>
+#include <limits>
+#include <numeric>
+
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -100,18 +104,57 @@ ov::pass::pattern::op::Predicate check_layout(const std::string& layout) {
         });
 };
 
+// Returns true if `reshape` yields its current output shape for an input of `src_shape` as well. Unless the target
+// shape copies input dims by position (0 entries with special_zero), a static output shape depends only on the input
+// element count, so it is enough that `src_shape` has the same element count.
+bool reshape_restores_shape(const v1::Reshape& reshape, const ov::PartialShape& src_shape) {
+    const auto& out_shape = reshape.get_output_partial_shape(0);
+    if (src_shape.is_dynamic() || out_shape.is_dynamic() ||
+        ov::shape_size(src_shape.to_shape()) != ov::shape_size(out_shape.to_shape())) {
+        return false;
+    }
+    if (!reshape.get_special_zero()) {
+        return true;
+    }
+    const auto target = ov::util::get_constant_from_source(reshape.input_value(1));
+    if (!target) {
+        return false;
+    }
+    const auto target_dims = target->cast_vector<int64_t>();
+    return std::none_of(target_dims.begin(), target_dims.end(), [](int64_t dim) {
+        return dim == 0;
+    });
+}
+
+// Returns true if slicing an axis of size `dim` keeps the whole axis: it starts at 0 with step 1 and stops at or beyond
+// the end of the axis (masked bounds are ignored). INT32_MAX and above are the usual "to the end" values of frameworks.
+bool slice_keeps_whole_axis(const ov::Dimension& dim,
+                            int64_t start,
+                            int64_t stop,
+                            int64_t step,
+                            bool start_masked,
+                            bool stop_masked) {
+    if (step != 1 || (!start_masked && start != 0)) {
+        return false;
+    }
+    return stop_masked || stop >= std::numeric_limits<int32_t>::max() || (dim.is_static() && stop >= dim.get_length());
+}
+
 std::shared_ptr<ov::Node> try_align_outputs(const std::shared_ptr<ov::Node>& src,
                                             const std::shared_ptr<ov::Node>& dst) {
-    // skip alignment if node connected to Reshape node
-    auto dst_inputs = dst->get_output_target_inputs(0);
-    if (dst_inputs.size() == 1 && ov::is_type<v1::Reshape>(dst_inputs.begin()->get_node())) {
-        return src;
-    }
-
     auto src_shape = src->get_output_partial_shape(0);
     auto dst_shape = dst->get_output_partial_shape(0);
     if (src_shape.compatible(dst_shape)) {
         return src;
+    }
+
+    // skip alignment if the only consumer is a Reshape that restores the original shape by itself
+    auto dst_inputs = dst->get_output_target_inputs(0);
+    if (dst_inputs.size() == 1) {
+        const auto consumer_reshape = ov::as_type<v1::Reshape>(dst_inputs.begin()->get_node());
+        if (consumer_reshape && reshape_restores_shape(*consumer_reshape, src_shape)) {
+            return src;
+        }
     }
 
     // if shapes are not compatible, we can try to insert an Unsqueeze/Squeeze to align them
@@ -125,6 +168,11 @@ std::shared_ptr<ov::Node> try_align_outputs(const std::shared_ptr<ov::Node>& src
     auto axes_const = v0::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
 
     if (rank_diff > 0) {
+        for (auto axis : axes) {
+            if (dst_shape[axis].is_dynamic() || dst_shape[axis] != 1) {
+                return nullptr;
+            }
+        }
         reshape = std::make_shared<v0::Unsqueeze>(src, axes_const);
     } else if (rank_diff < 0) {
         for (auto axis : axes) {
@@ -136,6 +184,11 @@ std::shared_ptr<ov::Node> try_align_outputs(const std::shared_ptr<ov::Node>& src
     }
 
     if (!reshape) {
+        return nullptr;
+    }
+
+    // the leading 1s match, the remaining dims still have to
+    if (!reshape->get_output_partial_shape(0).compatible(dst_shape)) {
         return nullptr;
     }
 
@@ -556,10 +609,107 @@ SDPAFusionMatcherSinks::SDPAFusionMatcherSinks() {
     auto add_pred = consumers_count(1);
     auto opt_mask_add = ov::pass::pattern::optional<v1::Add>({opt_qk_scaled, mask}, add_pred);
 
+    // The sinks column is appended to the last axis of the scores, the scores are normalized over that axis and
+    // the column is sliced off again (the slice keeps the scores from the first element with step 1), so all of these
+    // ops have to work on the last axis only.
+    auto is_last_axis = [](int64_t axis, const ov::Rank& rank, const ov::Node& node) {
+        return rank.is_static() &&
+               ov::util::try_normalize_axis(axis, rank, node) == static_cast<size_t>(rank.get_length() - 1);
+    };
+    auto concat_last_axis = [=](const ov::Output<ov::Node>& output) {
+        const auto concat = ov::as_type<v0::Concat>(output.get_node());
+        return concat && is_last_axis(concat->get_axis(), output.get_partial_shape().rank(), *concat);
+    };
+    auto reduce_last_axis = [=](const ov::Output<ov::Node>& output) {
+        const auto reduce = ov::as_type<v1::ReduceMax>(output.get_node());
+        if (!reduce || !reduce->reduction_axes_constant()) {
+            return false;
+        }
+        const auto rank = reduce->get_input_partial_shape(0).rank();
+        const auto axes = reduce->get_reduction_axes();
+        return axes.size() == 1 && is_last_axis(static_cast<int64_t>(*axes.begin()), rank, *reduce);
+    };
+    auto slice_last_axis = [](const ov::Output<ov::Node>& output) {
+        const auto& slice = *output.get_node();
+        const auto& shape = slice.get_input_partial_shape(0);
+        const auto start = ov::util::get_constant_from_source(slice.input_value(1));
+        const auto stop = ov::util::get_constant_from_source(slice.input_value(2));
+        const auto step = ov::util::get_constant_from_source(slice.input_value(3));
+        const auto axes = ov::util::get_constant_from_source(slice.input_value(4));
+        if (shape.rank().is_dynamic() || !start || !stop || !step || !axes) {
+            return false;
+        }
+        const auto start_values = start->cast_vector<int64_t>();
+        const auto stop_values = stop->cast_vector<int64_t>();
+        const auto step_values = step->cast_vector<int64_t>();
+        const auto axes_values = axes->cast_vector<int64_t>();
+        const auto last = shape.size() - 1;
+        for (size_t i = 0; i < axes_values.size(); ++i) {
+            const auto axis = ov::util::try_normalize_axis(axes_values[i], shape.rank(), slice);
+            const bool expected_bounds = axis == last ? start_values[i] == 0 && step_values[i] == 1
+                                                      : slice_keeps_whole_axis(shape[axis],
+                                                                               start_values[i],
+                                                                               stop_values[i],
+                                                                               step_values[i],
+                                                                               false,
+                                                                               false);
+            if (!expected_bounds) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto strided_slice_last_axis = [](const ov::Output<ov::Node>& output) {
+        const auto strided_slice = ov::as_type<v1::StridedSlice>(output.get_node());
+        if (!strided_slice) {
+            return false;
+        }
+        const auto& shape = strided_slice->get_input_partial_shape(0);
+        const auto begin = ov::util::get_constant_from_source(strided_slice->input_value(1));
+        const auto end = ov::util::get_constant_from_source(strided_slice->input_value(2));
+        const auto strides = ov::util::get_constant_from_source(strided_slice->input_value(3));
+        if (shape.rank().is_dynamic() || !begin || !end || !strides) {
+            return false;
+        }
+        auto is_set = [](const std::vector<int64_t>& mask, size_t axis) {
+            return axis < mask.size() && mask[axis] != 0;
+        };
+        auto none_set = [](const std::vector<int64_t>& mask) {
+            return std::all_of(mask.begin(), mask.end(), [](int64_t bit) {
+                return bit == 0;
+            });
+        };
+        if (!none_set(strided_slice->get_new_axis_mask()) || !none_set(strided_slice->get_shrink_axis_mask()) ||
+            !none_set(strided_slice->get_ellipsis_mask())) {
+            return false;
+        }
+        const auto begin_values = begin->cast_vector<int64_t>();
+        const auto end_values = end->cast_vector<int64_t>();
+        const auto stride_values = strides->cast_vector<int64_t>();
+        const auto last = shape.size() - 1;
+        // axes beyond the bounds are taken as a whole
+        for (size_t axis = 0; axis < std::min(begin_values.size(), shape.size()); ++axis) {
+            const bool begin_masked = is_set(strided_slice->get_begin_mask(), axis);
+            const bool end_masked = is_set(strided_slice->get_end_mask(), axis);
+            const bool expected_bounds = axis == last
+                                             ? (begin_masked || begin_values[axis] == 0) && stride_values[axis] == 1
+                                             : slice_keeps_whole_axis(shape[axis],
+                                                                      begin_values[axis],
+                                                                      end_values[axis],
+                                                                      stride_values[axis],
+                                                                      begin_masked,
+                                                                      end_masked);
+            if (!expected_bounds) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     auto sinks = any_input();
     auto sinks_broadcast = wrap_type<v3::Broadcast>({sinks, any_input()});
-    auto sinks_concat = wrap_type<v0::Concat>({opt_mask_add, sinks_broadcast});
-    auto sinks_rm = wrap_type<v1::ReduceMax>({sinks_concat, any_input()});
+    auto sinks_concat = wrap_type<v0::Concat>({opt_mask_add, sinks_broadcast}, concat_last_axis);
+    auto sinks_rm = wrap_type<v1::ReduceMax>({sinks_concat, any_input()}, reduce_last_axis, {{"keep_dims", true}});
     auto sinks_sub = wrap_type<v1::Subtract>({sinks_concat, sinks_rm});
 
     // Softmax axis can be:
@@ -578,9 +728,10 @@ SDPAFusionMatcherSinks::SDPAFusionMatcherSinks() {
     auto softmax_pred = consumers_count(1) && axis_predicate;
     auto softmax = wrap_type<v8::Softmax>({sinks_sub}, softmax_pred);
 
-    auto sinks_slice = wrap_type<v1::StridedSlice>({softmax, any_input(), any_input(), any_input()}) |
-                       wrap_type<v8::Slice>({softmax, any_input(), any_input(), any_input(), any_input()});
-    auto qkv = wrap_type<v0::MatMul>({sinks_slice, v});
+    auto sinks_slice =
+        wrap_type<v1::StridedSlice>({softmax, any_input(), any_input(), any_input()}, strided_slice_last_axis) |
+        wrap_type<v8::Slice>({softmax, any_input(), any_input(), any_input(), any_input()}, slice_last_axis);
+    auto qkv = wrap_type<v0::MatMul>({sinks_slice, v}, {{"transpose_a", false}, {"transpose_b", false}});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
@@ -627,7 +778,14 @@ SDPAFusionMatcherSinks::SDPAFusionMatcherSinks() {
         }
         sdpa->set_friendly_name(m.get_match_root()->get_friendly_name());
         ov::copy_runtime_info(m.get_matched_nodes(), sdpa);
-        ov::replace_node(m.get_match_root(), sdpa);
+
+        // The pattern does not pin the batch dims, which may broadcast differently in SDPA than in the original MatMuls
+        const auto aligned_output = try_align_outputs(sdpa, m.get_match_root());
+        if (!aligned_output) {
+            return false;
+        }
+
+        ov::replace_node(m.get_match_root(), aligned_output);
         return true;
     };
 

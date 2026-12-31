@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <openvino/core/model.hpp>
 #include <openvino/pass/manager.hpp>
@@ -15,11 +16,13 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/split.hpp"
@@ -191,7 +194,7 @@ public:
         if (with_sinks) {
             attn_scores_with_mask = make_shared<v0::Concat>(OutputVector{attn_scores_with_mask, m_sinks}, -1);
             auto reduce_max =
-                make_shared<v1::ReduceMax>(attn_scores_with_mask, op::v0::Constant::create(i64, {}, {-1}));
+                make_shared<v1::ReduceMax>(attn_scores_with_mask, op::v0::Constant::create(i64, {}, {-1}), true);
             attn_scores_with_mask = make_shared<v1::Subtract>(attn_scores_with_mask, reduce_max);
         }
 
@@ -1524,6 +1527,284 @@ TEST_F(TransformationTestsF, SDPAFusionTest_DynamicMaskScores) {
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
+
+namespace {
+ParameterVector make_qkv_params(const PartialShape& q_shape, const PartialShape& k_shape, const PartialShape& v_shape) {
+    return {make_shared<v0::Parameter>(f32, q_shape),
+            make_shared<v0::Parameter>(f32, k_shape),
+            make_shared<v0::Parameter>(f32, v_shape)};
+}
+
+// Q x KT -> Softmax -> Reshape -> x V, where the Reshape changes the rank of the attention output.
+shared_ptr<Node> make_attention_with_softmax_reshape(const ParameterVector& qkv,
+                                                     const vector<int64_t>& softmax_target) {
+    auto qk = make_shared<v0::MatMul>(qkv[0], qkv[1]);
+    auto softmax = make_shared<op::v8::Softmax>(qk, -1);
+    auto target = v0::Constant::create(i64, {softmax_target.size()}, softmax_target);
+    auto reshape = make_shared<v1::Reshape>(softmax, target, false);
+    return make_shared<v0::MatMul>(reshape, qkv[2]);
+}
+
+struct SinksAttentionParams {
+    std::string name;
+    Dimension q_len;
+    int64_t sinks_axis;  // axis the sinks are concatenated to
+    bool reduce_keep_dims;
+    vector<int64_t> slice_start;
+    vector<int64_t> slice_stop;
+    vector<int64_t> slice_axes;
+    bool strided_slice;  // StridedSlice as produced by SliceToStridedSlice instead of Slice
+    bool transpose_v;
+};
+
+void PrintTo(const SinksAttentionParams& params, std::ostream* os) {
+    *os << params.name;
+}
+
+constexpr int64_t sinks_heads = 2, sinks_kv_len = 12, sinks_head_size = 16, sinks_v_head_size = 32;
+constexpr int64_t int64_max = std::numeric_limits<int64_t>::max();
+
+// Q x K^T + mask -> Concat(sinks) -> Subtract(ReduceMax) -> Softmax -> Slice -> x V
+shared_ptr<Model> make_sinks_attention_model(const SinksAttentionParams& p) {
+    const auto v_shape = p.transpose_v ? PartialShape{1, sinks_heads, sinks_v_head_size, sinks_kv_len}
+                                       : PartialShape{1, sinks_heads, sinks_kv_len, sinks_v_head_size};
+    auto params = make_qkv_params({1, sinks_heads, p.q_len, sinks_head_size},
+                                  {1, sinks_heads, sinks_kv_len, sinks_head_size},
+                                  v_shape);
+    params.push_back(make_shared<v0::Parameter>(f32, Shape{1, sinks_heads, 1, sinks_kv_len}));
+    params.push_back(make_shared<v0::Parameter>(f32, Shape{1, 1, 1, 1}));
+    const auto& [q, k, v, mask, sinks] = std::tie(params[0], params[1], params[2], params[3], params[4]);
+
+    auto qk = make_shared<v0::MatMul>(q, k, false, true);
+    auto masked = make_shared<v1::Add>(qk, mask);
+    // scores shape with 1 on the sinks axis: Q dims before the sinks axis, then 1, then the remaining scores dims
+    vector<int64_t> leading_axes(p.sinks_axis);
+    std::iota(leading_axes.begin(), leading_axes.end(), 0);
+    vector<int64_t> trailing_dims{1};
+    if (p.sinks_axis == 2) {
+        trailing_dims.push_back(sinks_kv_len);
+    }
+    auto leading_dims = make_shared<op::v8::Gather>(make_shared<op::v3::ShapeOf>(q),
+                                                    v0::Constant::create(i64, {leading_axes.size()}, leading_axes),
+                                                    v0::Constant::create(i64, {}, {0}));
+    auto sinks_shape = make_shared<v0::Concat>(
+        OutputVector{leading_dims, v0::Constant::create(i64, {trailing_dims.size()}, trailing_dims)},
+        0);
+    auto sinks_broadcast = make_shared<op::v3::Broadcast>(sinks, sinks_shape, ov::op::BroadcastType::BIDIRECTIONAL);
+    auto concat = make_shared<v0::Concat>(OutputVector{masked, sinks_broadcast}, p.sinks_axis);
+    auto reduce_max = make_shared<v1::ReduceMax>(concat, v0::Constant::create(i64, {}, {-1}), p.reduce_keep_dims);
+    auto softmax = make_shared<op::v8::Softmax>(make_shared<v1::Subtract>(concat, reduce_max), -1);
+    shared_ptr<Node> slice;
+    if (p.strided_slice) {
+        const size_t rank = 4;
+        vector<int64_t> begin(rank, 0), end(rank, 0), begin_mask(rank, 1), end_mask(rank, 1);
+        for (size_t i = 0; i < p.slice_axes.size(); ++i) {
+            const auto axis = static_cast<size_t>(p.slice_axes[i]);
+            begin[axis] = p.slice_start[i];
+            end[axis] = p.slice_stop[i];
+            begin_mask[axis] = end_mask[axis] = 0;
+        }
+        slice = make_shared<v1::StridedSlice>(softmax,
+                                              v0::Constant::create(i64, {rank}, begin),
+                                              v0::Constant::create(i64, {rank}, end),
+                                              v0::Constant::create(i64, {rank}, vector<int64_t>(rank, 1)),
+                                              begin_mask,
+                                              end_mask);
+    } else {
+        const auto slice_rank = p.slice_axes.size();
+        slice = make_shared<op::v8::Slice>(softmax,
+                                           v0::Constant::create(i64, {slice_rank}, p.slice_start),
+                                           v0::Constant::create(i64, {slice_rank}, p.slice_stop),
+                                           v0::Constant::create(i64, {slice_rank}, vector<int64_t>(slice_rank, 1)),
+                                           v0::Constant::create(i64, {slice_rank}, p.slice_axes));
+    }
+    auto qkv = make_shared<v0::MatMul>(slice, v, false, p.transpose_v);
+    return make_shared<Model>(OutputVector{qkv}, params);
+}
+}  // namespace
+
+struct ConsumerReshapeParams {
+    std::string name;
+    vector<int64_t> target;
+    bool special_zero;
+    bool aligned_with_unsqueeze;  // whether the fused SDPA output [1, 8, 1, 32] needs an Unsqueeze before the Reshape
+};
+
+void PrintTo(const ConsumerReshapeParams& params, std::ostream* os) {
+    *os << params.name;
+}
+
+// The SDPA output [1, 8, 1, 32] has a lower rank than the original output [1, 1, 8, 1, 32]. The consumer Reshape
+// restores the original output by itself unless its target copies input dims by position (0 with special_zero).
+class SDPAFusionConsumerReshape : public TransformationTestsF, public WithParamInterface<ConsumerReshapeParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConsumerReshapeParams>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(SDPAFusionConsumerReshape, SDPAFusionTest_ConsumerReshape) {
+    const auto& p = GetParam();
+    const Shape q_shape{1, 8, 1, 16}, kT_shape{1, 8, 16, 24}, v_shape{1, 8, 24, 32};
+    auto make_consumer = [&](const Output<Node>& input) {
+        return make_shared<v1::Reshape>(input, v0::Constant::create(i64, {p.target.size()}, p.target), p.special_zero);
+    };
+    {
+        auto params = make_qkv_params(q_shape, kT_shape, v_shape);
+        auto attention = make_attention_with_softmax_reshape(params, {1, 1, 8, 1, 24});
+        model = make_shared<Model>(OutputVector{make_consumer(attention)}, params);
+        manager.register_pass<ov::pass::SDPAFusion>();
+    }
+    {
+        auto params = make_qkv_params(q_shape, kT_shape, v_shape);
+        auto k = make_shared<v1::Transpose>(params[1], v0::Constant::create(i64, {4}, {0, 1, 3, 2}));
+        shared_ptr<Node> sdpa = make_shared<op::v13::ScaledDotProductAttention>(params[0],
+                                                                                k,
+                                                                                params[2],
+                                                                                v0::Constant::create(f32, {}, {0}),
+                                                                                v0::Constant::create(f32, {}, {1}),
+                                                                                false);
+        if (p.aligned_with_unsqueeze) {
+            sdpa = make_shared<v0::Unsqueeze>(sdpa, v0::Constant::create(i64, {1}, {0}));
+        }
+        model_ref = make_shared<Model>(OutputVector{make_consumer(sdpa)}, params);
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+INSTANTIATE_TEST_SUITE_P(SDPAFusion,
+                         SDPAFusionConsumerReshape,
+                         Values(ConsumerReshapeParams{"copies_input_dims", {0, 0, 0, 32, 1}, true, true},
+                                ConsumerReshapeParams{"inferred_dim", {1, 1, 8, -1, 1}, false, false}),
+                         SDPAFusionConsumerReshape::getTestCaseName);
+
+// The Softmax Reshape [B, 2, 4, 12] -> [B, 1, 2, 4, 12] inserts a dim behind the batch dim, which a leading Unsqueeze
+// of the fused SDPA output [B, 2, 4, 16] cannot restore.
+class SDPAFusionSoftmaxReshapeInsertsInnerDim : public TransformationTestsF, public WithParamInterface<Dimension> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<Dimension>& info) {
+        return info.param.is_static() ? "static_batch" : "dynamic_batch";
+    }
+};
+
+TEST_P(SDPAFusionSoftmaxReshapeInsertsInnerDim, SDPAFusionTest_NotFused) {
+    const auto& batch = GetParam();
+    const int64_t batch_target = batch.is_static() ? batch.get_length() : -1;
+    auto params = make_qkv_params({batch, 2, 4, 8}, {batch, 2, 8, 12}, {1, 2, 12, 16});
+    auto attention = make_attention_with_softmax_reshape(params, {batch_target, 1, 2, 4, 12});
+    model = make_shared<Model>(OutputVector{attention}, params);
+    manager.register_pass<ov::pass::SDPAFusion>();
+}
+
+INSTANTIATE_TEST_SUITE_P(SDPAFusion,
+                         SDPAFusionSoftmaxReshapeInsertsInnerDim,
+                         Values(Dimension(8), Dimension::dynamic()),
+                         SDPAFusionSoftmaxReshapeInsertsInnerDim::getTestCaseName);
+
+// Sinks subgraphs that do not compute attention with sinks along the last axis must not be fused.
+class SDPAFusionSinksNotFused : public TransformationTestsF, public WithParamInterface<SinksAttentionParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<SinksAttentionParams>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(SDPAFusionSinksNotFused, SDPAFusionTest_NotFused) {
+    model = make_sinks_attention_model(GetParam());
+    manager.register_pass<ov::pass::SDPAFusion>();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SDPAFusion,
+    SDPAFusionSinksNotFused,
+    Values(SinksAttentionParams{"slice_drops_query_rows_static", 8, 3, true, {0, 0}, {1, -1}, {2, 3}, false, false},
+           SinksAttentionParams{"slice_drops_query_rows_dynamic", -1, 3, true, {0, 0}, {1, -1}, {2, 3}, false, false},
+           SinksAttentionParams{"strided_slice_drops_query_rows", -1, 3, true, {0, 0}, {1, -1}, {2, 3}, true, false},
+           SinksAttentionParams{"slice_drops_first_score", 8, 3, true, {1}, {13}, {3}, false, false},
+           SinksAttentionParams{"reduce_max_without_keep_dims", 1, 3, false, {0}, {-1}, {3}, false, false},
+           SinksAttentionParams{"sinks_on_query_axis", 8, 2, true, {0}, {-1}, {2}, false, false},
+           SinksAttentionParams{"transposed_value", 8, 3, true, {0}, {-1}, {3}, false, true},
+           SinksAttentionParams{"slice_all_axes_negative_stop",
+                                8,
+                                3,
+                                true,
+                                {0, 0, 0, 0},
+                                {int64_max, int64_max, -1, -1},
+                                {0, 1, 2, 3},
+                                false,
+                                false},
+           SinksAttentionParams{"strided_slice_non_zero_start",
+                                8,
+                                3,
+                                true,
+                                {0, 1, 0, 0},
+                                {1, 2, 8, 12},
+                                {0, 1, 2, 3},
+                                true,
+                                false}),
+    SDPAFusionSinksNotFused::getTestCaseName);
+
+// gpt-oss attention with sinks: the sinks are sliced off by Slice or by the StridedSlice SliceToStridedSlice converts
+// it to, either on the last axis only or on all axes with the non-last ones kept whole (as WebNN slice is converted).
+class SDPAFusionSinksFused : public TransformationTestsF, public WithParamInterface<SinksAttentionParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<SinksAttentionParams>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(SDPAFusionSinksFused, SDPAFusionTest_Fused) {
+    const auto& p = GetParam();
+    model = make_sinks_attention_model(p);
+    manager.register_pass<ov::pass::SDPAFusion>();
+    {
+        auto params = make_qkv_params({1, sinks_heads, p.q_len, sinks_head_size},
+                                      {1, sinks_heads, sinks_kv_len, sinks_head_size},
+                                      {1, sinks_heads, sinks_kv_len, sinks_v_head_size});
+        auto mask = make_shared<v0::Parameter>(f32, Shape{1, sinks_heads, 1, sinks_kv_len});
+        auto sinks = make_shared<v0::Parameter>(f32, Shape{1, 1, 1, 1});
+        params.push_back(mask);
+        params.push_back(sinks);
+        auto mask_squeeze = make_shared<v0::Squeeze>(mask, v0::Constant::create(i64, {1}, {0}));
+        auto sdpa = make_shared<op::v13::ScaledDotProductAttention>(params[0],
+                                                                    params[1],
+                                                                    params[2],
+                                                                    mask_squeeze,
+                                                                    v0::Constant::create(f32, {}, {1}),
+                                                                    sinks,
+                                                                    false);
+        model_ref = make_shared<Model>(OutputVector{sdpa}, params);
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SDPAFusion,
+    SDPAFusionSinksFused,
+    Values(SinksAttentionParams{"slice_dynamic_q_len", -1, 3, true, {0}, {-1}, {3}, false, false},
+           SinksAttentionParams{"strided_slice_dynamic_q_len", -1, 3, true, {0}, {-1}, {3}, true, false},
+           SinksAttentionParams{"slice_all_axes", 8, 3, true, {0, 0, 0, 0}, {1, 2, 8, 12}, {0, 1, 2, 3}, false, false},
+           SinksAttentionParams{"strided_slice_all_axes",
+                                8,
+                                3,
+                                true,
+                                {0, 0, 0, 0},
+                                {1, 2, 8, 12},
+                                {0, 1, 2, 3},
+                                true,
+                                false},
+           SinksAttentionParams{"slice_all_axes_dynamic_q_len",
+                                -1,
+                                3,
+                                true,
+                                {0, 0, 0, 0},
+                                {int64_max, int64_max, int64_max, -1},
+                                {0, 1, 2, 3},
+                                false,
+                                false}),
+    SDPAFusionSinksFused::getTestCaseName);
 
 // Regression test that locks in the order of `set_friendly_name` and `try_align_outputs` inside the
 // SDPAFusion callback. The fused SDPA must inherit the match-root's friendly name *before* the
