@@ -290,6 +290,12 @@ private:
     // Serializes set_property() calls so the submodels and the configs end up with the same values
     std::mutex m_set_property_mutex;
     ov::AnyMap non_npuw_props() const;
+    // The NPU_PROFILING_TYPE the submodels use when none was given explicitly
+    std::string effective_profiling_type() const;
+    // The plugin's values of the reported runtime properties when this model was created, which the
+    // submodels were compiled or imported with (see get_plugin_defaults()). Explicit values are in
+    // m_non_npuw_props.
+    ov::AnyMap m_plugin_defaults_at_creation;
 
     DevList m_dev_list;
 

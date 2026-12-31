@@ -96,6 +96,9 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/gqa_compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/host_flash_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/host_flash_attention.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/import_properties.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/import_properties.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/import_tracker.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/infer_request_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/infer_request_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/just_sync_infer_request.cpp

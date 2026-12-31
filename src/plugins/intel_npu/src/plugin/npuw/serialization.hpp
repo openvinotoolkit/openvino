@@ -21,6 +21,7 @@
 
 #include "attention.hpp"
 #include "host_flash_attention.hpp"
+#include "import_tracker.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/runtime/file_handle.hpp"
 #include "orc.hpp"
@@ -154,11 +155,13 @@ struct SubmodelDeserializeCtx {
     SubmodelDeserializeCtx(const std::shared_ptr<const ov::IPlugin>& _plugin,
                            const std::string& _device,
                            const ov::SoPtr<ov::ICompiledModel>& _compiled_model,
-                           const std::map<std::string, Any>& _import_config = {})
+                           const std::map<std::string, Any>& _import_config = {},
+                           std::shared_ptr<import_props::ImportTracker> _import_tracker = nullptr)
         : plugin(_plugin),
           device(_device),
           compiled_model(_compiled_model),
-          import_config(_import_config) {}
+          import_config(_import_config),
+          import_tracker(std::move(_import_tracker)) {}
 
     SubmodelDeserializeCtx(const std::shared_ptr<const ov::IPlugin>& _plugin,
                            const ov::SoPtr<ov::ICompiledModel>& _compiled_model,
@@ -175,6 +178,8 @@ struct SubmodelDeserializeCtx {
     std::map<std::string, Any> import_config;
     std::function<std::string(std::size_t)> device_by_index;
     std::function<std::map<std::string, Any>(const std::string&)> import_config_for_device;
+    // Optional: notes which import properties the submodels really got (see import_tracker.hpp)
+    std::shared_ptr<import_props::ImportTracker> import_tracker;
 };
 
 BF16Cache get_bf16_consts(const std::shared_ptr<ov::Model>& model);
