@@ -259,8 +259,9 @@ KernelsData PermuteKernel_f_y_axes::GetKernelsData(const Params& params) const {
     const auto can_be_one = [](const Tensor::Dim& dim) {
         return dim.is_dynamic || dim.v == 1;
     };
-    if (kernels_data.empty() || !params.is_shape_agnostic || prim_params.inputs[0].X().v != 1 || prim_params.fused_ops.empty() ||
-        !(can_be_one(prim_params.inputs[0].Feature()) || can_be_one(prim_params.inputs[0].Y()))) {
+    const auto& in = prim_params.inputs[0];
+    const bool can_be_single_row = can_be_one(in.Feature()) || can_be_one(in.Y());
+    if (kernels_data.empty() || !params.is_shape_agnostic || in.X().v != 1 || prim_params.fused_ops.empty() || !can_be_single_row) {
         return kernels_data;
     }
 
