@@ -828,8 +828,12 @@ private:
         const size_t brgemm_items = work.brgemm_tokens * brgemm_per_token;
         const size_t partial_floats = work.simd_q_head_pack * (m_cfg.v_head_size + 2);
         // Items are (token, pack, kv_chunk): the AMX tokens first, each with packs of brgemm_q_head_pack heads and one
-        // chunk, then the SIMD tokens; a kv-chunk split leaves its state in the slot of the item.
-        cpu_parallel->parallel_for(brgemm_items + work.simd_tokens * simd_per_token * work.kv_chunks, [&](size_t item) {
+        // chunk, then the SIMD tokens; a kv-chunk split leaves its state in the slot of the item. The threads take
+        // them interleaved, as a later token of a sequence attends more rows.
+        const size_t items = brgemm_items + work.simd_tokens * simd_per_token * work.kv_chunks;
+        const auto num_threads = static_cast<size_t>(cpu_parallel->get_num_worker_threads());
+        cpu_parallel->parallel_for(items, [&](size_t iteration) {
+            const size_t item = interleaved_item(iteration, items, num_threads);
             if (item < brgemm_items) {
 #if defined(OPENVINO_ARCH_X86_64) && defined(HAVE_AVX512F)
                 if constexpr (!std::is_same_v<T, float>) {

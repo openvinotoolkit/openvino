@@ -97,6 +97,20 @@ inline size_t kv_chunk_count(size_t items, size_t max_blocks, size_t num_threads
     return kv_chunks > 1 ? kv_chunks : 1;
 }
 
+/// @brief The item that iteration `i` of a parallel loop over `items` items takes, so that thread t of `threads` gets
+/// the items t, t + threads, ... when the loop is split statically into contiguous ranges (ov::splitter). The work of
+/// an item grows with the position of its query token, as a causal query attends its past: contiguous ranges would
+/// give the thread of the last tokens of a prefill nearly twice the average work.
+inline size_t interleaved_item(size_t i, size_t items, size_t threads) {
+    const size_t per_thread = items / threads;
+    const size_t longer = items % threads;  // the first `longer` threads take one item more
+    if (i < longer * (per_thread + 1)) {
+        return (i % (per_thread + 1)) * threads + i / (per_thread + 1);
+    }
+    i -= longer * (per_thread + 1);
+    return (i % per_thread) * threads + longer + i / per_thread;
+}
+
 /// @brief Merges the partial online-softmax states of one pack's `kv_chunks` slices into the normalized outputs
 /// `out[pack, Dv]` (f32). A state is run_max[pack] | run_sum[pack] | acc[pack, Dv], laid out one after the other. A
 /// head without attended rows gets zeros.
