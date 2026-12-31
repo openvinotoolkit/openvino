@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "intel_npu/config/npuw.hpp"
+#include "intel_npu/utils/stable_tensor_view.hpp"
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
@@ -135,8 +136,19 @@ int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov
     const std::string device_for_alloc = bank_key_for(device);
 
     std::unique_lock guard(m_mutex);
+    return register_unlocked(m_device_banks[device_for_alloc], tensor, device_for_alloc, std::move(params));
+}
 
-    auto& device_bank = m_device_banks[device_for_alloc];
+int64_t Bank::register_unlocked(DeviceBank& device_bank,
+                                const LazyTensor& tensor,
+                                const std::string& device,
+                                ov::AnyMap params) {
+    // A Reshape views the allocation of its source, so the source is always registered on its own
+    std::optional<int64_t> view_of;
+    if (const auto source = tensor.get_source_of_reshape()) {
+        const auto source_uid = register_unlocked(device_bank, source, device, params);
+        view_of = device_bank.storage.at(source_uid).view_of.value_or(source_uid);
+    }
 
     auto iter_registered = device_bank.registered_tensors.find(tensor);
     if (iter_registered == device_bank.registered_tensors.end()) {
@@ -145,17 +157,19 @@ int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov
         device_bank.registered_tensors[tensor] = uid;
         auto& stored_tensor = device_bank.storage[uid];
         stored_tensor.lt = tensor;
+        stored_tensor.view_of = view_of;
 
-        merge_tensor_params(stored_tensor.params, std::move(params), device_for_alloc);
+        merge_tensor_params(stored_tensor.params, std::move(params), device);
         return uid;
-    } else {
-        merge_tensor_params(device_bank.storage.at(iter_registered->second).params,
-                            std::move(params),
-                            device_for_alloc);
-        // Already registered - can be safely detach the incoming tensor
-        const_cast<LazyTensor&>(tensor).detach();
     }
 
+    auto& stored_tensor = device_bank.storage.at(iter_registered->second);
+    merge_tensor_params(stored_tensor.params, std::move(params), device);
+    // Already registered - can be safely detach the incoming tensor. Not if it is the very object the bank
+    // evaluates later, and not a Reshape: its source may be that object, and was handled above.
+    if (!view_of && !tensor.is_same_object(stored_tensor.lt)) {
+        const_cast<LazyTensor&>(tensor).detach();
+    }
     return iter_registered->second;
 }
 
@@ -216,18 +230,45 @@ void Bank::evaluate_and_allocate() {
         std::vector<LazyTensor> to_process;
         to_process.reserve(device_bank.storage.size());
         for (const auto& el : device_bank.storage) {
-            // Add non-allocated tensors for furter evaluation and allocation
-            if (!el.second.is_evaluated()) {
+            // Add non-allocated tensors for furter evaluation and allocation. Views are bound below.
+            if (!el.second.is_evaluated() && !el.second.view_of) {
                 to_process.push_back(el.second.lt);
             }
         }
 
         if (is_host_bank(device_for_alloc)) {
             evaluate_cpu(device_bank, to_process, wire_bank_name(device_for_alloc));
+            bind_views(device_bank, m_statistics[device_for_alloc]);
         } else {
             evaluate_and_allocate_on_device(device_bank, to_process, device_for_alloc);
         }
     }  // for (m_device_banks)
+}
+
+void Bank::bind_views(DeviceBank& device_bank, Statistics& stats) {
+    // Note: not locking here, the callers hold m_mutex
+    for (auto& [uid, stored_tensor] : device_bank.storage) {
+        if (!stored_tensor.view_of || stored_tensor.is_evaluated()) {
+            continue;
+        }
+        const auto& source = device_bank.storage.at(*stored_tensor.view_of);
+        NPUW_ASSERT(source.is_evaluated() && "The source of a view should be allocated first!");
+        stored_tensor.tensor = stored_tensor.lt.get_reshaped_view_tensor(source.tensor);
+        stats.values["shared_mem_weights"]++;
+        stats.values["shared_mem_bytes"] += stored_tensor.tensor.get_byte_size();
+    }
+}
+
+bool Bank::has_views() const {
+    std::unique_lock guard(m_mutex);
+    for (const auto& bank : m_device_banks) {
+        for (const auto& el : bank.second.storage) {
+            if (el.second.view_of) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void Bank::evaluate_cpu(Bank::DeviceBank& device_bank,
@@ -326,9 +367,6 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         appendStat(m_statistics[device], allocated);
     }
 
-    LOG_INFO("[NPUW_WEIGHTS_BANK_NONCOHERENT] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
-                                                      << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
-
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
         auto& allocated = uids_to_allocated[idx];
@@ -343,6 +381,11 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         // Note: this is the non-CPU path!
         const_cast<LazyTensor&>(stored_tensor.lt).detach();
     });
+
+    bind_views(device_bank, m_statistics[device]);
+
+    LOG_INFO("[NPUW_WEIGHTS_BANK_NONCOHERENT] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
+                                                      << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
 }
 
 void Bank::claim_noncoherent_policy(bool noncoherent) {
@@ -389,15 +432,17 @@ void Bank::serialize(ov::npuw::orc::Stream& stream) {
     for (const auto& elem : m_device_banks) {
         const auto& device = elem.first;
         const auto& device_bank = elem.second;
-        auto storage_size = device_bank.storage.size();
+        // Views are written by serialize_views(), not as tensors
+        std::set<int64_t> uids;
+        for (const auto& t_pair : device_bank.storage) {
+            if (!t_pair.second.view_of) {
+                uids.insert(t_pair.first);
+            }
+        }
+        auto storage_size = uids.size();
         const std::string wire_name = wire_bank_name(device);
         stream & wire_name & storage_size;
         // Write tensors sequentially according to sorted uids for better memory allocation and utilization
-        std::set<int64_t> uids;
-        for (const auto& t_pair : device_bank.storage) {
-            uids.insert(t_pair.first);
-        }
-
         for (const auto& uid : uids) {
             stream & uid;
             auto tensor = device_bank.storage.at(uid).tensor;
@@ -530,6 +575,60 @@ std::string Bank::get_name() const {
     return m_bank_name;
 }
 
+void Bank::serialize_views(ov::npuw::orc::Stream& stream) {
+    NPUW_ASSERT(stream.output() && "Bank::serialize_views must use an output stream");
+    std::unique_lock guard(m_mutex);
+
+    std::map<int64_t, std::pair<int64_t, ov::Shape>> views;
+    for (const auto& bank : m_device_banks) {
+        for (const auto& [uid, stored_tensor] : bank.second.storage) {
+            if (stored_tensor.view_of) {
+                NPUW_ASSERT(stored_tensor.is_evaluated() && "Weights bank view should be bound before serialization");
+                views.emplace(uid, std::make_pair(*stored_tensor.view_of, stored_tensor.tensor.get_shape()));
+            }
+        }
+    }
+    std::size_t num_views = views.size();
+    stream & num_views;
+    for (auto& [uid, view] : views) {
+        auto view_uid = uid;
+        stream & view_uid & view.first & view.second;
+    }
+}
+
+void Bank::deserialize_views(ov::npuw::orc::Stream& stream) {
+    NPUW_ASSERT(stream.input() && "Bank::deserialize_views must use an input stream");
+    std::unique_lock guard(m_mutex);
+
+    std::size_t num_views = 0;
+    stream & num_views;
+    for (std::size_t i = 0; i < num_views; ++i) {
+        int64_t uid = -1;
+        int64_t source_uid = -1;
+        ov::Shape shape;
+        stream & uid & source_uid & shape;
+        NPUW_ASSERT(uid >= 0 && uid < std::numeric_limits<int64_t>::max() &&
+                    "Malformed blob: invalid weights bank uid");
+
+        DeviceBank* source_bank = nullptr;
+        for (auto& bank : m_device_banks) {
+            NPUW_ASSERT(bank.second.storage.count(uid) == 0 && "Malformed blob: duplicate weights bank uid");
+            if (bank.second.storage.count(source_uid) != 0) {
+                source_bank = &bank.second;
+            }
+        }
+        NPUW_ASSERT(source_bank && "Malformed blob: the source of a weights bank view is missing");
+        const auto& source = source_bank->storage.at(source_uid);
+        NPUW_ASSERT(source.is_evaluated() && !source.view_of && "Malformed blob: invalid weights bank view source");
+
+        auto view = ::intel_npu::make_tensor_view(source.tensor, shape);
+        auto& stored_tensor = source_bank->storage[uid];
+        stored_tensor.tensor = std::move(view);
+        stored_tensor.view_of = source_uid;
+        uid_count = std::max(uid_count, uid + 1);
+    }
+}
+
 bool Bank::StoredTensor::is_evaluated() const {
     return static_cast<bool>(tensor);
 }
@@ -551,8 +650,10 @@ std::string Bank::Statistics::to_string() const {
 void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
     if (stream.output()) {
         var.serialize(stream);
+        var.serialize_views(stream);
     } else {
         var.deserialize(stream);
+        var.deserialize_views(stream);
         LOG_INFO("DONE.");
     }
 }

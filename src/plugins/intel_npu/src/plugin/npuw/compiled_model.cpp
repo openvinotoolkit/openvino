@@ -1722,12 +1722,18 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
         }
 
         if (include_weights_bank) {
-            ov::npuw::orc::with_leaf_section(body_stream, weights::Bank::kOrcType, weights::Bank::kOrcVersion, [&] {
+            // Version 0 when there are no views, so blobs without them stay readable by older NPUW
+            const bool with_views = !is_weightless && m_weights_bank->has_views();
+            const auto bank_version = with_views ? weights::Bank::kOrcVersionWithViews : weights::Bank::kOrcVersion;
+            ov::npuw::orc::with_leaf_section(body_stream, weights::Bank::kOrcType, bank_version, [&] {
                 auto weights_stream = ov::npuw::s11n::Stream::writer(body_stream);
                 auto bank_name = m_weights_bank->get_name();
                 weights_stream & bank_name;
                 if (!is_weightless) {
-                    weights_stream&* m_weights_bank;
+                    m_weights_bank->serialize(weights_stream);
+                }
+                if (with_views) {
+                    m_weights_bank->serialize_views(weights_stream);
                 }
             });
         }
@@ -1872,19 +1878,27 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         if (child.header().type != weights::Bank::kOrcType) {
             OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
         }
-        if (child.header().version != weights::Bank::kOrcVersion) {
+        if (child.header().version != weights::Bank::kOrcVersion &&
+            child.header().version != weights::Bank::kOrcVersionWithViews) {
             OPENVINO_THROW("Unsupported ORC NPUW weights version ", child.header().version);
         }
+        const bool with_views = child.header().version == weights::Bank::kOrcVersionWithViews;
 
         auto child_stream = child.reader();
         std::string bank_name;
         child_stream & bank_name;
         compiled->m_weights_bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
         if (is_weightless) {
+            if (with_views) {
+                OPENVINO_THROW("Malformed ORC blob: a weightless weights bank has no views");
+            }
             child.expect_end();
             compiled->finalize_weights_bank();
         } else {
-            child_stream& * compiled->m_weights_bank;
+            compiled->m_weights_bank->deserialize(child_stream);
+            if (with_views) {
+                compiled->m_weights_bank->deserialize_views(child_stream);
+            }
             child.expect_end();
             compiled->reconstruct_closure();
         }

@@ -60,6 +60,9 @@ public:
     // Version 0 is the frozen baseline on the wire. Any further layout changes
     // must be introduced through a new versioned payload rather than by mutating v0.
     static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
+    // Version 1: the version 0 payload followed by the table of reshaped views (see serialize_views()).
+    // Written only when the bank holds views.
+    static constexpr ov::npuw::orc::Version kOrcVersionWithViews = 1u;
 
     Bank(const std::shared_ptr<const ov::ICore>& core,
          const std::string& alloc_device,
@@ -98,6 +101,8 @@ private:
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<ov::AnyMap> params;
+        // Set for a Reshape: the uid whose allocation this tensor views. Views are never allocated.
+        std::optional<int64_t> view_of;
         bool is_evaluated() const;
     };
     // Bank for specified device and their allocated memory
@@ -106,6 +111,13 @@ private:
         std::unordered_map<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
+
+    int64_t register_unlocked(DeviceBank& device_bank,
+                              const LazyTensor& tensor,
+                              const std::string& device,
+                              ov::AnyMap params);
+    void bind_views(DeviceBank& device_bank, Statistics& stats);
+    bool has_views() const;
 
     void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process, const std::string& bank_key);
     // NPUW_WEIGHTS_BANK_ALLOC overrides the bank of every device except the off-device one
@@ -116,6 +128,9 @@ private:
 
     void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream);
+    // Views are not written as tensors: this table maps each view to the uid it views
+    void serialize_views(ov::npuw::orc::Stream& stream);
+    void deserialize_views(ov::npuw::orc::Stream& stream);
     void deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream);
     void read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device);
 
