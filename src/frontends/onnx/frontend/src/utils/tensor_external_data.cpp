@@ -10,28 +10,9 @@
 #include "exceptions.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/util/file_util.hpp"
-#include "openvino/util/log.hpp"
 #include "openvino/util/native_stream.hpp"
 
 namespace ov::frontend::onnx::detail {
-TensorExternalData::TensorExternalData(const TensorProto& tensor) {
-    for (const auto& entry : tensor.external_data()) {
-        if (entry.key() == "location") {
-            m_data_location = entry.value();
-        } else if (entry.key() == "offset") {
-            m_offset = std::stoull(entry.value());
-        } else if (entry.key() == "length") {
-            m_data_length = std::stoull(entry.value());
-        } else if (entry.key() == "checksum") {
-            m_sha1_digest = entry.value();
-        }
-    }
-#ifdef ENABLE_OPENVINO_DEBUG
-    if (m_sha1_digest.size() > 0) {
-        OPENVINO_WARN("SHA1 checksum is not supported");
-    }
-#endif
-}
 TensorExternalData::TensorExternalData(const std::string& location, size_t offset, size_t size) {
     m_data_location = location;
     m_offset = offset;
@@ -127,11 +108,7 @@ std::string TensorExternalData::to_string() const {
     s << "data_full_path: " << m_data_location;
     s << ", offset: " << m_offset;
     s << ", data_length: " << m_data_length;
-    if (m_sha1_digest.size() > 0) {
-        s << ", sha1_digest: " << m_sha1_digest << ")";
-    } else {
-        s << ")";
-    }
+    s << ")";
     return s.str();
 }
 }  // namespace ov::frontend::onnx::detail

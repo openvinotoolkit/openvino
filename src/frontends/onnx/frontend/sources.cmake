@@ -237,22 +237,14 @@ set(op_list
 )
 
 set(ONNX_FRONTEND_SRCS
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/decoder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/decoder_proto.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/graph.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator_proto.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/node.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/null_node.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/place.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/tensor.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/transform.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/detail/subgraph_extraction.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/edge_mapper.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/editor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/exceptions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/frontend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/input_model.cpp
@@ -260,7 +252,6 @@ set(ONNX_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/onnx_framework_node.cpp
     ${op_list}
     ${CMAKE_CURRENT_LIST_DIR}/src/ops_bridge.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/place.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/translate_session.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/arg_min_max_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/attention.cpp
@@ -270,7 +261,6 @@ set(ONNX_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/dft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/norm.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/utils/onnx_internal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/pooling_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/recurrent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/reshape.cpp
@@ -279,12 +269,8 @@ set(ONNX_FRONTEND_SRCS
 )
 
 set(ONNX_FRONTEND_HEADERS
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/attribute.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/decoder_proto.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/graph.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator_proto.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/node.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/null_node.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/operator_set.hpp
@@ -292,16 +278,10 @@ set(ONNX_FRONTEND_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/src/core/sparse_tensor.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/tensor.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/transform.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/core/value_info.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/detail/subgraph_extraction.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/edge_mapper.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/editor.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/editor_types.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/exceptions.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/input_model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/onnx_framework_node.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/ops_bridge.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/place.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/precomp.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/translate_session.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/arg_min_max_factory.hpp
@@ -312,7 +292,6 @@ set(ONNX_FRONTEND_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/dft.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/norm.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/utils/onnx_internal.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/pooling_factory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/recurrent.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/reshape.hpp

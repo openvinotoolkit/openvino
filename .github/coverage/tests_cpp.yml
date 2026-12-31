@@ -131,15 +131,6 @@ tests:
       cpu: "-*IE_GPU*"
       gpu: "*IE_GPU*"
 
-  - name: ov_onnx_frontend_tests (ONNX_ITERATOR=0)
-    binary: ov_onnx_frontend_tests
-    mode: gtest_single
-    extra_env: "ONNX_ITERATOR=0"
-    profiles: [cpu, gpu]
-    args:
-      cpu: "-*IE_GPU*"
-      gpu: "*IE_GPU*"
-
   - name: ov_op_conformance_tests
     binary: ov_op_conformance_tests
     mode: raw

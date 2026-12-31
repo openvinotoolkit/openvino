@@ -2,8 +2,8 @@
 
 The main responsibility of the ONNX Frontend is to import ONNX models and convert them into the `ov::Model` representation. 
 Other capabilities of the ONNX Frontend:
-* modification of tensors properties (like data type and shapes)
-* changing the topology of models (like cutting subgraphs, inserting additional inputs and outputs)
+* modification of the properties of model inputs (like data type and shapes)
+* editing of tensors and operators names, reordering or reducing of model outputs
 * searching the models in a user-friendly way via tensors and operators names
 
 The component is written in `C++`. If you want to contribute to the ONNX Frontend, follow [the common coding style rules](../../../docs/dev/coding_style.md).

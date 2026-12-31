@@ -95,25 +95,4 @@ TensorProto_DataType ov_to_onnx_data_type(const ov::element::Type_t& ov_type) {
     return OV_2_ONNX_TYPES.at(ov_type);
 }
 
-bool is_supported_ov_type(const ov::element::Type_t& ov_type) {
-    return OV_2_ONNX_TYPES.count(ov_type) > 0;
-}
-
-PartialShape onnx_to_ov_shape(const TensorShapeProto& onnx_shape) {
-    if (onnx_shape.dim_size() == 0) {
-        return Shape{};  // empty list of dimensions denotes a scalar
-    }
-
-    std::vector<ov::Dimension> dims;
-    for (const auto& onnx_dim : onnx_shape.dim()) {
-        if (onnx_dim.has_dim_value()) {
-            dims.emplace_back(onnx_dim.dim_value());
-        } else  // has_dim_param() == true or it is empty dim
-        {
-            dims.push_back(ov::Dimension::dynamic());
-        }
-    }
-    return PartialShape{dims};
-}
-
 }  // namespace ov::frontend::onnx::common

@@ -30,6 +30,8 @@ class DecoderProtoTensor;
 using MappedMemoryHandles = std::shared_ptr<std::map<std::filesystem::path, std::shared_ptr<ov::MappedMemory>>>;
 using LocalMemoryHandles = std::shared_ptr<std::vector<std::shared_ptr<uint8_t>>>;
 using LocalStreamHandles = std::shared_ptr<std::map<std::filesystem::path, std::shared_ptr<std::ifstream>>>;
+/// Resolved path and file size of an external data file, by its location as written in the model
+using ExternalDataPaths = std::shared_ptr<std::map<std::string, std::pair<std::filesystem::path, int64_t>>>;
 
 enum GraphIteratorProtoMemoryManagementMode : int {
     Undefined = 0,
@@ -55,6 +57,8 @@ class GraphIteratorProto : public ov::frontend::onnx::GraphIterator {
     // This is used for keeping external data read without MMAP
     LocalStreamHandles m_stream_cache;
     LocalMemoryHandles m_data_holder;
+    ExternalDataPaths m_external_paths =
+        std::make_shared<std::map<std::string, std::pair<std::filesystem::path, int64_t>>>();
 
 public:
     using Ptr = std::shared_ptr<GraphIteratorProto>;
@@ -130,6 +134,10 @@ public:
 
     LocalStreamHandles get_stream_cache() const {
         return m_stream_cache;
+    }
+
+    ExternalDataPaths get_external_paths() const {
+        return m_external_paths;
     }
 
     std::shared_ptr<uint8_t> allocate_data(const size_t size) {

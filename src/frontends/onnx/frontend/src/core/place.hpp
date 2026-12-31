@@ -90,12 +90,12 @@ class OpPlace : public Place {
 public:
     OpPlace(const ov::frontend::InputModel& input_model, std::shared_ptr<DecoderBase> op_decoder);
 
-    void add_in_port(const std::shared_ptr<InPortPlace>& input, const std::string& name);
+    void add_in_port(const std::shared_ptr<InPortPlace>& input, int idx);
     void add_out_port(const std::shared_ptr<OutPortPlace>& output, int idx);
 
     // Internal usage
     const std::vector<std::shared_ptr<OutPortPlace>>& get_output_ports() const;
-    const std::map<std::string, std::vector<std::shared_ptr<InPortPlace>>>& get_input_ports() const;
+    const std::vector<std::shared_ptr<InPortPlace>>& get_input_ports() const;
     std::shared_ptr<DecoderBase> get_decoder() const;
 
     // External API methods
@@ -103,6 +103,7 @@ public:
 
     Ptr get_output_port() const override;
     Ptr get_output_port(int outputPortIndex) const override;
+    Ptr get_output_port(const std::string& outputName) const override;
 
     Ptr get_input_port() const override;
     Ptr get_input_port(int inputPortIndex) const override;
@@ -111,6 +112,7 @@ public:
 
     std::vector<Ptr> get_consuming_operations() const override;
     std::vector<Ptr> get_consuming_operations(int outputPortIndex) const override;
+    std::vector<Ptr> get_consuming_operations(const std::string& outputName) const override;
 
     Ptr get_producing_operation() const override;
     Ptr get_producing_operation(int inputPortIndex) const override;
@@ -124,6 +126,7 @@ public:
 
     Ptr get_target_tensor() const override;
     Ptr get_target_tensor(int outputPortIndex) const override;
+    Ptr get_target_tensor(const std::string& outputName) const override;
 
     // set back edge for OpPlace of NextIteration operation
     // this is needed since we break a cycle in a graph
@@ -134,7 +137,7 @@ public:
 
 private:
     std::shared_ptr<DecoderBase> m_op_decoder;
-    std::map<std::string, std::vector<std::shared_ptr<InPortPlace>>> m_input_ports;
+    std::vector<std::shared_ptr<InPortPlace>> m_input_ports;
     std::vector<std::shared_ptr<OutPortPlace>> m_output_ports;
 
     // flag if back edge is set

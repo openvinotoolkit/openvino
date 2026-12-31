@@ -10,7 +10,6 @@
 #include <string>
 #include <unordered_map>
 
-#include "core/attribute.hpp"
 #include "openvino/util/log.hpp"
 #if !defined(ONNX_BUILD_SHARED)
 #    include "static_reg.hpp"
@@ -148,31 +147,6 @@ void OperatorsBridge::unregister_operator(const std::string& name, int64_t versi
             m_map.erase(domain);
         }
     }
-}
-
-OperatorSet OperatorsBridge::get_operator_set(const std::string& domain, int64_t version) const {
-    OperatorSet result;
-
-    const auto dm = m_map.find(domain);
-    if (dm == std::end(m_map)) {
-        OPENVINO_DEBUG("Domain not recognized by OpenVINO");
-        return result;
-    }
-    if (domain == "" && version > LATEST_SUPPORTED_ONNX_OPSET_VERSION) {
-        OPENVINO_WARN("Currently ONNX operator set version: ",
-                      version,
-                      " is unsupported. Falling back to: ",
-                      LATEST_SUPPORTED_ONNX_OPSET_VERSION);
-    }
-    for (const auto& op : dm->second) {
-        const auto& it = find(version, op.second);
-        if (it == std::end(op.second)) {
-            OPENVINO_THROW("Unsupported operator version: " + (domain.empty() ? "" : domain + ".") + op.first + ":" +
-                           std::to_string(version));
-        }
-        result.emplace(op.first, it->second);
-    }
-    return result;
 }
 
 const Operator* OperatorsBridge::get_operator(const std::string& domain,

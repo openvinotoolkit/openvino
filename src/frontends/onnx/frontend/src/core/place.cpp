@@ -44,11 +44,44 @@ void OpPlace::get_next_iteration_back_edge(std::string& next_iteration_producer_
     next_iteration_producer_output_port_idx = m_next_iteration_producer_output_port_idx;
 }
 
+namespace {
+std::string first_name(const ov::frontend::Place::Ptr& place) {
+    const auto names = place->get_names();
+    return names.empty() ? std::string{} : names.front();
+}
+
+template <typename Port>
+void set_port(std::vector<std::shared_ptr<Port>>& ports, const std::shared_ptr<Port>& port, int idx) {
+    FRONT_END_GENERAL_CHECK(idx >= 0, "Port index to be added is negative.");
+    const auto port_index = static_cast<size_t>(idx);
+    if (port_index >= ports.size()) {
+        ports.resize(port_index + 1);
+    }
+    ports[port_index] = port;
+}
+
+template <typename Port>
+std::shared_ptr<Port> port_by_index(const std::vector<std::shared_ptr<Port>>& ports, int idx) {
+    return idx >= 0 && static_cast<size_t>(idx) < ports.size() ? ports[idx] : nullptr;
+}
+
+std::vector<std::shared_ptr<InPortPlace>> in_ports_by_name(const std::vector<std::shared_ptr<InPortPlace>>& ports,
+                                                           const std::string& name) {
+    std::vector<std::shared_ptr<InPortPlace>> found;
+    for (const auto& port : ports) {
+        if (port && first_name(port->get_source_tensor()) == name) {
+            found.push_back(port);
+        }
+    }
+    return found;
+}
+}  // namespace
+
 const std::vector<std::shared_ptr<OutPortPlace>>& OpPlace::get_output_ports() const {
     return m_output_ports;
 }
 
-const std::map<std::string, std::vector<std::shared_ptr<InPortPlace>>>& OpPlace::get_input_ports() const {
+const std::vector<std::shared_ptr<InPortPlace>>& OpPlace::get_input_ports() const {
     return m_input_ports;
 }
 
@@ -57,113 +90,138 @@ std::shared_ptr<DecoderBase> OpPlace::get_decoder() const {
 }
 
 void OpPlace::add_out_port(const std::shared_ptr<OutPortPlace>& output, int idx) {
-    FRONT_END_GENERAL_CHECK(idx >= 0, "Output port index to be added is negative.");
-    size_t output_port_index = static_cast<size_t>(idx);
-    while (output_port_index >= m_output_ports.size()) {
-        m_output_ports.push_back(std::shared_ptr<OutPortPlace>());
-    }
-    m_output_ports[output_port_index] = output;
+    set_port(m_output_ports, output, idx);
 }
 
-void OpPlace::add_in_port(const std::shared_ptr<InPortPlace>& input, const std::string& name) {
-    m_input_ports[name].push_back(input);
-}
-
-ov::frontend::Place::Ptr OpPlace::get_input_port(const std::string& name) const {
-    FRONT_END_GENERAL_CHECK(m_input_ports.at(name).size() == 1, "Only one input port should exist.");
-    return m_input_ports.at(name)[0];
-}
-
-ov::frontend::Place::Ptr OpPlace::get_input_port(int outputPortIndex) const {
-    FRONT_END_GENERAL_CHECK(m_input_ports.size() == 1, "Only one named input port should exist.");
-    return m_input_ports.begin()->second[outputPortIndex];
-}
-
-ov::frontend::Place::Ptr OpPlace::get_output_port(int outputPortIndex) const {
-    FRONT_END_GENERAL_CHECK(outputPortIndex >= 0, "outputPortIndex is negative.");
-    size_t output_port_index = static_cast<size_t>(outputPortIndex);
-    FRONT_END_GENERAL_CHECK(m_output_ports.size() > output_port_index, "No port with index: ", output_port_index);
-    return m_output_ports[output_port_index];
-}
-
-ov::frontend::Place::Ptr OpPlace::get_output_port() const {
-    FRONT_END_GENERAL_CHECK(m_output_ports.size() == 1, "Only one output port should exist.");
-    return m_output_ports[0];
+void OpPlace::add_in_port(const std::shared_ptr<InPortPlace>& input, int idx) {
+    set_port(m_input_ports, input, idx);
 }
 
 ov::frontend::Place::Ptr OpPlace::get_input_port() const {
-    FRONT_END_GENERAL_CHECK(m_input_ports.size() == 1 && m_input_ports.begin()->second.size() == 1,
-                            "Only one input port should exist.");
-    return m_input_ports.begin()->second[0];
+    return m_input_ports.size() == 1 ? m_input_ports[0] : nullptr;
 }
 
-std::vector<ov::frontend::Place::Ptr> OpPlace::get_consuming_operations() const {
-    std::vector<ov::frontend::Place::Ptr> consuming_ops;
-    for (const auto& out_port : m_output_ports) {
-        auto consuming_ops_out = out_port->get_consuming_operations();
-        consuming_ops.insert(consuming_ops.end(), consuming_ops_out.begin(), consuming_ops_out.end());
+ov::frontend::Place::Ptr OpPlace::get_input_port(int inputPortIndex) const {
+    return port_by_index(m_input_ports, inputPortIndex);
+}
+
+ov::frontend::Place::Ptr OpPlace::get_input_port(const std::string& inputName) const {
+    const auto ports = in_ports_by_name(m_input_ports, inputName);
+    return ports.size() == 1 ? ports[0] : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_input_port(const std::string& inputName, int inputPortIndex) const {
+    return port_by_index(in_ports_by_name(m_input_ports, inputName), inputPortIndex);
+}
+
+ov::frontend::Place::Ptr OpPlace::get_output_port() const {
+    return m_output_ports.size() == 1 ? m_output_ports[0] : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_output_port(int outputPortIndex) const {
+    return port_by_index(m_output_ports, outputPortIndex);
+}
+
+ov::frontend::Place::Ptr OpPlace::get_output_port(const std::string& outputName) const {
+    std::shared_ptr<OutPortPlace> found;
+    for (const auto& port : m_output_ports) {
+        if (port && first_name(port->get_target_tensor()) == outputName) {
+            if (found) {
+                return nullptr;
+            }
+            found = port;
+        }
     }
-    return consuming_ops;
-}
-
-std::vector<ov::frontend::Place::Ptr> OpPlace::get_consuming_operations(int outputPortIndex) const {
-    return get_output_port(outputPortIndex)->get_consuming_operations();
+    return found;
 }
 
 std::vector<ov::frontend::Place::Ptr> OpPlace::get_consuming_ports() const {
     std::vector<ov::frontend::Place::Ptr> consuming_ports;
     for (const auto& out_port : m_output_ports) {
-        auto consuming_ops_out = out_port->get_consuming_ports();
-        consuming_ports.insert(consuming_ports.end(), consuming_ops_out.begin(), consuming_ops_out.end());
+        if (!out_port) {
+            continue;
+        }
+        const auto ports = out_port->get_consuming_ports();
+        consuming_ports.insert(consuming_ports.end(), ports.begin(), ports.end());
     }
     return consuming_ports;
 }
 
-ov::frontend::Place::Ptr OpPlace::get_input_port(const std::string& inputName, int inputPortIndex) const {
-    FRONT_END_GENERAL_CHECK(inputPortIndex >= 0, "inputPortIndex is negative.");
-    size_t input_port_index = static_cast<size_t>(inputPortIndex);
-    FRONT_END_GENERAL_CHECK(input_port_index <= m_input_ports.at(inputName).size(), "inputPortIndex is out of bounds.");
-    return m_input_ports.at(inputName)[input_port_index];
+std::vector<ov::frontend::Place::Ptr> OpPlace::get_consuming_operations() const {
+    std::vector<ov::frontend::Place::Ptr> consuming_ops;
+    for (const auto& out_port : m_output_ports) {
+        if (!out_port) {
+            continue;
+        }
+        const auto ops = out_port->get_consuming_operations();
+        consuming_ops.insert(consuming_ops.end(), ops.begin(), ops.end());
+    }
+    return consuming_ops;
+}
+
+std::vector<ov::frontend::Place::Ptr> OpPlace::get_consuming_operations(int outputPortIndex) const {
+    const auto port = get_output_port(outputPortIndex);
+    return port ? port->get_consuming_operations() : std::vector<ov::frontend::Place::Ptr>{};
+}
+
+std::vector<ov::frontend::Place::Ptr> OpPlace::get_consuming_operations(const std::string& outputName) const {
+    const auto port = get_output_port(outputName);
+    return port ? port->get_consuming_operations() : std::vector<ov::frontend::Place::Ptr>{};
 }
 
 ov::frontend::Place::Ptr OpPlace::get_source_tensor() const {
-    return get_input_port()->get_source_tensor();
+    const auto port = get_input_port();
+    return port ? port->get_source_tensor() : nullptr;
 }
 
 ov::frontend::Place::Ptr OpPlace::get_source_tensor(const std::string& inputName) const {
-    return get_input_port(inputName)->get_source_tensor();
+    const auto port = get_input_port(inputName);
+    return port ? port->get_source_tensor() : nullptr;
 }
 
 ov::frontend::Place::Ptr OpPlace::get_source_tensor(int inputPortIndex) const {
-    return get_input_port(inputPortIndex)->get_source_tensor();
+    const auto port = get_input_port(inputPortIndex);
+    return port ? port->get_source_tensor() : nullptr;
 }
 
 ov::frontend::Place::Ptr OpPlace::get_source_tensor(const std::string& inputName, int inputPortIndex) const {
-    return get_input_port(inputName, inputPortIndex)->get_source_tensor();
+    const auto port = get_input_port(inputName, inputPortIndex);
+    return port ? port->get_source_tensor() : nullptr;
 }
 
 ov::frontend::Place::Ptr OpPlace::get_target_tensor() const {
-    return get_output_port()->get_target_tensor();
-}
-
-ov::frontend::Place::Ptr OpPlace::get_producing_operation(const std::string& inputName) const {
-    return get_input_port(inputName)->get_producing_operation();
-}
-
-ov::frontend::Place::Ptr OpPlace::get_producing_operation(const std::string& inputName, int inputPortIndex) const {
-    return get_input_port(inputName, inputPortIndex)->get_producing_operation();
-}
-
-ov::frontend::Place::Ptr OpPlace::get_producing_operation() const {
-    return get_input_port()->get_producing_operation();
-}
-
-ov::frontend::Place::Ptr OpPlace::get_producing_operation(int inputPortIndex) const {
-    return get_input_port(inputPortIndex)->get_producing_operation();
+    const auto port = get_output_port();
+    return port ? port->get_target_tensor() : nullptr;
 }
 
 ov::frontend::Place::Ptr OpPlace::get_target_tensor(int outputPortIndex) const {
-    return get_output_port(outputPortIndex)->get_target_tensor();
+    const auto port = get_output_port(outputPortIndex);
+    return port ? port->get_target_tensor() : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_target_tensor(const std::string& outputName) const {
+    const auto port = get_output_port(outputName);
+    return port ? port->get_target_tensor() : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_producing_operation() const {
+    const auto port = get_input_port();
+    return port ? port->get_producing_operation() : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_producing_operation(int inputPortIndex) const {
+    const auto port = get_input_port(inputPortIndex);
+    return port ? port->get_producing_operation() : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_producing_operation(const std::string& inputName) const {
+    const auto port = get_input_port(inputName);
+    return port ? port->get_producing_operation() : nullptr;
+}
+
+ov::frontend::Place::Ptr OpPlace::get_producing_operation(const std::string& inputName, int inputPortIndex) const {
+    const auto port = get_input_port(inputName, inputPortIndex);
+    return port ? port->get_producing_operation() : nullptr;
 }
 
 TensorPlace::TensorPlace(const ov::frontend::InputModel& input_model,
@@ -199,6 +257,10 @@ std::vector<ov::frontend::Place::Ptr> TensorPlace::get_consuming_ports() const {
 }
 
 ov::frontend::Place::Ptr TensorPlace::get_producing_port() const {
+    FRONT_END_GENERAL_CHECK(!m_producing_ports.empty(),
+                            "Tensor '",
+                            get_names().empty() ? std::string{} : get_names().front(),
+                            "' has no producing port: it is a model input or an initializer.");
     FRONT_END_GENERAL_CHECK(m_producing_ports.size() == 1, "Only one producing port is supported.");
     if (const auto& producing_port = m_producing_ports[0].lock()) {
         return producing_port;
@@ -233,7 +295,8 @@ bool TensorPlace::is_equal_data(const ov::frontend::Place::Ptr& another) const {
         std::any_of(consuming_ports.begin(), consuming_ports.end(), [&another](const Ptr& place) {
             return place->is_equal(another);
         });
-    return is_equal(another) || get_producing_port()->is_equal(another) || eq_to_consuming_port;
+    const bool eq_to_producing_port = m_producing_ports.size() == 1 && get_producing_port()->is_equal(another);
+    return is_equal(another) || eq_to_producing_port || eq_to_consuming_port;
 }
 
 ov::frontend::Place::Ptr TensorPlace::get_producing_operation() const {

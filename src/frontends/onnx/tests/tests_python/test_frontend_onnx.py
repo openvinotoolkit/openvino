@@ -17,21 +17,6 @@ from openvino.frontend import FrontEndManager
 from tests.runtime import get_runtime
 
 
-def _is_graph_iterator_enabled():
-    env_value = os.environ.get("ONNX_ITERATOR")
-    if env_value is None:
-        return True
-    value = env_value.strip().lower()
-    return value not in {"", "0", "false", "off", "disable"}
-
-
-DECODE_AND_CONVERT_XFAIL = pytest.mark.xfail(
-    condition=_is_graph_iterator_enabled(),
-    reason="Decoding via GraphIterator is not supported yet",
-    strict=True,
-)
-
-
 def create_onnx_model():
     add = onnx.helper.make_node("Add", inputs=["x", "y"], outputs=["z"])
     const_tensor = onnx.helper.make_tensor(
@@ -197,6 +182,17 @@ def create_onnx_model_extension_with_custom_domain():
     return make_model(graph, producer_name="OpenVINO ONNX Frontend")
 
 
+def create_onnx_model_with_unsupported_op(op_type, domain, opset_version):
+    node = onnx.helper.make_node(op_type, inputs=["x"], outputs=["y"], domain=domain)
+    input_tensors = [make_tensor_value_info("x", onnx.TensorProto.STRING, (1, 2))]
+    output_tensors = [make_tensor_value_info("y", onnx.TensorProto.STRING, (1, 2))]
+    graph = make_graph([node], "graph", input_tensors, output_tensors)
+    opset_imports = [onnx.helper.make_opsetid("", 13)]
+    if domain:
+        opset_imports.append(onnx.helper.make_opsetid(domain, opset_version))
+    return make_model(graph, producer_name="OpenVINO ONNX Frontend", opset_imports=opset_imports)
+
+
 def run_model(model, *inputs, expected):
     runtime = get_runtime()
     computation = runtime.computation(model)
@@ -272,7 +268,6 @@ def test_convert():
     run_model(converted_model, input_1, input_2, expected=[expected])
 
 
-@DECODE_AND_CONVERT_XFAIL
 @pytest.mark.parametrize(
     ("model_filename", "inputs", "expected"),
     [
@@ -307,17 +302,7 @@ def test_decode_and_convert(model_filename, inputs, expected):
     decoded_model = fe.decode(model)
     assert decoded_model
 
-    for op in decoded_model.get_ordered_ops():
-        assert op.get_type_name() in [
-            "Parameter",
-            "Constant",
-            "ONNXFrameworkNode",
-            "ONNXSubgraphFrameworkNode",
-            "Result",
-        ]
-
-    fe.convert(decoded_model)
-    assert decoded_model
+    # decode returns an already converted model
     for op in decoded_model.get_ordered_ops():
         assert op.get_type_name() not in [
             "ONNXFrameworkNode",
@@ -325,6 +310,62 @@ def test_decode_and_convert(model_filename, inputs, expected):
         ]
 
     run_model(decoded_model, *inputs, expected=[expected])
+
+
+def test_convert_of_decoded_model_not_supported():
+    skip_if_onnx_frontend_is_disabled()
+
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    assert fe
+
+    model = fe.load(onnx_model_filename)
+    assert model
+
+    decoded_model = fe.decode(model)
+    assert decoded_model
+
+    with pytest.raises(Exception) as e:
+        fe.convert(decoded_model)
+
+    assert e.match("Conversion of a decoded model is not supported by the ONNX frontend")
+
+
+def convert_model_with_unsupported_op(op_type, domain, opset_version):
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    assert fe
+
+    stream = io.BytesIO()
+    onnx.save_model(create_onnx_model_with_unsupported_op(op_type, domain, opset_version), stream)
+    model = fe.load(stream)
+    assert model
+
+    with pytest.raises(Exception) as e:
+        fe.convert(model)
+    return str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("op_type", "domain", "reported_name"),
+    [
+        ("StringNormalizer", "", "StringNormalizer-13"),
+        ("Tokenizer", "com.microsoft", "com.microsoft.Tokenizer"),
+    ],
+)
+def test_convert_reports_op_supported_by_tokenizers(op_type, domain, reported_name):
+    skip_if_onnx_frontend_is_disabled()
+
+    message = convert_model_with_unsupported_op(op_type, domain, 1)
+
+    assert "openvino-tokenizers package provides conversion extension(s): " + reported_name in message
+
+
+def test_convert_reports_unsupported_op_without_tokenizers_hint():
+    skip_if_onnx_frontend_is_disabled()
+
+    message = convert_model_with_unsupported_op("UnknownOp", "custom_domain", 1)
+
+    assert "custom_domain.UnknownOp" in message
+    assert "openvino-tokenizers" not in message
 
 
 def test_load_by_model():
@@ -882,8 +923,7 @@ def test_load_bytesio_model():
     model_from_fe = fe.load(model_stream)
     assert model_from_fe
     converted_model = fe.convert(model_from_fe)
-    expected_name = "onnx_Frontend_IR" if _is_graph_iterator_enabled() else "graph"
-    assert converted_model.friendly_name == expected_name
+    assert converted_model.friendly_name == "onnx_Frontend_IR"
 
     core = Core()
     model = core.read_model(model_stream)

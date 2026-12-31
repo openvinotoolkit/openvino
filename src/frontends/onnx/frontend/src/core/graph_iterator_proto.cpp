@@ -348,8 +348,15 @@ bool extract_tensor_external_data(ov::frontend::onnx::TensorMetaInfo& tensor_met
         tensor_meta_info.m_external_location = std::make_shared<std::string>(ext_location);
         return true;
     }
-    const auto full_path = ov::util::sanitize_path(graph_iterator->get_model_dir(), ov::util::make_path(ext_location));
-    const int64_t file_size = ov::util::file_size(full_path);
+    const auto resolved_paths = graph_iterator->get_external_paths();
+    auto resolved = resolved_paths->find(ext_location);
+    if (resolved == resolved_paths->end()) {
+        auto path = ov::util::sanitize_path(graph_iterator->get_model_dir(), ov::util::make_path(ext_location));
+        const int64_t size = ov::util::file_size(path);
+        resolved = resolved_paths->emplace(ext_location, std::make_pair(std::move(path), size)).first;
+    }
+    const auto& full_path = resolved->second.first;
+    const int64_t file_size = resolved->second.second;
     // not_existed_file.data, offset: 4096, data_length: 16)
     FRONT_END_GENERAL_CHECK((file_size > 0 || ext_data_length == 0) &&
                                 ext_data_length <= static_cast<uint64_t>(file_size) &&
@@ -548,6 +555,7 @@ GraphIteratorProto::GraphIteratorProto(GraphIteratorProto* parent, const GraphPr
     m_mmap_cache = parent->m_mmap_cache;
     m_stream_cache = parent->m_stream_cache;
     m_data_holder = parent->m_data_holder;
+    m_external_paths = parent->m_external_paths;
     m_model = parent->m_model;
 }
 
@@ -623,6 +631,7 @@ void GraphIteratorProto::reset() {
         if (m_stream_cache != nullptr) {
             m_stream_cache->clear();
         }
+        m_external_paths->clear();
     }
     const auto& graph = *m_graph;
     m_decoders.reserve(graph.initializer_size() + graph.input_size() + graph.output_size() + graph.node_size());
@@ -725,6 +734,9 @@ void GraphIteratorProto::reset() {
     // Then we can close all opened streams which are used for accessing to external data files
     if (m_stream_cache != nullptr && m_parent == nullptr) {
         m_stream_cache->clear();
+    }
+    if (m_parent == nullptr) {
+        m_external_paths->clear();
     }
 }
 
