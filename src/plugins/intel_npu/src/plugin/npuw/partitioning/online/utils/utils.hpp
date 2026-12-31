@@ -106,7 +106,7 @@ static const std::map<std::string, std::string> ISOL_PRESETS = {
     {"FAKE", "P:FakeConvert/fake,P:FakeQuantize/fake"},
     {"ATTN",
      "P:SDPA/attn,P:SDPADecomposed/attn,"
-     "P:QuantizedSDPAWithGlobalMask/attn,P:GQA/attn,P:SDPACompressed/attn"},
+     "P:QuantizedSDPAWithGlobalMask/attn,P:GQA/attn,P:MLA/attn,P:SDPACompressed/attn"},
     {"MOE",
      "P:BatchedExpert/expert,P:GPTOSSExpert/expert,P:GPTOSSRouter/router,"
      "P:Qwen3Expert/expert,P:Qwen3Router/router,P:Gemma4Expert/expert,P:Gemma4Router/router"}};

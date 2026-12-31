@@ -781,6 +781,11 @@ void Snapshot::earlyRegroup() {
                 HNDL_ATTN(SDPADecomposed);
                 HNDL_ATTN(QuantizedSDPAWithGlobalMask);
                 HNDL_ATTN(GQA);
+                if (isolate.pattern == "MLA") {
+                    rewr.add_matcher<ov::npuw::patterns::attn::MLA>(shared_from_this(), isolate.tag);
+                    rewr.add_matcher<ov::npuw::patterns::attn::MLAOp>(shared_from_this(), isolate.tag);
+                    pattern_handled = true;
+                }
                 HNDL_ATTN(SDPACompressed);
 #undef HNDL_MOE
 #undef HNDL_ATTN
