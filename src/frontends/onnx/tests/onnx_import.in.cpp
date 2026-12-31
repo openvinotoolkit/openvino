@@ -53,6 +53,7 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/file_util.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -2833,55 +2834,90 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_dynamic
     test_case.run_with_tolerance_as_fp(1.0e-4f);
 }
 
-// The height is not one of the last two dimensions here, but it still has to be resized.
-OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_dynamic_nhwc) {
-    const auto model = convert_model("resize18_down_sizes_linear_antialias_dynamic_nhwc.onnx");
+namespace {
+std::shared_ptr<Model> convert_resize(const std::string& model_name,
+                                      const PartialShape& shape,
+                                      const element::Type& type) {
+    ov::frontend::FrontEnd::Ptr front_end;
+    const auto input_model = load_model(model_name, &front_end);
+    const auto input = input_model->get_place_by_tensor_name("X");
+    input_model->set_partial_shape(input, shape);
+    input_model->set_element_type(input, type);
+    return front_end->convert(input_model);
+}
+}  // namespace
 
-    auto test_case = ov::test::TestCase(model, s_device);
-    test_case.add_input<float>(Shape{1, 4, 4, 1}, std::vector<float>(16, 1.0f));
-    test_case.add_expected_output<float>(Shape{1, 2, 2, 1}, std::vector<float>(4, 1.0f));
-    test_case.run_with_tolerance_as_fp(1.0e-4f);
+// Rounding after each axis instead of once at the end would change these results.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_integer) {
+    const Shape input_shape{1, 1, 5, 8};
+    const Shape output_shape{1, 1, 2, 3};
+
+    const auto model_u8 = convert_resize("resize18_down_sizes_linear_antialias.onnx", input_shape, element::u8);
+    auto test_case_u8 = ov::test::TestCase(model_u8, s_device);
+    test_case_u8.add_input<uint8_t>(input_shape,
+                                    {7,  19, 23, 4,  16, 17, 23, 18, 1, 23, 10, 12, 5, 14, 22, 1,  8, 22, 7, 10,
+                                     21, 8,  18, 17, 21, 18, 16, 0,  6, 7,  9,  12, 1, 18, 6,  20, 0, 23, 1, 5});
+    test_case_u8.add_expected_output<uint8_t>(output_shape, {14, 12, 15, 14, 10, 10});
+    test_case_u8.run();
+
+    const auto model_i8 = convert_resize("resize18_down_sizes_linear_antialias_axes.onnx", input_shape, element::i8);
+    auto test_case_i8 = ov::test::TestCase(model_i8, s_device);
+    test_case_i8.add_input<int8_t>(input_shape,
+                                   {-7, -4, -12, 3,   1,  -11, 4, 7, -3, -10, -8, 6,  0,   8,  -1, 6,   7, 8, -7, 4,
+                                    5,  -9, -2,  -12, -6, 3,   0, 9, 6,  4,   7,  -8, -12, -7, -7, -11, 6, 7, 3,  11});
+    test_case_i8.add_expected_output<int8_t>(output_shape, {-4, 0, 0, -2, 2, 2});
+    test_case_i8.run();
+
+    // TestCase always runs in f32, so check separately that plugins cannot lower the precision of large integers.
+    const auto model_i32 = convert_resize("resize18_down_sizes_linear_antialias_axes.onnx", input_shape, element::i32);
+    const auto last_op = model_i32->get_results().at(0)->get_input_node_shared_ptr(0);
+    size_t protected_ops = 0;
+    for (auto op = last_op; !ov::is_type<op::v0::Parameter>(op); op = op->get_input_node_shared_ptr(0)) {
+        ++protected_ops;
+        EXPECT_TRUE(ov::is_conversion_disabled(op, element::f16)) << op;
+        EXPECT_TRUE(ov::is_conversion_disabled(op, element::bf16)) << op;
+    }
+    EXPECT_EQ(protected_ops, 4);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_sizes_linear_antialias_interpolate_mode) {
     using InterpolateMode = op::v11::Interpolate::InterpolateMode;
-    const auto convert = [](const std::string& model_name, const PartialShape& shape, const element::Type& type) {
-        ov::frontend::FrontEnd::Ptr front_end;
-        const auto input_model = load_model(model_name, &front_end);
-        const auto input = input_model->get_place_by_tensor_name("X");
-        input_model->set_partial_shape(input, shape);
-        input_model->set_element_type(input, type);
-        return front_end->convert(input_model);
-    };
     const auto get_mode = [](const std::shared_ptr<Model>& model) {
-        const auto node = model->get_results().at(0)->get_input_node_shared_ptr(0);
-        const auto interpolate = ov::as_type_ptr<op::v11::Interpolate>(node);
-        OPENVINO_ASSERT(interpolate, "Expected Interpolate-11, got: ", node);
-        return interpolate->get_attrs().mode;
+        const auto ops = model->get_ops();
+        const auto interpolate = std::find_if(ops.begin(), ops.end(), [](const auto& op) {
+            return ov::is_type<op::v11::Interpolate>(op);
+        });
+        OPENVINO_ASSERT(interpolate != ops.end(), "Expected Interpolate-11");
+        return ov::as_type_ptr<op::v11::Interpolate>(*interpolate)->get_attrs().mode;
     };
 
     // The model resizes the last two dimensions to 2x3.
     const std::string axes_model = "resize18_down_sizes_linear_antialias_axes.onnx";
-    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 5, 8}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, -1, -1}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 5, 2}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 1, 5, 8}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 5, 8}, element::u8)), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 2, 2}, element::f32)), InterpolateMode::LINEAR_ONNX);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, 5, 8}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, -1, -1}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, 5, 2}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, 1, 5, 8}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, 5, 8}, element::u8)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, 5, 8}, element::dynamic)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert_resize(axes_model, {1, 1, 2, 2}, element::f32)), InterpolateMode::LINEAR_ONNX);
 
     // The model requests the constant sizes {1, 1, 2, 3}, so a dynamic batch may have to be resized to 1.
-    const auto fixed_batch = convert("resize18_down_sizes_linear_antialias.onnx", {-1, 1, 5, 8}, element::f32);
+    const auto fixed_batch = convert_resize("resize18_down_sizes_linear_antialias.onnx", {-1, 1, 5, 8}, element::f32);
     EXPECT_EQ(get_mode(fixed_batch), InterpolateMode::LINEAR_ONNX);
     EXPECT_EQ(fixed_batch->get_output_partial_shape(0), (PartialShape{1, 1, 2, 3}));
 
+    // The model requests one channel, so an input with two channels has to be resized in that dimension too.
+    const auto other_channels = convert_resize("resize18_down_sizes_linear_antialias.onnx", {1, 2, 5, 8}, element::f32);
+    EXPECT_EQ(get_mode(other_channels), InterpolateMode::LINEAR_ONNX);
+
     // Here the batch size is copied from the shape of the input, so it cannot change.
     const auto same_batch =
-        convert("resize18_down_sizes_linear_antialias_dynamic_batch.onnx", {-1, 2, 2, 5}, element::f32);
+        convert_resize("resize18_down_sizes_linear_antialias_dynamic_batch.onnx", {-1, 2, 2, 5}, element::f32);
     EXPECT_EQ(get_mode(same_batch), InterpolateMode::BILINEAR_PILLOW);
 
     // Here it is copied from the shape of another input, so it can change.
     const auto other_batch =
-        convert("resize18_down_sizes_linear_antialias_other_batch.onnx", {-1, 2, 2, 5}, element::f32);
+        convert_resize("resize18_down_sizes_linear_antialias_other_batch.onnx", {-1, 2, 2, 5}, element::f32);
     EXPECT_EQ(get_mode(other_batch), InterpolateMode::LINEAR_ONNX);
 }
 

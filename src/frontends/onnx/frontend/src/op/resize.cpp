@@ -8,10 +8,13 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/interpolate.hpp"
+#include "openvino/op/round.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils/common.hpp"
 using namespace ov::op;
 
@@ -120,7 +123,7 @@ bool is_bilinear_pillow_compatible(const ov::frontend::onnx::Node& node, const I
 }
 
 // Returns how many leading sizes are copied from the shape of data, as in Concat(Shape(data, end=2), [height, width]).
-size_t count_sizes_copied_from_shape(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
+int64_t count_sizes_copied_from_shape(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
     const auto concat = ov::as_type_ptr<v0::Concat>(sizes.get_node_shared_ptr());
     const auto slice = concat ? ov::as_type_ptr<v8::Slice>(concat->get_input_node_shared_ptr(0)) : nullptr;
     if (!slice || slice->get_output_partial_shape(0).is_dynamic() ||
@@ -132,7 +135,7 @@ size_t count_sizes_copied_from_shape(const ov::Output<ov::Node>& data, const ov:
     const auto step = ov::util::get_constant_from_source(slice->input_value(3));
     const auto copied_from_start = start && step && start->cast_vector<int64_t>() == std::vector<int64_t>{0} &&
                                    step->cast_vector<int64_t>() == std::vector<int64_t>{1};
-    return copied_from_start ? ov::shape_size(slice->get_output_shape(0)) : 0;
+    return copied_from_start ? slice->get_output_partial_shape(0)[0].get_length() : 0;
 }
 
 // BILINEAR_PILLOW takes exactly two axes, so the other sizes can be dropped only if they are proven to resize nothing.
@@ -142,7 +145,8 @@ bool resizes_only_last_two_dims(const ov::Output<ov::Node>& data, const ov::Outp
     if (!ov::util::evaluate_as_partial_shape(sizes, target_shape) || target_shape.size() != data_shape.size()) {
         return false;
     }
-    for (size_t i = count_sizes_copied_from_shape(data, sizes); i + 2 < data_shape.size(); ++i) {
+    const auto leading_dims = data_shape.rank().get_length() - 2;
+    for (auto i = count_sizes_copied_from_shape(data, sizes); i < leading_dims; ++i) {
         if (data_shape[i].is_dynamic() || target_shape[i] != data_shape[i]) {
             return false;
         }
@@ -150,18 +154,35 @@ bool resizes_only_last_two_dims(const ov::Output<ov::Node>& data, const ov::Outp
     return true;
 }
 
-// Without downscaling, antialias changes nothing, so the conversion to LINEAR_ONNX is already correct. The sizes end
-// with height and width whether or not they include the leading dimensions.
+// Without downscaling, antialias changes nothing, so LINEAR_ONNX is kept. The sizes end with height and width whether
+// or not they include the leading dimensions.
 bool may_downscale(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
     const auto& data_shape = data.get_partial_shape();
     ov::PartialShape target_shape;
-    if (!ov::util::evaluate_as_partial_shape(sizes, target_shape) || data_shape.size() < 2 || target_shape.size() < 2) {
+    if (!ov::util::evaluate_as_partial_shape(sizes, target_shape) || target_shape.size() < 2) {
         return true;
     }
     const auto may_shrink = [](const ov::Dimension& source, const ov::Dimension& target) {
         return source.is_dynamic() || target.get_min_length() < source.get_length();
     };
     return may_shrink(data_shape[-2], target_shape[-2]) || may_shrink(data_shape[-1], target_shape[-1]);
+}
+
+// BILINEAR_PILLOW rounds integers after each axis. ONNX rounds only the final result, with ties to even.
+std::shared_ptr<ov::Node> resize_integer_in_f32(const ov::Output<ov::Node>& data,
+                                                const ov::Output<ov::Node>& sizes,
+                                                const ov::Output<ov::Node>& axes,
+                                                const InterpolateAttrs& attrs) {
+    const auto real_data = std::make_shared<v0::Convert>(data, ov::element::f32);
+    const auto resized = std::make_shared<v11::Interpolate>(real_data, sizes, axes, attrs);
+    const auto rounded = std::make_shared<v5::Round>(resized, v5::Round::RoundMode::HALF_TO_EVEN);
+    const auto result = std::make_shared<v0::Convert>(rounded, data.get_element_type());
+    // Lower precisions cannot represent all the integers that f32 can.
+    for (const auto& op : ov::NodeVector{real_data, resized, rounded, result}) {
+        ov::disable_conversion(op, ov::element::f16);
+        ov::disable_conversion(op, ov::element::bf16);
+    }
+    return result;
 }
 }  // namespace
 
@@ -208,6 +229,10 @@ ov::OutputVector resize(const ov::frontend::onnx::Node& node) {
     }
 
     auto axes = std::make_shared<v0::Constant>(ov::element::i64, ov::Shape{axes_attr.size()}, axes_attr);
+    const auto& data_type = data.get_element_type();
+    if (attrs.mode == InterpolateMode::BILINEAR_PILLOW && data_type.is_static() && data_type.is_integral_number()) {
+        return {resize_integer_in_f32(data, scale_or_sizes, axes, attrs)};
+    }
     return {std::make_shared<v11::Interpolate>(data, scale_or_sizes, axes, attrs)};
 }
 ONNX_OP("Resize", OPSET_SINCE(11), ai_onnx::opset_11::resize);
