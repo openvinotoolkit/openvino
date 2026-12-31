@@ -189,7 +189,7 @@ void handle_reshape::run(program& p) {
                 for (const auto& reorder_node : reorder_node_to_split) {
                     auto& reorder_reshape_node = reorder_reshape_nodes[reshape_reorder_id];
                     auto reshape_in_layout = reorder_node->get_output_layout();
-                    auto dims = cldnn::format::dimension(reshape_in_layout.format);
+                    auto dims = input_node.get_output_layout(false, input_port).get_rank();
                     auto format = cldnn::format::get_default_format(dims);
                     auto reshape_input = std::make_shared<reorder>(
                         "reorder:_reshape_input_" + reorder_node->id() + "_" + reorder_reshape_node->id(),
