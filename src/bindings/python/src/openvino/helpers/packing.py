@@ -4,6 +4,7 @@
 # flake8: noqa
 
 import numpy as np
+from math import prod
 from typing import Union
 from openvino import Type, Shape
 
@@ -81,7 +82,12 @@ def unpack_data(array: np.ndarray, type: Type, shape: Union[list, Shape]) -> np.
     :type type: openvino.Type
     :param shape: the new shape for the unpacked array.
     :type shape: Union[list, openvino.Shape]
+    :raises ValueError: if the shape has negative dimensions or the packed array does not contain enough bits.
     """
+    shape = list(shape)
+    if any(dim < 0 for dim in shape):
+        raise ValueError("Shape dimensions must be non-negative.")
+
     # Handle u3 and u6 with linear LSB-first bit-stream unpacking
     if type == Type.u3:
         return _unpack_linear(array, 3, shape)
@@ -90,7 +96,8 @@ def unpack_data(array: np.ndarray, type: Type, shape: Union[list, Shape]) -> np.
     
     assert type in [Type.u1, Type.u2, Type.u4, Type.i4, Type.nf4, Type.f4e2m1], "Unpacking algorithm for the" "data types stored in 1, 2 or 4 bits"
     if type == Type.u1:
-        return np.resize(np.unpackbits(array.view(np.uint8)), list(shape))
+        num_values = prod(int(dim) for dim in shape)
+        return np.unpackbits(array.view(np.uint8))[:num_values].reshape(shape)
 
     unpacked = _unpack_linear(array, type.bitwidth, shape)
     if type == Type.i4:
@@ -133,10 +140,10 @@ def _unpack_linear(array: np.ndarray, bits: int, shape: Union[list, Shape]) -> n
     """Unpack values from a linear, LSB-first bit-stream (used for every type except u1), inverse of _pack_linear."""
     array = array.view(np.uint8)
     shape = list(shape)
-    num_values = int(np.prod(shape))
+    num_values = prod(int(dim) for dim in shape)
 
     bits_unpacked = np.unpackbits(array, bitorder="little")[: num_values * bits]
     values = bits_unpacked.reshape(-1, bits)
     weights = (1 << np.arange(bits)).astype(np.uint8)
     result = (values * weights).sum(axis=1).astype(np.uint8)
-    return np.resize(result, shape)
+    return result.reshape(shape)
