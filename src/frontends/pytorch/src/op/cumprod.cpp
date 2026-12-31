@@ -154,6 +154,9 @@ OutputVector translate_cumprod(const NodeContext& context) {
         x = promote_cumprod_input(context, x);
     }
     auto result = cumulative_product(context, x, dim);
+    if (normalize_op_type(context.get_op_type()) == "aten::cumprod_") {
+        result = context.mark_node(std::make_shared<v1::ConvertLike>(result, context.get_input(0)));
+    }
     if (!context.input_is_none(3)) {
         context.mutate_input(3, result);
     }

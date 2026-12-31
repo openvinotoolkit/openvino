@@ -42,8 +42,11 @@ class aten_cumprod_out(torch.nn.Module):
 
 
 class TestCumProd(PytorchLayerTest):
-    def _prepare_input(self, input_dtype="float32", shape=(2, 5, 7, 13), out=False):
-        if input_dtype == "bool":
+    def _prepare_input(self, input_dtype="float32", shape=(2, 5, 7, 13), out=False, bounded=False):
+        if bounded:
+            x = self.random.choice([-1.0, 1.0], size=shape) * np.where(np.arange(shape[-1]) % 2, 0.5, 2.0)
+            x = x.astype(np.float32)
+        elif input_dtype == "bool":
             x = self.random.randint(0, 2, size=shape).astype(np.float32)
         elif input_dtype in ("int32", "int64"):
             x = self.random.randint(-3, 4, size=shape).astype(np.float32)
@@ -73,7 +76,7 @@ class TestCumProd(PytorchLayerTest):
     @pytest.mark.precommit_fx_backend
     def test_cumprod_lengths(self, shape, ie_device, precision, ir_version):
         self._test(aten_cumprod(-1), "aten::cumprod", ie_device, precision, ir_version,
-                   kwargs_to_prepare_input={"shape": shape})
+                   kwargs_to_prepare_input={"shape": shape, "bounded": True})
 
     @pytest.mark.parametrize("axis", [0, -1])
     @pytest.mark.nightly
@@ -92,6 +95,15 @@ class aten_cumprod_direct(torch.nn.Module):
         return torch.cumprod(x, self.axis)
 
 
+class aten_cumprod_inplace(torch.nn.Module):
+    def __init__(self, axis):
+        super().__init__()
+        self.axis = axis
+
+    def forward(self, x):
+        return x, x.cumprod_(self.axis)
+
+
 class TestCumProdDirectInput(PytorchLayerTest):
     def _prepare_input(self, input_dtype):
         if input_dtype == "bool":
@@ -105,6 +117,15 @@ class TestCumProdDirectInput(PytorchLayerTest):
     @pytest.mark.precommit_torch_export
     def test_cumprod_direct_input(self, input_dtype, axis, ie_device, precision, ir_version):
         self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_dtype": input_dtype})
+
+    @pytest.mark.parametrize("input_dtype", ["int32", "int64", "float32"])
+    @pytest.mark.parametrize("axis", [0, -1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cumprod_inplace(self, input_dtype, axis, ie_device, precision, ir_version):
+        self._test(aten_cumprod_inplace(axis), "aten::cumprod_", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"input_dtype": input_dtype})
 
 
