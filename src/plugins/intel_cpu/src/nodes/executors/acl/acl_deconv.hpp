@@ -18,6 +18,11 @@ struct ACLDeconvTensorInfo {
     arm_compute::TensorInfo biasTensorInfo;
     arm_compute::TensorInfo dstTensorInfo;
     arm_compute::PadStrideInfo deconv_info;
+    // if set, ACL writes into a scratch tensor of aclDstDims, which starts at (offsetH, offsetW) of the real output
+    bool useScratch;
+    VectorDims aclDstDims;
+    ptrdiff_t offsetH;
+    ptrdiff_t offsetW;
 };
 
 ACLDeconvTensorInfo getACLDeconvTensorInfo(const DeconvAttrs& deconvAttrs,
@@ -40,8 +45,15 @@ public:
     }
 
 private:
+    void copyFromScratch(const std::vector<MemoryCPtr>& src, const MemoryPtr& dst) const;
+
     DeconvAttrs deconvAttrs;
     impl_desc_type implType = impl_desc_type::gemm_acl;
+
+    std::vector<uint8_t> scratch;
+    VectorDims scratchDims;
+    ptrdiff_t offsetH = 0;
+    ptrdiff_t offsetW = 0;
 
     arm_compute::Tensor srcTensor;
     arm_compute::Tensor weiTensor;
