@@ -24,11 +24,9 @@ struct VMExecutionContext {
     ~VMExecutionContext();
 
     npu_vm_runtime_execution_context_handle_t ensure(npu_vm_runtime_handle_t vmRuntime,
-                                                     ze_context_handle_t ctx,
-                                                     ze_device_handle_t device,
-                                                     ze_command_queue_handle_t commandQueue,
-                                                     ze_graph_dditable_ext_t* graphDdiTableExt,
-                                                     ze_command_queue_npu_dditable_ext_t* queueDdiTableExt);
+                                                     const std::shared_ptr<IContext>& context,
+                                                     const std::shared_ptr<IDevice>& device,
+                                                     const std::shared_ptr<CommandQueue>& commandQueue);
     npu_vm_runtime_execution_context_handle_t handle() const {
         return _handle;
     }
@@ -139,14 +137,11 @@ public:
 private:
     void execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
                             DynamicArguments& args,
-                            ze_command_queue_handle_t commandQueue,
+                            const std::shared_ptr<CommandQueue>& commandQueue,
                             const npu_vm_runtime_config_desc_t* pConfig);
     const npu_vm_runtime_config_desc_t* update_runtime_config(const CommandQueueDesc& previousCommandQueueDesc,
                                                               const CommandQueueDesc& currentCommandQueueDesc);
 
-    // Shared queues the VM runtime may still hold a fence on: a successful Execute2 rebinds to the passed queue, a
-    // failed one may fail before or after rebinding. Declared before _executionContext so these outlive it.
-    std::vector<std::shared_ptr<CommandQueue>> _vm_referenced_command_queues;
     // VM execution context owned by this pipeline; shared between shape prediction and execution.
     VMExecutionContext _executionContext;
     npu_vm_runtime_version_t _apiVersion = NPU_VM_RUNTIME_VERSION_2_0;

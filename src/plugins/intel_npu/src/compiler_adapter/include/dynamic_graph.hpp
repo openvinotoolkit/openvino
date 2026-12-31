@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <ze_graph_ext.h>
-
 #include <atomic>
 #include <mutex>
 
@@ -18,6 +16,15 @@
 #include "openvino/runtime/so_ptr.hpp"
 
 namespace intel_npu {
+namespace vm {
+struct IODescriptor;
+}
+
+IODescriptor convertVMIODescriptor(uint32_t indexUsedByDriver,
+                                   bool isInput,
+                                   const vm::IODescriptor& vmDesc,
+                                   const Logger& logger);
+
 class DynamicGraph final : public IGraph {
 public:
     DynamicGraph(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
