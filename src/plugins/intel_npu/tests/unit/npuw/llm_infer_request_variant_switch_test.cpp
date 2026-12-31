@@ -47,7 +47,8 @@ struct LLMVariantSwitchTestAccess {
         return compiled->m_kvcache_desc.max_generation_token_len;
     }
 
-    static void set_num_stored_tokens(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled, uint32_t num_tokens) {
+    static void set_num_stored_tokens(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
+                                      uint32_t num_tokens) {
         compiled->m_kvcache_desc.num_stored_tokens = num_tokens;
     }
 
@@ -239,7 +240,7 @@ struct LLMVariantSwitchTestAccess {
         s::write(os, compiled->m_is_block_kv_cache);
         s::write(os, compiled->m_is_encoder_embedding);
         s::write(os, compiled->m_swa_window_size);
-        s::write(os, compiled->m_longrope_tables);
+        s::write(os, compiled->m_rope);
         s::write(os, compiled->m_cfg);
         s::write(os, forged_kvcache_sizes);
         s::write(os, forged_variant_count);

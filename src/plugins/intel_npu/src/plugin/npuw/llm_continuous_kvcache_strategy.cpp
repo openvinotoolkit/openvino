@@ -164,16 +164,16 @@ void LLMContinuousKVCacheStrategy::on_generate_step_done(uint32_t input_tokens_l
 void LLMContinuousKVCacheStrategy::rerotate_longrope_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                                           const PortsMap& in_ports,
                                                           uint32_t num_cached_tokens,
-                                                          bool to_long) {
+                                                          rope::RopeMode mode) {
     const auto& compiled = m_req.m_npuw_llm_compiled_model;
     ov::npuw::longrope::rerotate_cached_keys(request,
                                              in_ports,
                                              m_req.m_kvcache_past_names,
-                                             compiled->m_longrope_tables,
+                                             compiled->m_rope.longrope(),
                                              compiled->m_kvcache_desc.dim,
                                              num_cached_tokens,
                                              m_req.m_first_position_id,
-                                             to_long);
+                                             mode);
 }
 
 namespace {

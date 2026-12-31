@@ -496,7 +496,7 @@ void LLMBlockKVCacheStrategy::on_generate_step_done(uint32_t input_tokens_len) {
 void LLMBlockKVCacheStrategy::rerotate_longrope_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                                      const PortsMap& /*in_ports*/,
                                                      uint32_t num_cached_tokens,
-                                                     bool to_long) {
+                                                     rope::RopeMode mode) {
     OPENVINO_ASSERT(!m_kv_cache_block_managers.empty() && m_block_size > 0u,
                     "NPUW: the LongRoPE mode changed but the block KV cache is not initialized.");
 
@@ -535,11 +535,11 @@ void LLMBlockKVCacheStrategy::rerotate_longrope_keys(const std::shared_ptr<ov::I
 
     const auto& compiled = m_req.m_npuw_llm_compiled_model;
     ov::npuw::longrope::rerotate_cached_key_blocks(blocks,
-                                                   compiled->m_longrope_tables,
+                                                   compiled->m_rope.longrope(),
                                                    compiled->m_kvcache_desc.dim,
                                                    num_cached_tokens,
                                                    m_req.m_first_position_id,
-                                                   to_long);
+                                                   mode);
     refresh_key_tail_bindings(request);
 }
 

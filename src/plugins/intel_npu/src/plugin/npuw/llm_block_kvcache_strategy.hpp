@@ -134,7 +134,7 @@ public:
     void rerotate_longrope_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                 const PortsMap& in_ports,
                                 uint32_t num_cached_tokens,
-                                bool to_long) override;
+                                rope::RopeMode mode) override;
 
     // Continuous prefill. Blocks need no KV movement, so the plan validates that the
     // retained prefix is fully covered by allocated blocks and the apply truncates the

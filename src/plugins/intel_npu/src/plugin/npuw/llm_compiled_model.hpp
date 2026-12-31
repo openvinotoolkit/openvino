@@ -165,12 +165,7 @@ protected:
     uint64_t m_prefix_caching_max_num_blocks = 0;
     uint64_t m_longrope_context_limit = 0;
 
-    // Host-side LongRoPE cos/sin coefficient tables used to fill the npuw_lr_cos/
-    // npuw_lr_sin model inputs at runtime (see LongRopeCosSin, pre_compute.hpp) -
-    // only valid (is_valid() == true) when the model matched LongRopePatternPhi_v5.
-    // Sized to the longest LUT in the model; prefill and the smaller generate
-    // variants take its leading rows. Part of the exported blob (see serialize()).
-    ov::npuw::patterns::pre_compute::LongRopeCosSin m_longrope_tables;
+    ov::npuw::rope::ModelRope m_rope;
 
     // Continuous prefill is on whenever this compiled model can serve it, unless
     // NPUW_LLM_ENABLE_CONTINUOUS_PREFILL is set to NO. Resolved once after compilation

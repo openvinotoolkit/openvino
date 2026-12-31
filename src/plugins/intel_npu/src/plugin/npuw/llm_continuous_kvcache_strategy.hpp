@@ -42,7 +42,7 @@ public:
     void rerotate_longrope_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                 const PortsMap& in_ports,
                                 uint32_t num_cached_tokens,
-                                bool to_long) override;
+                                rope::RopeMode mode) override;
 
     // Continuous prefill. Repack the preserved KV prefix [0, keep) into the prefill
     // model's past KV layout so the chunked prefill can resume from `keep`.
