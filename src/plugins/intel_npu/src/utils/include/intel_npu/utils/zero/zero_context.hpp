@@ -56,13 +56,21 @@ public:
     uint64_t getAllocMemSize() const override;
 
     /**
-     * @brief The biggest allocation the driver accepts on this context.
+     * @brief The total DDR memory budget for this context, as reported by the driver. For drivers whose
+     * graph_extension does not report a real aggregate value, this falls back to a hardcoded 2GB figure that is
+     * actually a single-allocation limit, not an aggregate budget; check isTotalMemSizeAggregateBudget() before
+     * using this value to gate an aggregate allocation.
      */
     uint64_t getTotalMemSize() const override;
 
     void setOptions(const uint32_t options) override;
     void clearOptions(const uint32_t options) override;
-
+    /**
+     * @brief Whether getTotalMemSize() reflects a real aggregate memory budget for this context (reported by
+     * drivers with graph_extension >= 1.9, or == 1.8 on Windows), as opposed to the hardcoded legacy fallback used
+     * for older drivers, which is only meaningful as a single-allocation limit.
+     */
+    bool isTotalMemSizeAggregateBudget() const;
     /**
      * @brief Clears the memory pool and destroys the level zero context. Does nothing if it is already destroyed.
      */
@@ -71,12 +79,20 @@ public:
 private:
     void setProperties();
     void destroyLocked();
+    // Populates _cached_total_mem_size and _cached_is_total_mem_size_aggregate_budget on the first call; later calls
+    // are no-ops. Both values depend only on the driver's graph_extension version and a single driver query, neither
+    // of which change for the lifetime of a context.
+    void cacheTotalMemSize() const;
 
     std::shared_ptr<IDriver> _driver;
     std::shared_ptr<ze_context_npu_dditable_ext_curr_t> _context_ext_table;
 
     std::atomic<ze_context_handle_t> _context{nullptr};
     uint32_t _context_options = 0;
+
+    mutable std::once_flag _total_mem_size_once;
+    mutable uint64_t _cached_total_mem_size = 0;
+    mutable bool _cached_is_total_mem_size_aggregate_budget = false;
 
     // Per-context global registry for ZeroMem tracking.
     // The pool object lives in the context, while all create/import/look-up operations

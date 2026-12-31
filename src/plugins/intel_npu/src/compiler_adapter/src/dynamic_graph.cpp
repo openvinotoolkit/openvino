@@ -234,6 +234,10 @@ void DynamicGraph::set_model_priority(const ov::hint::Priority modelPriority) {
     if (_commandQueue) {
         if (_zeroInitStruct->isCommandQueueSetPrioritySupported()) {
             _commandQueue->setPriority(zeModelPriority);
+            // Keep the descriptor in sync even though the already-created queue was updated directly: callers
+            // (e.g. DynamicPipeline::update_runtime_config()) diff against get_command_queue_desc() to detect and
+            // redeliver priority changes to a VM execution context/queue created before this change was applied.
+            _commandQueueDesc.setPriority(zeModelPriority);
             return;
         }
 

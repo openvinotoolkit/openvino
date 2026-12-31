@@ -4,10 +4,32 @@
 
 #include "intel_npu/utils/zero/zero_mem.hpp"
 
+#include <limits>
+
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
+
+namespace {
+// Rounds "bytes" up to the next multiple of "alignment". Must run before the driver-limit check below: computing
+// (bytes + alignment - 1) can overflow for a request close to SIZE_MAX, silently wrapping to a small value that
+// would then pass that check and reach the driver as the wrapped size instead of being rejected.
+size_t round_up_to_alignment(const size_t bytes, const size_t alignment) {
+    if (bytes == 0) {
+        return alignment;
+    }
+
+    OPENVINO_ASSERT(bytes <= std::numeric_limits<size_t>::max() - (alignment - 1),
+                    "Cannot allocate ",
+                    bytes,
+                    " bytes: rounding up to the ",
+                    alignment,
+                    "-byte alignment overflows");
+
+    return (bytes + alignment - 1) & ~(alignment - 1);
+}
+}  // namespace
 
 namespace intel_npu {
 
@@ -18,7 +40,7 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                  const AllocationInfo& info)
     : _init_structs(init_structs),
       _logger("ZeHostMem", Logger::global().level()),
-      _size(bytes == 0 ? alignment : (bytes + alignment - 1) & ~(alignment - 1)),
+      _size(round_up_to_alignment(bytes, alignment)),
       _purpose(info.purpose),
       _name(info.name),
       _alloc_type("host") {
@@ -28,8 +50,22 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     }
 
     ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, zero_memory_flag};
-    THROW_ON_FAIL_FOR_LEVELZERO("zeMemAllocHost",
-                                zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr));
+    const ze_result_t result = zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr);
+    if (ZE_RESULT_SUCCESS != result) {
+        OPENVINO_THROW("L0 zeMemAllocHost result: ",
+                       ze_result_to_string(result),
+                       ", code 0x",
+                       std::hex,
+                       uint64_t(result),
+                       std::dec,
+                       " - ",
+                       ze_result_to_description(result),
+                       ". Requested allocation size: ",
+                       _size,
+                       " bytes, alignment: ",
+                       alignment,
+                       " bytes");
+    }
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");
