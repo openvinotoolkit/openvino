@@ -25,8 +25,6 @@ void mvn(const T* arg,
          const bool normalize_variance,
          const AxisSet& reduction_axes,
          const double eps) {
-    // An empty input gives an empty output, so there is nothing to normalize. Returning early also
-    // keeps the reduced-shape buffers below from being written past their (zero) size.
     if (shape_size(in_shape) == 0) {
         return;
     }
@@ -60,8 +58,6 @@ void mvn_6(const T* arg,
            bool normalize_variance,
            double eps,
            op::MVNEpsMode eps_mode) {
-    // An empty input gives an empty output, so there is nothing to normalize. Returning early also
-    // keeps the reduced-shape buffers below from being written past their (zero) size.
     if (shape_size(in_shape) == 0) {
         return;
     }
