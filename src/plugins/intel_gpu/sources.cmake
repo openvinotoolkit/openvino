@@ -187,6 +187,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/dynamic_same_padding_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/einsum_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/expand_broadcast_reshape_sdpa_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fold_stray_u1_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/sdpa_boolean_mask_to_additive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_convert_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_horizontal_fusion.cpp
@@ -218,6 +219,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/l2_norm_to_rms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/lora_horizontal_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/lora_subgraph_horizontal_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/mark_low_bit_gather_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/mark_uniform_scatter_indices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/normalize_l2_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/optimize_subsequent_reshapes.cpp

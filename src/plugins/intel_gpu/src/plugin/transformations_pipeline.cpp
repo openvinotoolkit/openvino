@@ -40,6 +40,7 @@
 #include "low_precision/prelu.hpp"
 #include "low_precision/transpose.hpp"
 #include "low_precision/variadic_split.hpp"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -139,6 +140,8 @@
 #include "plugin/transformations/kv_cache_fusion.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
+#include "plugin/transformations/fold_stray_u1_weights.hpp"
+#include "plugin/transformations/mark_low_bit_gather_matmul.hpp"
 #include "plugin/transformations/mark_uniform_scatter_indices.hpp"
 #include "plugin/transformations/stateless_kv_fusion.hpp"
 #include "plugin/transformations/swoosh_fusion.hpp"
@@ -265,6 +268,10 @@
 #include "transformations/resolve_names_collisions.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
+#include "openvino/core/rt_info.hpp"
+#include "transformations/rt_info/decompression.hpp"
+#include "transformations/rt_info/dequantization_node.hpp"
+#include "transformations/rt_info/disable_constant_folding.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -1096,8 +1103,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
+    // u1: binary MoE experts (GatherMatmul u1 kernel); other u1 weights fold to f16 (FoldStrayU1Weights)
     const ov::element::TypeVector supported_woq_types =
-        {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
+        {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2, ov::element::u1};
+
     bool enableInt8;
     bool unroll_loop = config.get_enable_loop_unrolling();
     auto is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
@@ -1202,7 +1211,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::pass::MarkDequantization>(
-            std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
+            std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2, ov::element::u1},
             !device_info.supports_immad);
         if (config.get_use_onednn() && m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe3p) {
             manager.register_pass<ov::pass::MarkDequantization>(
@@ -1218,7 +1227,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
             // The weight types the fused MoE primitive takes
-            const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
+            const auto& grouped_compressed_weights_types = ocl::get_moe_compressed_weight_types();
+            // Only GatherMatmul supports the base-3 ternary and binary kernels.
+            auto supported_compressed_weights_types = grouped_compressed_weights_types;
+            supported_compressed_weights_types.insert(supported_compressed_weights_types.end(), {ov::element::u2, ov::element::u1});
 
             // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights. Keep the original decompression
             // for other scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
@@ -1228,7 +1240,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return !op->has_offsets() || op->get_input_size() <= zp_idx || ov::shape_size(op->get_input_shape(zp_idx)) > 1 ||
                        op->get_input_element_type(1) == ov::element::u3;
             };
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(supported_compressed_weights_types,
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(grouped_compressed_weights_types,
                                                                                            supports_grouped_compression,
                                                                                            ov::element::TypeVector{ov::element::u3});
 
@@ -1243,7 +1255,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
             // Keep other scalar zero points on the decompressed GatherMatmul path.
             // oneDNN has no u3 zero points, so the pass converts them to u8.
-            auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+            const bool convert_to_f16 = infer_precision == ov::element::f16;
+            auto supports_gather_compression = [convert_to_f16](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+                const auto wt = op->get_input_element_type(1);
+                if (wt == ov::element::u2 || wt == ov::element::u1) {
+                    return MarkLowBitGatherMatmul::supports(*op, convert_to_f16);
+                }
                 const auto zp = op->input_value(5);
                 return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
             };
@@ -1268,6 +1285,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             const auto moe_symbolic = manager.register_pass<ov::pass::SymbolicOptimizations>(false, manager.get_pass_config());
             moe_symbolic->get_manager()->register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
             manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
+            manager.register_pass<MarkLowBitGatherMatmul>(convert_to_f16);
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {
@@ -2033,6 +2051,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (enableInt8 && infer_precision == ov::element::f16) {
             manager.register_pass<RemoveFakeQuantizeBeforeDepthwiseConv>();
         }
+
+        // u1 constants that did not become binary GatherMatmul weights fold to f16 as before
+        manager.register_pass<FoldStrayU1Weights>();
 
         manager.run_passes(func);
     }
