@@ -425,7 +425,7 @@ bool is_unsafe_avx2_conv(const std::shared_ptr<const ov::Node>& node) {
         return false;
     }
 
-    // Verified in pinned oneDNN (4389bf0b96): compute_ker_dw uses vpmaddwd with 32-bit
+    // Verified in pinned oneDNN (7b58b19438): compute_ker_dw uses vpmaddwd with 32-bit
     // accumulation for 1D/2D/3D depthwise convolutions (no vpmaddubsw saturation hazard).
     if (is_safe_depthwise_group_conv(node)) {
         return false;

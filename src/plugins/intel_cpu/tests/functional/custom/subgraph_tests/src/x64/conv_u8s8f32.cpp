@@ -228,6 +228,13 @@ const auto safeParams = []() {
 const auto fp32Params = []() {
     return filterCPUInfo({CPUSpecificParams{{}, {}, {"jit_avx2"}, "jit_avx2.*_FP32"}});
 }();
+
+const auto groupedUnsafeParams = []() {
+    const bool has_avx2_vnni = is_avx2_vnni_supported();
+    // Planar FP32 GroupConvolution may dispatch jit_gemm_f32 (see smoke_GroupConv_2D_Gemm_FP32).
+    const char* expectedType = has_avx2_vnni ? "jit_avx2.*_I8" : "(jit_avx2.*_FP32|jit_gemm_f32)";
+    return filterCPUInfo({CPUSpecificParams{{}, {}, {"jit_avx2"}, expectedType}});
+}();
 }  // namespace
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAVX2PositiveSaturation,
@@ -290,19 +297,19 @@ public:
         targetDevice = ov::test::utils::DEVICE_CPU;
         std::tie(inFmts, outFmts, priority, selectedType) = this->GetParam();
         const ov::element::Type netPrecision = ov::element::f32;
-        ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(netPrecision, ov::Shape{1, 4, 4, 4})};
+        ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(netPrecision, ov::Shape{1, 16, 4, 4})};
         auto fq_input =
             ov::test::utils::make_fake_quantize(params[0], netPrecision, 256, {}, {0.0f}, {2.55f}, {0.0f}, {2.55f});
-        // Non-depthwise grouped: [groups=2, c_out=2, c_in=2, kh=1, kw=1]
+        // Non-depthwise grouped: [groups=2, c_out=8, c_in=8, kh=3, kw=3]
         auto weights =
-            ov::op::v0::Constant::create(netPrecision, ov::Shape{2, 2, 2, 1, 1}, std::vector<float>(8, 1.27f));
+            ov::op::v0::Constant::create(netPrecision, ov::Shape{2, 8, 8, 3, 3}, std::vector<float>(1152, 1.27f));
         auto fq_weights =
             ov::test::utils::make_fake_quantize(weights, netPrecision, 256, {}, {-1.28f}, {1.27f}, {-1.28f}, {1.27f});
         auto gconv = std::make_shared<ov::op::v1::GroupConvolution>(fq_input,
                                                                     fq_weights,
                                                                     Strides{1, 1},
-                                                                    CoordinateDiff{0, 0},
-                                                                    CoordinateDiff{0, 0},
+                                                                    CoordinateDiff{1, 1},
+                                                                    CoordinateDiff{1, 1},
                                                                     Strides{1, 1});
         function = create_ov_model(netPrecision, params, gconv, "GroupConvAVX2NonDepthwise");
     }
@@ -366,7 +373,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAVX2DepthwiseFullRange,
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAVX2GroupedNonDepthwise,
                          ConvU8I8AVX2GroupedNonDepthwise,
-                         ::testing::ValuesIn(unsafeParams),
+                         ::testing::ValuesIn(groupedUnsafeParams),
                          ConvU8I8AVX2GroupedNonDepthwise::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAVX2MismatchedFQOutputRanges,

@@ -1191,13 +1191,6 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
         },
         ConvolutionTransformation,
         GroupConvolutionTransformation);
-    CPU_SET_CALLBACK_X86(
-        lptManager,
-        [](const_node_ptr& node) -> bool {
-            return is_unsafe_avx2_conv(node);
-        },
-        ConvolutionTransformation,
-        GroupConvolutionTransformation);
     CPU_SET_CALLBACK_COMMON(
         lptManager,
         [](const_node_ptr& node) -> bool {
