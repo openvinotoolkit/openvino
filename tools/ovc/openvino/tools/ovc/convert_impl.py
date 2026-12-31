@@ -366,13 +366,15 @@ def normalize_inputs(argv: argparse.Namespace):
         # Unnamed inputs case
         shape_list = []
         data_type_list = []
+        has_shapes = any(inp.shape is not None for inp in inputs)
+        has_types = any(inp.type is not None for inp in inputs)
         for inp in inputs:
-            if inp.shape is not None:
-                # Wrap shape to PartialShape for uniformity of stored values
-                shape_list.append(PartialShape(inp.shape))
-            if inp.type is not None:
-                # Convert type to ov.Type for uniformity of stored values
-                data_type_list.append(to_ov_type(inp.type))
+            if has_shapes:
+                # Preserve positional alignment with None when shape is omitted for an input
+                shape_list.append(PartialShape(inp.shape) if inp.shape is not None else None)
+            if has_types:
+                # Preserve positional alignment with None when type is omitted for an input
+                data_type_list.append(to_ov_type(inp.type) if inp.type is not None else None)
         argv.placeholder_shapes = shape_list if shape_list else None
         argv.placeholder_data_types = data_type_list if data_type_list else {}
     if hasattr(argv, "framework") and argv.framework == "pytorch" and getattr(argv, "example_input", None) is not None:
