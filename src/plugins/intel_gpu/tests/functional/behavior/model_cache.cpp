@@ -21,6 +21,7 @@
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "common_test_utils/test_common.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/matmul.hpp"
@@ -369,6 +370,56 @@ TEST_P(CheckWeightlessCacheAccuracy, ConvWithPaddedWeightsReorder) {
     model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{param});
     model->set_friendly_name("ConvWithPaddedWeightsReorder");
     OV_ASSERT_NO_THROW(run());
+}
+
+TEST(smoke_GPUModelCache, ConvolutionWithRuntimeWeights) {
+    // A parameter keeps the weights reorder in the compiled graph instead of folding it into a constant.
+    const ov::Shape input_shape{1, 32, 1, 94};
+    const ov::Shape weights_shape{1024, 32, 1, 1};
+    const ov::Shape bias_shape{1, 1024, 1, 1};
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    auto weights = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, weights_shape);
+    auto bias = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, bias_shape);
+    auto conv = std::make_shared<ov::op::v1::Convolution>(input,
+                                                          weights,
+                                                          ov::Strides{1, 1},
+                                                          ov::CoordinateDiff{0, 0},
+                                                          ov::CoordinateDiff{0, 0},
+                                                          ov::Strides{1, 1});
+    auto add = std::make_shared<ov::op::v1::Add>(conv, bias);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input, weights, bias});
+    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32)};
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        ov::Core core;
+        auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, config);
+        compiled.export_model(blob);
+    }
+
+    ov::Core core;
+    blob.seekg(0);
+    auto imported = core.import_model(blob, ov::test::utils::DEVICE_GPU, config);
+    auto request = imported.create_infer_request();
+    auto x = request.get_input_tensor(0);
+    auto w = request.get_input_tensor(1);
+    auto b = request.get_input_tensor(2);
+    // One nonzero tap per output channel gives an exact reference without a second backend.
+    for (size_t i = 0; i < x.get_size(); ++i)
+        x.data<float>()[i] = static_cast<float>(i % 251);
+    std::fill_n(w.data<float>(), w.get_size(), 0.f);
+    for (size_t oc = 0; oc < weights_shape[0]; ++oc) {
+        w.data<float>()[oc * weights_shape[1] + oc % weights_shape[1]] = 1.f;
+        b.data<float>()[oc] = static_cast<float>(oc % 17);
+    }
+    request.infer();
+    auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (ov::Shape{1, 1024, 1, 94}));
+    const auto* values = output.data<float>();
+    for (size_t i = 0; i < output.get_size(); ++i) {
+        const auto oc = i / input_shape.back();
+        const auto expected = static_cast<float>((i % x.get_size()) % 251 + oc % 17);
+        ASSERT_EQ(values[i], expected) << i;
+    }
 }
 
 class CheckWeightlessCacheAccuracyLowPrecision : public CheckWeightlessCacheAccuracy {};
