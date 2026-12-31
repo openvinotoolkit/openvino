@@ -14,9 +14,7 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28 AND NOT DEFINED CMAKE_CXX_SCAN_FOR_M
     set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 endif()
 
-# CVS-190125: raise the GNU floor (currently 10) once OpenVINO drops the OSes that
-# ship it (e.g. RHEL 8).
-set(_ov_cxx20_floor_GNU 10)
+set(_ov_cxx20_floor_GNU 11)
 set(_ov_cxx20_floor_Clang 14)
 set(_ov_cxx20_floor_AppleClang 13)
 set(_ov_cxx20_floor_MSVC 19.28)
@@ -52,14 +50,14 @@ if(NOT _ov_cxx20_error)
         int f(std::span<const T> s) { return std::countl_zero(static_cast<unsigned>(s.size())); }
         int main() {
             const int a[1] = {0};
-            return f<int>(a) > 100;
+            return f<int>(a) > 100 || std::bit_cast<unsigned>(1.0f) == 0u;
         }"
-        OV_CXX20_LIBRARY_AVAILABLE)
+        OV_CXX20_LIBRARY_BIT_CAST_AVAILABLE)
 
-    if(NOT OV_CXX20_LIBRARY_AVAILABLE)
+    if(NOT OV_CXX20_LIBRARY_BIT_CAST_AVAILABLE)
         string(CONCAT _ov_cxx20_error
             "The C++ standard library of ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} "
-            "lacks <bit>/<concepts>/<span> required for C++20")
+            "lacks <bit> (std::bit_cast)/<concepts>/<span> required for C++20")
     endif()
 endif()
 

@@ -16,7 +16,6 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "precision_support.h"
-#include "utils/cpp/bit_cast.hpp"
 
 namespace ov::intel_cpu {
 
