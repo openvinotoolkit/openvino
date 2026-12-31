@@ -3,9 +3,15 @@
 //
 
 #pragma once
-#include "primitive.hpp"
+
+#include <cstddef>
+#include <map>
 #include <vector>
+
 #include "intel_gpu/graph/serialization/activation_serializer.hpp"
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "primitive.hpp"
 
 namespace cldnn {
 

@@ -5,10 +5,27 @@
 #include "selective_ssm.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <memory>
 
+#include "common_utils/jitter.hpp"
+#include "common_utils/kernel_generator_base.hpp"
+#include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/bind.hpp"
 #include "intel_gpu/primitives/selective_ssm.hpp"
+#include "intel_gpu/runtime/device_info.hpp"
+#include "intel_gpu/runtime/engine.hpp"
+#include "intel_gpu/runtime/kernel_args.hpp"
+#include "ocl_v2/selective_ssm_jit_utils.hpp"
+#include "openvino/core/dimension.hpp"
+#include "openvino/core/except.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/type.hpp"
+#include "primitive_inst.h"
 #include "primitive_ocl_base.hpp"
+#include "primitive_type.h"
 #include "selective_ssm_utils.hpp"
 #include "utils/kernel_generator.hpp"
 

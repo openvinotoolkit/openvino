@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernel_selector.h"
+#include "kernel_selector_common.h"
 
 namespace kernel_selector {
 class non_max_suppression_kernel_selector : public kernel_selector_base {

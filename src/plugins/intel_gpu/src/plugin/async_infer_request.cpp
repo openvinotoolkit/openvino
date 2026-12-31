@@ -3,8 +3,11 @@
 //
 
 #include "intel_gpu/plugin/async_infer_request.hpp"
-#include "intel_gpu/runtime/itt.hpp"
+
 #include <memory>
+
+#include "intel_gpu/runtime/itt.hpp"
+#include "openvino/itt.hpp"
 
 namespace ov::intel_gpu {
 

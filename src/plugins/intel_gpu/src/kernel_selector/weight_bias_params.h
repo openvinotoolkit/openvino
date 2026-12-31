@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string>
+
+#include "common_types.h"
 #include "kernel_selector_params.h"
 
 namespace kernel_selector {

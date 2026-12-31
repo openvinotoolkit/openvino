@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "fully_connected_kernel_bf_io_ref.h"
+
+#include <cstddef>
+#include <string>
 #include <vector>
 
-#include "fully_connected_kernel_bf_io_ref.h"
+#include "common_tools.h"
+#include "fully_connected/fully_connected_kernel_base.h"
+#include "fully_connected/fully_connected_params.h"
+#include "jitter.h"
+#include "kernel_selector_params.h"
+#include "tensor_type.h"
 
 namespace kernel_selector {
 ParamsKey FullyConnected_bf_io_ref::GetSupportedKey() const {

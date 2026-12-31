@@ -4,19 +4,19 @@
 
 #include "auto_tuner.h"
 
-#include <iostream>
-#include <sstream>
+#include <cstddef>
 #include <fstream>
-#include <iomanip>
-#include <string>
 #include <memory>
-#include <utility>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 
-#include "rapidjson/istreamwrapper.h"
-#include "rapidjson/stringbuffer.h"
-#include "rapidjson/prettywriter.h"
+#include "kernel_selector_common.h"
+#include "rapidjson/allocators.h"
 #include "rapidjson/document.h"
+#include "rapidjson/encodings.h"
+#include "rapidjson/rapidjson.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -25,14 +25,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
-#include <setupapi.h>
-#include <devguid.h>
-#include <cstring>
+#include <libloaderapi.h>
+#include <minwindef.h>
 #else
-#include <unistd.h>
-#include <climits>
-#include <dlfcn.h>
+#    include <dlfcn.h>
+#    include <unistd.h>
+
+#    include <climits>
 #endif
 
 namespace kernel_selector {

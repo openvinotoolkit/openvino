@@ -3,8 +3,14 @@
 //
 
 #include "reorg_yolo_kernel_ref.h"
-#include "kernel_selector_utils.h"
+
+#include <cassert>
+#include <memory>
 #include <vector>
+
+#include "common_tools.h"
+#include "kernel_selector_utils.h"
+#include "tensor_type.h"
 
 namespace kernel_selector {
 namespace {

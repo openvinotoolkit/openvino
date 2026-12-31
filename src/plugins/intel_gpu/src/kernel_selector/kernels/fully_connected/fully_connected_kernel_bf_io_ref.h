@@ -6,7 +6,9 @@
 
 #include <vector>
 
+#include "common_types.h"
 #include "fully_connected_kernel_base.h"
+#include "kernel_selector_common.h"
 
 namespace kernel_selector {
 

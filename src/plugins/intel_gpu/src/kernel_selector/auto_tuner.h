@@ -4,14 +4,12 @@
 
 #pragma once
 
-#include <atomic>
-#include <mutex>
-#include <map>
-#include <string>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <tuple>
 
-#include "kernel_selector_common.h"
 #include "kernel_selector_params.h"
 
 namespace kernel_selector {
@@ -43,6 +41,7 @@ private:
     Entry LoadKernel_v2(const Params& params, uint32_t computeUnitsCount);
 
     class Impl;
+
     std::shared_ptr<Impl> impl;
 
     static constexpr const char* version1Marker = "version_1";

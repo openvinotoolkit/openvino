@@ -4,7 +4,8 @@
 
 #include "intel_gpu/runtime/stream.hpp"
 
-#include <stdexcept>
+#include "intel_gpu/runtime/event.hpp"
+#include "intel_gpu/runtime/execution_config.hpp"
 
 namespace cldnn {
 
