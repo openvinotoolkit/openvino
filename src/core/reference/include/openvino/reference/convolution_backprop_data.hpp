@@ -174,13 +174,7 @@ void convolution_backprop_impl(const T* in,
     }
 
     for (size_t i = 0; i < input_shape.size() - 2; ++i) {
-        if (input_shape[i + 2] > 1 || filters_shape[i + 2] > 1) {
-            params.pads_begin[i] = filters_shape[i + 2] - params.pads_begin[i] - 1;
-            params.pads_end[i] = filters_shape[i + 2] - params.pads_end[i] - 1;
-        } else {
-            params.pads_begin[i] = 0;
-            params.pads_end[i] = 0;
-        }
+        params.pads_begin[i] = filters_shape[i + 2] - params.pads_begin[i] - 1;
     }
 
     // convert output shape to 2D, contains only dimensions
@@ -192,19 +186,13 @@ void convolution_backprop_impl(const T* in,
         out_shape_2d.insert(std::prev(out_shape_2d.end(), out_shape_rank), missing_dims, 1);
     }
 
-    // modify params.pads_end when output_shape was provided in ctor in order to
-    // calculate expected number of output elements
+    // set params.pads_end so that the kernel writes exactly out_shape elements, whether the shape comes from
+    // output_shape or from the pads. Strides are already applied (through 0's extension in input):
+    // out = (in - 1) - filter + pads_begin + pads_end + 2 + output_padding
     for (size_t i = 0; i < out_shape_2d.size(); i++) {
-        if (out_shape_2d[i] > 1) {
-            // expected_dim = (in - 1)* strides + filter - 2*padding + out_padding
-            // strides is already applied (through 0's extension in input)
-            // padding = pads_begin + pads_end, formula below is using
-            // params.pad_begin/params.pads_end:
-            const size_t expected_dim =
-                out_shape_2d[i] - ((input_shape[i + 2] - 1) - filters_shape[i + 2] + params.pads_begin[i] +
-                                   params.pads_end[i] + 2 + params.output_padding[i]);
-            params.pads_end[i] += expected_dim;
-        }
+        params.pads_end[i] = static_cast<ptrdiff_t>(out_shape_2d[i]) - static_cast<ptrdiff_t>(input_shape[i + 2]) +
+                             static_cast<ptrdiff_t>(filters_shape[i + 2]) - params.pads_begin[i] -
+                             params.output_padding[i] - 1;
     }
 
     auto ncores = std::thread::hardware_concurrency() / 2;
