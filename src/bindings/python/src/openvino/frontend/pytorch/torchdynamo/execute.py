@@ -370,7 +370,9 @@ def openvino_execute(
             if _rh.has_pa_inputs(compiled):
                 raise
     if res is None:
-        res = req.infer(ov_inputs, share_inputs=True, share_outputs=True)
+        # The request is cached and reused, so outputs must be copied: with share_outputs=True the next call
+        # would overwrite tensors which were already returned to the user.
+        res = req.infer(ov_inputs, share_inputs=True, share_outputs=False)
 
     results1 = [_ov_result_to_torch(res, out) for out in compiled.outputs]
     if len(results1) == 1:

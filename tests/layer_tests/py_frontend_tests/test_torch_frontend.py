@@ -2445,6 +2445,32 @@ def test_inlined_inputs():
     model()
 
 
+@pytest.mark.precommit
+@pytest.mark.parametrize("aot_autograd", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_torch_compile_keeps_previous_outputs(aot_autograd, dtype):
+    class Model(torch.nn.Module):
+        def forward(self, x, state):
+            return torch.relu(x + state), state * 2 + x
+
+    def run(model):
+        state = torch.zeros(4, dtype=dtype)
+        outputs = []
+        for step in range(3):
+            output, state = model(torch.full((4,), step + 1, dtype=dtype), state)
+            outputs.append(output)
+        return torch.stack(outputs), state
+
+    torch._dynamo.reset()
+    options = {"testing": 1, "no_fallback": True, "aot_autograd": aot_autograd}
+    model = Model().eval()
+    outputs, state = run(orig_compile(model, backend="openvino", options=options))
+    ref_outputs, ref_state = run(model)
+    assert outputs.dtype == dtype
+    assert torch.equal(outputs, ref_outputs)
+    assert torch.equal(state, ref_state)
+
+
 # --- dynamo (torch.export) tests ---
 
 def _torch_version_at_least(version_str):
