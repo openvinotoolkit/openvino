@@ -132,6 +132,17 @@ bool SegmentMax::needShapeInfer() const {
     return false;
 }
 
+bool SegmentMax::neverExecute() const {
+    return getSelectedPrimitiveDescriptor()->hasZeroOutputDimsAtPort(0);
+}
+
+bool SegmentMax::isExecutable() const {
+    // With empty data and num_segments > 0 the output is not empty and must be filled with the empty segment value.
+    // With non-empty inputs the node runs even if the output is empty (num_segments = 0), because executeDynamicImpl()
+    // also stores the values that needShapeInfer() compares with.
+    return !hasEmptyInputTensors() || !isOutputTensorAtPortEmpty(0);
+}
+
 template <class T>
 void SegmentMax::executeImpl() {
     const auto& data_shape = getSrcMemoryAtPort(0)->getStaticDims();
