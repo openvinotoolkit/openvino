@@ -151,6 +151,9 @@ attach_mvn_impl::attach_mvn_impl() {
         std::make_tuple(data_types::f16, format::byxf),
         std::make_tuple(data_types::bf16, format::byxf),
 
+        std::make_tuple(data_types::f32, format::bzyxf),
+        std::make_tuple(data_types::f16, format::bzyxf),
+
         std::make_tuple(data_types::f32, format::bfzyx),
         std::make_tuple(data_types::f16, format::bfzyx),
         std::make_tuple(data_types::bf16, format::bfzyx),
