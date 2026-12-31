@@ -182,6 +182,7 @@ public:
 private:
     void run(program& p) override;
     static void fuse_bias(program& p);
+    static void fold_activations_scales(program& p);
     static void fuse_swiglu(program& p);
     static void fuse_reorders(program& p);
     static void fuse_simple_primitives(program& p);

@@ -18,7 +18,8 @@ SwiGluWithClamp::SwiGluWithClamp(const ov::Output<Node>& data,
                                  float clamp_max,
                                  float swiglu_beta,
                                  float up_add_val,
-                                 const ov::element::Type output_type)
+                                 const ov::element::Type output_type,
+                                 float scale_factor)
     : Op({data}),
       m_axis(axis),
       m_glu_stride(glu_stride),
@@ -28,8 +29,23 @@ SwiGluWithClamp::SwiGluWithClamp(const ov::Output<Node>& data,
       m_clamp_max(clamp_max),
       m_swiglu_beta(swiglu_beta),
       m_up_add_val(up_add_val),
-      m_output_type(output_type) {
+      m_output_type(output_type),
+      m_scale_factor(scale_factor) {
     validate_and_infer_types();
+}
+
+bool SwiGluWithClamp::visit_attributes(ov::AttributeVisitor& visitor) {
+    visitor.on_attribute("axis", m_axis);
+    visitor.on_attribute("glu_stride", m_glu_stride);
+    visitor.on_attribute("glu_type", m_glu_type);
+    visitor.on_attribute("gate_idx", m_gate_idx);
+    visitor.on_attribute("clamp_min", m_clamp_min);
+    visitor.on_attribute("clamp_max", m_clamp_max);
+    visitor.on_attribute("swiglu_beta", m_swiglu_beta);
+    visitor.on_attribute("up_add_val", m_up_add_val);
+    visitor.on_attribute("output_type", m_output_type);
+    visitor.on_attribute("scale_factor", m_scale_factor);
+    return true;
 }
 
 std::vector<ov::PartialShape> shape_infer(const ov::intel_gpu::op::SwiGluWithClamp* op, const std::vector<ov::PartialShape>& input_shapes) {
@@ -76,7 +92,8 @@ std::shared_ptr<ov::Node> SwiGluWithClamp::clone_with_new_inputs(const ov::Outpu
                                              m_clamp_max,
                                              m_swiglu_beta,
                                              m_up_add_val,
-                                             m_output_type);
+                                             m_output_type,
+                                             m_scale_factor);
 }
 
 }  // namespace ov::intel_gpu::op

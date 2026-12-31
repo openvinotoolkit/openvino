@@ -4,9 +4,21 @@
 
 #include "test_utils.h"
 
+#include <cmath>
+#include <limits>
+
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/swiglu.hpp>
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/swish.hpp"
+#include "openvino/op/variadic_split.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "ov_ops/glu.hpp"
 #include "swiglu_inst.h"
 
@@ -272,7 +284,8 @@ static void swiglu_ref_typed(data_types dt, const memory::ptr input, memory::ptr
                              int32_t C, int32_t W_out, int32_t glu_stride, int32_t gate_idx,
                              ov::op::internal::GLU::GluType glu_type,
                              float clamp_min, float clamp_max,
-                             float swish_beta, float up_add_val) {
+                             float swish_beta, float up_add_val,
+                             float scale_factor = -1.0f) {
     cldnn::mem_lock<ov::bfloat16> src_bf16(input, get_test_stream());
     cldnn::mem_lock<ov::float16> src_f16(input, get_test_stream());
     cldnn::mem_lock<float> dst(output, get_test_stream());
@@ -312,6 +325,11 @@ static void swiglu_ref_typed(data_types dt, const memory::ptr input, memory::ptr
                     gate = read(gate_off + glu_stride);
                 }
             }
+            // The scale factor restores the original range before clamp / activation / up_add_val.
+            if (scale_factor > 0.0f) {
+                gate *= scale_factor;
+                up *= scale_factor;
+            }
             if (glu_type == ov::op::internal::GLU::GluType::Swish &&
                 (clamp_min > std::numeric_limits<float>::lowest() || clamp_max < std::numeric_limits<float>::max())) {
                 gate = std::min(clamp_max, gate);
@@ -329,6 +347,9 @@ static void swiglu_ref_typed(data_types dt, const memory::ptr input, memory::ptr
                 break;
             }
             float res = (up + up_add_val) * gate;
+            if (scale_factor > 0.0f) {
+                res /= scale_factor;
+            }
             dst[static_cast<size_t>(c) * W_out + x] = res;
         }
     }
@@ -338,7 +359,7 @@ static void swiglu_ref_typed(data_types dt, const memory::ptr input, memory::ptr
 static void run_swiglu(data_types dt, const std::string& kernel_name, int32_t C, int32_t W_out, int32_t glu_stride,
                        int32_t gate_idx, ov::op::internal::GLU::GluType glu_type,
                        float clamp_min, float clamp_max, float swish_beta, float up_add_val,
-                       bool dynamic = false) {
+                       bool dynamic = false, float scale_factor = -1.0f) {
     auto& engine = get_test_engine();
     // Split mode consumes 2*glu_stride inputs per glu_stride outputs (first half gates, second half
     // values for the classic glu_stride == W_out config); alternating (glu_stride==2) also needs 2*W_out.
@@ -355,14 +376,14 @@ static void run_swiglu(data_types dt, const std::string& kernel_name, int32_t C,
         tests::set_random_values<ov::float16>(input_mem, true, 10, 100);
 
     swiglu_ref_typed(dt, input_mem, output_ref, C, W_out, glu_stride, gate_idx, glu_type,
-                     clamp_min, clamp_max, swish_beta, up_add_val);
+                     clamp_min, clamp_max, swish_beta, up_add_val, scale_factor);
 
     topology topology;
     topology.add(input_layout("input", input_layout_static));
     topology.add(swiglu("swiglu", input_info("input"), -1, glu_stride,
                         glu_type, gate_idx,
                         clamp_min, clamp_max, swish_beta, up_add_val,
-                        cldnn::tensor(1, C, W_out, 1)));
+                        cldnn::tensor(1, C, W_out, 1), scale_factor));
 
     ExecutionConfig config = get_test_default_config(engine);
     if (dynamic)
@@ -465,6 +486,19 @@ TEST_P(swiglu_2dtype_test, ref_clamp_beta_up_add_val) {
                ov::op::internal::GLU::GluType::Swish, -0.7f, 7.0f, 1.2f, 1.0f);
 }
 
+// The GPT-OSS MoE swiglu under activations scaling (plugin/ops/moe.cpp): alternating gate/up, clamp +-alpha, swish beta,
+// up_add_val 1 and a scale factor. The scale factor selects an FP32 accumulator also for f16 data, so the clamp is done
+// on FP32 values with FP32 bounds.
+TEST_P(swiglu_2dtype_test, opt_alternating_clamp_scale_factor) {
+    run_swiglu(GetParam(), "swiglu_gpu_opt", /*C=*/4, /*W_out=*/512, /*glu_stride=*/2, /*gate_idx=*/1,
+               ov::op::internal::GLU::GluType::Swish, -7.0f, 7.0f, 1.702f, 1.0f, /*dynamic=*/false, /*scale_factor=*/4.0f);
+}
+
+TEST_P(swiglu_2dtype_test, ref_alternating_clamp_scale_factor) {
+    run_swiglu(GetParam(), "swiglu_gpu_ref", /*C=*/4, /*W_out=*/512, /*glu_stride=*/2, /*gate_idx=*/1,
+               ov::op::internal::GLU::GluType::Swish, -7.0f, 7.0f, 1.702f, 1.0f, /*dynamic=*/false, /*scale_factor=*/4.0f);
+}
+
 // SwiGLU split mode on the opt kernel, matching the ViT action_expert MLP config
 // input [1,10,8192] -> output [1,10,4096]
 TEST_P(swiglu_2dtype_test, split_swish_large) {
@@ -529,3 +563,152 @@ TEST_P(swiglu_2dtype_test, dynamic) {
             << " gpu=" << gpu_val << " ref=" << ref_val << " diff=" << diff;
     }
 }
+
+// With an activations scale factor s the kernel computes act(s * gate) * up from the scaled-down gate / up values. The
+// restored product act(s * gate) * (s * up) may exceed the FP16 range while the result (divided by s again) does not.
+static void run_swiglu_scale_factor(const std::string& kernel_name) {
+    auto& engine = get_test_engine();
+    const int32_t W_out = 16;
+    const float scale = 4.0f;
+
+    auto in_layout = layout{ov::PartialShape{1, 1, 2 * W_out}, data_types::f16, format::bfyx};
+    auto input_mem = engine.allocate_memory(in_layout);
+    std::vector<ov::float16> input(2 * W_out);
+    std::vector<float> ref(W_out);
+    for (int32_t i = 0; i < W_out; ++i) {
+        input[i] = ov::float16(-8.0f + 2.5f * static_cast<float>(i));                                         // gate, up to 29.5
+        input[W_out + i] = ov::float16((i % 2 ? -1.0f : 1.0f) * (100.0f + 15.0f * static_cast<float>(i)));  // up, |up| up to 325
+        const float gate = scale * static_cast<float>(input[i]);
+        ref[i] = gate / (1.0f + std::exp(-gate)) * static_cast<float>(input[W_out + i]);
+    }
+    set_values(input_mem, input);
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    topology.add(swiglu("swiglu", input_info("input"), -1, W_out, ov::op::internal::GLU::GluType::Swish, 0,
+                        std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0f, 0.0f,
+                        cldnn::tensor(1, 1, W_out, 1), scale));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    ov::intel_gpu::ImplForcingMap forced{
+        {"swiglu", ov::intel_gpu::ImplementationDesc{format::bfyx, kernel_name}},
+    };
+    config.set_property(ov::intel_gpu::force_implementations(forced));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+    auto output = outputs.at("swiglu").get_memory();
+    cldnn::mem_lock<ov::float16> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), ref.size());
+
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float gpu_val = static_cast<float>(output_ptr[i]);
+        ASSERT_TRUE(std::isfinite(gpu_val)) << "i=" << i << " ref=" << ref[i];
+        EXPECT_NEAR(gpu_val, ref[i], std::max(0.05f, std::abs(ref[i]) * 0.01f)) << "i=" << i;
+    }
+}
+
+TEST(swiglu_gpu_test, scale_factor_restored_product_beyond_f16_opt) {
+    run_swiglu_scale_factor("swiglu_gpu_opt");
+}
+
+TEST(swiglu_gpu_test, scale_factor_restored_product_beyond_f16_ref) {
+    run_swiglu_scale_factor("swiglu_gpu_ref");
+}
+
+class swiglu_activations_scaling_gpu_test : public ::testing::TestWithParam<bool> {};
+
+// The MLP of an LLM, MatMul -> VariadicSplit -> Swish(gate) * up -> MatMul, compiled for f16 with an activations scale
+// factor, as granite-4.0 IRs request it in their rt_info. ActivationsScaling leaves a scalar Multiply in front of the
+// Swish, which GLUFusion does not match; ScaledGLUFusion still makes the MLP one swiglu, which restores the scale. The
+// weights and inputs make swish(gate) * up exceed the FP16 range while the scaled-down values fit, so the swiglu kernel
+// must compute the restored product in FP32.
+TEST_P(swiglu_activations_scaling_gpu_test, scaled_gate_is_fused_into_swiglu) {
+    const bool is_dynamic = GetParam();
+    const size_t tokens = 4;
+    const size_t hidden = 16;
+    const size_t intermediate = 16;
+    const float gate_weight = 80.0f;
+    const float up_weight = 100.0f;
+    const float down_weight = 0.125f;
+    const size_t up_shift = 5;
+
+    // gate[n] = 80 * x[n], up[n] = 100 * x[(n + 5) % hidden], out[k] = swish(gate[k]) * up[k] / 8
+    std::vector<float> gate_up_weights(2 * intermediate * hidden, 0.0f);
+    for (size_t n = 0; n < intermediate; ++n) {
+        gate_up_weights[n * hidden + n] = gate_weight;
+        gate_up_weights[(intermediate + n) * hidden + (n + up_shift) % hidden] = up_weight;
+    }
+    std::vector<float> down_weights(hidden * intermediate, 0.0f);
+    for (size_t k = 0; k < hidden; ++k) {
+        down_weights[k * intermediate + k] = down_weight;
+    }
+
+    const auto hidden_dim = static_cast<int64_t>(hidden);
+    const auto in_shape = is_dynamic ? ov::PartialShape{-1, -1, hidden_dim} : ov::PartialShape{1, static_cast<int64_t>(tokens), hidden_dim};
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, in_shape);
+    auto gate_up_w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2 * intermediate, hidden}, gate_up_weights);
+    auto gate_up = std::make_shared<ov::op::v0::MatMul>(x, gate_up_w, false, true);
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(
+        gate_up,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {static_cast<int64_t>(intermediate), static_cast<int64_t>(intermediate)}));
+    auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0));
+    auto glu = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
+    auto down_w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{hidden, intermediate}, down_weights);
+    auto down = std::make_shared<ov::op::v0::MatMul>(glu, down_w, false, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{down}, ov::ParameterVector{x});
+
+    ov::Core core;
+    auto compiled =
+        core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f16), ov::hint::activations_scale_factor(4.0f));
+
+    size_t swiglu_count = 0;
+    std::string layer_types;
+    for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& info = op->get_rt_info();
+        const auto it = info.find(ov::exec_model_info::LAYER_TYPE);
+        if (it == info.end()) {
+            continue;
+        }
+        const auto layer_type = it->second.as<std::string>();
+        layer_types += layer_type + " ";
+        swiglu_count += layer_type == "swiglu" ? 1 : 0;
+    }
+    EXPECT_EQ(swiglu_count, 1u) << "the scaled gate activation was not fused into a swiglu, runtime layer types: " << layer_types;
+
+    ov::Tensor input(ov::element::f32, ov::Shape{1, tokens, hidden});
+    auto* in_ptr = input.data<float>();
+    for (size_t t = 0; t < tokens; ++t) {
+        for (size_t i = 0; i < hidden; ++i) {
+            in_ptr[t * hidden + i] = 0.25f * static_cast<float>(static_cast<int>((t * 5 + i * 7) % 33) - 16);  // [-4, 4]
+        }
+    }
+    auto request = compiled.create_infer_request();
+    request.set_input_tensor(input);
+    request.infer();
+    auto output = request.get_output_tensor(0);
+    ASSERT_EQ(output.get_shape(), (ov::Shape{1, tokens, hidden}));
+    const auto* out_ptr = output.data<const float>();
+
+    double max_abs_product = 0.0;
+    for (size_t t = 0; t < tokens; ++t) {
+        for (size_t k = 0; k < hidden; ++k) {
+            const double gate = gate_weight * static_cast<double>(in_ptr[t * hidden + k]);
+            const double up = up_weight * static_cast<double>(in_ptr[t * hidden + (k + up_shift) % hidden]);
+            const double product = gate / (1.0 + std::exp(-gate)) * up;
+            max_abs_product = std::max(max_abs_product, std::abs(product));
+            const double expected = down_weight * product;
+            const float actual = out_ptr[t * hidden + k];
+            ASSERT_TRUE(std::isfinite(actual)) << "t = " << t << ", k = " << k << ", expected " << expected;
+            EXPECT_NEAR(actual, expected, std::max(0.1, 0.01 * std::abs(expected))) << "t = " << t << ", k = " << k;
+        }
+    }
+    // The test data must take the restored product beyond the FP16 range.
+    EXPECT_GT(max_abs_product, 65504.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, swiglu_activations_scaling_gpu_test, ::testing::Values(false, true), [](const ::testing::TestParamInfo<bool>& info) {
+    return info.param ? "dynamic" : "static";
+});

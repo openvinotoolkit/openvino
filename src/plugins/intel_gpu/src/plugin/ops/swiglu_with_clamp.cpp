@@ -28,7 +28,8 @@ static void CreateGLUClampOp(ProgramBuilder& p, const std::shared_ptr<ov::op::in
                                   op->get_clamp_max(),
                                   op->get_swiglu_beta(),
                                   op->get_up_add_val(),
-                                  cldnn::tensor());
+                                  cldnn::tensor(),
+                                  op->get_scale_factor());
         prim.output_data_types = get_output_data_types(op);
         p.add_primitive(*op, prim);
     } else {
@@ -42,7 +43,8 @@ static void CreateGLUClampOp(ProgramBuilder& p, const std::shared_ptr<ov::op::in
                                   op->get_clamp_max(),
                                   op->get_swiglu_beta(),
                                   op->get_up_add_val(),
-                                  tensor_from_dims(op->get_output_shape(0)));
+                                  tensor_from_dims(op->get_output_shape(0)),
+                                  op->get_scale_factor());
         prim.output_data_types = get_output_data_types(op);
         p.add_primitive(*op, prim);
     }
