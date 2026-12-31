@@ -725,12 +725,12 @@ struct PagedAttentionManager {
     }
 
 
-    cldnn::memory::ptr get_past_lens_memory() {
-        return get_memory_from_vec(past_lens);
+    cldnn::memory::ptr get_past_lens_memory(bool usm_host = false) {
+        return get_memory_from_vec(past_lens, usm_host);
     }
 
-    cldnn::memory::ptr get_subsequence_begins_memory() {
-        return get_memory_from_vec(subsequence_begins);
+    cldnn::memory::ptr get_subsequence_begins_memory(bool usm_host = false) {
+        return get_memory_from_vec(subsequence_begins, usm_host);
     }
 
     cldnn::memory::ptr get_block_indices_memory() {
@@ -944,11 +944,11 @@ struct PagedAttentionManager {
 
 private:
     template <typename T>
-    cldnn::memory::ptr get_memory_from_vec(std::vector<T>& input_data) {
+    cldnn::memory::ptr get_memory_from_vec(std::vector<T>& input_data, bool usm_host = false) {
         auto data_size = input_data.empty() ? 1 : input_data.size();
         auto shape = ov::PartialShape{static_cast<int>(data_size)};
         auto layout = cldnn::layout{shape, ov::element::from<T>(), cldnn::format::bfyx};
-        auto memory = test_engine.allocate_memory(layout);
+        auto memory = usm_host ? test_engine.allocate_memory(layout, cldnn::allocation_type::usm_host) : test_engine.allocate_memory(layout);
 
         if (input_data.empty()) {
             auto shape = ov::PartialShape{0};
@@ -2180,8 +2180,8 @@ public:
         if (p.poison_cache_tail)
             pam.poison_unwritten_cache_slots(result.key_cache_mem, result.value_cache_mem);
 
-        auto past_lens_mem = pam.get_past_lens_memory();
-        auto subsequence_begins_mem = pam.get_subsequence_begins_memory();
+        auto past_lens_mem = pam.get_past_lens_memory(p.usm_host_runtime_inputs);
+        auto subsequence_begins_mem = pam.get_subsequence_begins_memory(p.usm_host_runtime_inputs);
         auto block_indices_mem = pam.get_block_indices_memory();
         auto block_indices_begins_mem = pam.get_block_indices_begins_memory();
 
@@ -3343,6 +3343,9 @@ struct paged_attention_test_params {
     // Fails on the SG16 arms for a documented reason ("Known issues" in docs/sdpa_ocl.md), so it is skipped there; xe_hpg
     // still runs it.
     bool sg16_known_issue = false;
+
+    // past_lens and subsequence_begins in USM host memory: with one sequence, the past length is a kernel scalar argument.
+    bool usm_host_runtime_inputs = false;
 };
 
 const auto ENABLE_CACHE_COMPRESSION = true;
