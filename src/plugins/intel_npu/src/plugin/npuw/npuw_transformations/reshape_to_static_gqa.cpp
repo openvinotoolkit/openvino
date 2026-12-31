@@ -13,11 +13,21 @@
 #include "../logging.hpp"
 #include "../util.hpp"
 #include "intel_npu/config/npuw.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/transpose.hpp"
 
 namespace {
+
+// Traces an attention-bias input back to its Parameter through shape-preserving
+// Convert ops only.
+std::shared_ptr<ov::op::v0::Parameter> trace_bias_to_parameter(std::shared_ptr<ov::Node> node) {
+    while (node && ov::is_type<ov::op::v0::Convert>(node)) {
+        node = node->input_value(0).get_node_shared_ptr();
+    }
+    return ov::as_type_ptr<ov::op::v0::Parameter>(node);
+}
 
 // Scans `model`'s past_key/past_value Parameters for a dynamic dimension, keyed by
 // Parameter name. More than one dynamic dim is ambiguous and not resolved.
@@ -76,10 +86,10 @@ std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::sh
         if (!gqa || gqa->get_input_size() <= static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)) {
             continue;
         }
-        auto bias_parameter = ov::as_type_ptr<ov::op::v0::Parameter>(
+        auto bias_parameter = trace_bias_to_parameter(
             gqa->input_value(static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)).get_node_shared_ptr());
         if (!bias_parameter) {
-            continue;  // not fed directly by a Parameter; nothing we can reshape here
+            continue;  // not traced to a Parameter; nothing we can reshape here
         }
         if (auto axis = resolve_dynamic_axis(bias_parameter)) {
             // The capacity dim is always the LAST axis ([1, heads, curr, max_kv]), never
@@ -160,35 +170,60 @@ std::optional<size_t> sliding_window_target_capacity(const ov::op::internal::Gro
     return static_cast<size_t>(aligned_window + aligned_headroom);
 }
 
-// Finds the GQA op that directly reads `parameter` as PAST_KEY/PAST_VALUE/ATTENTION_BIAS,
-// used to resolve a Parameter's own target capacity rather than the model-wide max_seq_len.
-std::shared_ptr<ov::op::internal::GroupQueryAttention> find_gqa_consuming_parameter(
-    const std::shared_ptr<ov::Model>& model,
-    const std::shared_ptr<ov::op::v0::Parameter>& parameter) {
+// Traces a KV-cache input back to its Parameter, stepping only through shape/layout-
+// preserving passthrough ops: v0::Convert and v1::Transpose (--transpose_v).
+std::shared_ptr<ov::op::v0::Parameter> trace_kv_input_to_parameter(std::shared_ptr<ov::Node> node) {
+    while (node && !ov::is_type<ov::op::v0::Parameter>(node)) {
+        if (ov::is_type<ov::op::v1::Transpose>(node) || ov::is_type<ov::op::v0::Convert>(node)) {
+            node = node->input_value(0).get_node_shared_ptr();
+            continue;
+        }
+        return nullptr;
+    }
+    return ov::as_type_ptr<ov::op::v0::Parameter>(node);
+}
+
+struct ParameterConsumers {
+    bool consumed_as_kv = false;
+    bool consumed_as_bias = false;
+    std::vector<std::shared_ptr<ov::op::internal::GroupQueryAttention>> gqas;
+};
+
+// Finds all GQA ops reading `parameter` using role-consistent tracing: PAST_KEY/PAST_VALUE
+// step through Convert/Transpose, whereas ATTENTION_BIAS steps through Convert only.
+ParameterConsumers find_gqas_consuming_parameter(const std::shared_ptr<ov::Model>& model,
+                                                 const std::shared_ptr<ov::op::v0::Parameter>& parameter) {
     using ov::op::internal::GroupQueryAttention;
     using ov::op::internal::GroupQueryAttentionInputs;
+    ParameterConsumers consumers;
     for (const auto& node : model->get_ordered_ops()) {
         auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
         if (!gqa) {
             continue;
         }
-        for (auto input_idx : {GroupQueryAttentionInputs::PAST_KEY,
-                               GroupQueryAttentionInputs::PAST_VALUE,
-                               GroupQueryAttentionInputs::ATTENTION_BIAS}) {
+        bool matched = false;
+        for (auto input_idx : {GroupQueryAttentionInputs::PAST_KEY, GroupQueryAttentionInputs::PAST_VALUE}) {
             if (gqa->get_input_size() <= static_cast<size_t>(input_idx)) {
                 continue;
             }
-            auto source = gqa->input_value(static_cast<size_t>(input_idx)).get_node_shared_ptr();
-            // Some models may have transposed V
-            if (ov::is_type<ov::op::v1::Transpose>(source)) {
-                source = source->input_value(0).get_node_shared_ptr();
-            }
-            if (source == parameter) {
-                return gqa;
+            if (trace_kv_input_to_parameter(gqa->input_value(static_cast<size_t>(input_idx)).get_node_shared_ptr()) ==
+                parameter) {
+                consumers.consumed_as_kv = true;
+                matched = true;
             }
         }
+        if (gqa->get_input_size() > static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)) {
+            const auto bias_idx = static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS);
+            if (trace_bias_to_parameter(gqa->input_value(bias_idx).get_node_shared_ptr()) == parameter) {
+                consumers.consumed_as_bias = true;
+                matched = true;
+            }
+        }
+        if (matched) {
+            consumers.gqas.push_back(std::move(gqa));
+        }
     }
-    return nullptr;
+    return consumers;
 }
 
 // Maps each GQA op to a 0-based sequential layer index (op-encounter order), matching
@@ -291,7 +326,8 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
              << (m_sliding_window_size ? ("configured=" + std::to_string(*m_sliding_window_size))
                                        : std::string("not configured")));
 
-    // End-of-pass summary counters -- which mechanism(s) fired for this model.
+    // End-of-pass summary counters -- one winning mechanism per resolved dynamic Parameter.
+    enum class CapacityMechanism { RtInfo, OpAttribute, AppManagedWindow, SeqlensNameFallback, Default };
     size_t resolved_via_rt_info = 0;
     size_t resolved_via_op_attribute = 0;
     size_t resolved_via_app_managed_window = 0;
@@ -310,62 +346,110 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
         });
         OPENVINO_ASSERT(it != params.end(), "KV-cache parameter '", name, "' not found in the model");
 
+        const auto consumers = find_gqas_consuming_parameter(model, *it);
         size_t target_capacity = m_max_seq_len;
-        auto gqa = find_gqa_consuming_parameter(model, *it);
-        bool resolved = false;
-        if (gqa && rt_info_metadata) {
-            auto layer_it = gqa_layer_index.find(gqa.get());
-            if (layer_it != gqa_layer_index.end() && rt_info_metadata->sliding_layers.count(layer_it->second)) {
-                target_capacity = std::min(rt_info_metadata->sliding_window_size, m_max_seq_len);
-                resolved = true;
-                resolved_via_rt_info++;
-                LOG_INFO("GQA op '" << gqa->get_friendly_name() << "' (layer " << layer_it->second
-                                    << ") is listed in rt_info sliding_window_layers: pinning '" << name
-                                    << "' to the declared sliding_window_size of " << target_capacity
-                                    << " tokens instead of the model-wide " << m_max_seq_len);
-            }
-        }
-        if (!resolved && gqa && gqa->get_sliding_window_cache()) {
-            if (auto window_capacity =
-                    sliding_window_target_capacity(*gqa, m_sliding_window_size, m_sliding_window_headroom)) {
-                target_capacity = std::min(*window_capacity, m_max_seq_len);
-                resolved = true;  // also skip the seqlens-name fallback below
-                resolved_via_op_attribute++;
-                LOG_INFO("GQA op '" << gqa->get_friendly_name() << "' has sliding_window_cache=true: pinning '" << name
-                                    << "' to its own local capacity of " << target_capacity
-                                    << " tokens instead of the model-wide " << m_max_seq_len);
-            }
-        }
-        if (!resolved && gqa && m_sliding_window_size && has_sliding_window_seqlens_name(*gqa)) {
-            target_capacity = std::min(*m_sliding_window_size, m_max_seq_len);
-            resolved = true;
-            resolved_via_seqlens_name_fallback++;
-            LOG_INFO("GQA op '" << gqa->get_friendly_name()
-                                << "' has no rt_info/op-attribute sliding-window signal, but its SEQLENS_K/"
-                                   "TOTAL_SEQUENCE_LENGTH input name hints a sliding-window group: pinning '"
-                                << name << "' to the configured default capacity of " << target_capacity
-                                << " tokens instead of the model-wide " << m_max_seq_len
-                                << " (best-effort fallback -- no authoritative source for this model)");
-        }
-        if (!resolved && gqa && is_app_managed_sliding_window_layer(*gqa)) {
-            // No configured capacity (that case was taken just above): size the cache the
-            // way the application does, from the op's own window plus the headroom.
-            if (auto window_capacity = sliding_window_target_capacity(*gqa, std::nullopt, m_sliding_window_headroom)) {
-                target_capacity = std::min(*window_capacity, m_max_seq_len);
-                resolved = true;
-                resolved_via_app_managed_window++;
-                LOG_INFO("GQA op '" << gqa->get_friendly_name()
-                                    << "' is an application-managed sliding-window layer (local_window_size="
-                                    << gqa->get_local_window_size() << ", sliding_window_cache off): pinning '" << name
-                                    << "' to window + headroom = " << target_capacity
-                                    << " tokens instead of the model-wide " << m_max_seq_len);
-            }
-        }
-        if (!resolved) {
-            resolved_via_default++;
+        CapacityMechanism winning_mechanism = CapacityMechanism::Default;
+        if (consumers.gqas.empty()) {
             LOG_INFO("'" << name << "' has no rt_info/op-attribute/seqlens-name sliding-window signal"
-                         << (gqa ? "" : " (no owning GQA op found)") << ": pinning it to the model-wide max_seq_len of "
-                         << target_capacity << " tokens");
+                         << " (no owning GQA op found): pinning it to the model-wide max_seq_len of " << target_capacity
+                         << " tokens");
+        } else {
+            struct ResolvedConsumer {
+                size_t capacity;
+                CapacityMechanism mechanism;
+            };
+            auto resolve_for_gqa =
+                [&](const std::shared_ptr<ov::op::internal::GroupQueryAttention>& gqa) -> ResolvedConsumer {
+                if (rt_info_metadata) {
+                    auto layer_it = gqa_layer_index.find(gqa.get());
+                    if (layer_it != gqa_layer_index.end() && rt_info_metadata->sliding_layers.count(layer_it->second)) {
+                        const auto cap = std::min(rt_info_metadata->sliding_window_size, m_max_seq_len);
+                        LOG_INFO("GQA op '" << gqa->get_friendly_name() << "' (layer " << layer_it->second
+                                            << ") is listed in rt_info sliding_window_layers: pinning '" << name
+                                            << "' to the declared sliding_window_size of " << cap
+                                            << " tokens instead of the model-wide " << m_max_seq_len);
+                        return {cap, CapacityMechanism::RtInfo};
+                    }
+                }
+                if (gqa->get_sliding_window_cache()) {
+                    if (auto window_capacity =
+                            sliding_window_target_capacity(*gqa, m_sliding_window_size, m_sliding_window_headroom)) {
+                        const auto cap = std::min(*window_capacity, m_max_seq_len);
+                        LOG_INFO("GQA op '" << gqa->get_friendly_name() << "' has sliding_window_cache=true: pinning '"
+                                            << name << "' to its own local capacity of " << cap
+                                            << " tokens instead of the model-wide " << m_max_seq_len);
+                        return {cap, CapacityMechanism::OpAttribute};
+                    }
+                }
+                if (m_sliding_window_size && has_sliding_window_seqlens_name(*gqa)) {
+                    const auto cap = std::min(*m_sliding_window_size, m_max_seq_len);
+                    LOG_INFO("GQA op '" << gqa->get_friendly_name()
+                                        << "' has no rt_info/op-attribute sliding-window signal, but its SEQLENS_K/"
+                                           "TOTAL_SEQUENCE_LENGTH input name hints a sliding-window group: pinning '"
+                                        << name << "' to the configured default capacity of " << cap
+                                        << " tokens instead of the model-wide " << m_max_seq_len
+                                        << " (best-effort fallback -- no authoritative source for this model)");
+                    return {cap, CapacityMechanism::SeqlensNameFallback};
+                }
+                if (is_app_managed_sliding_window_layer(*gqa)) {
+                    // No configured capacity (that case was taken just above): size the cache the
+                    // way the application does, from the op's own window plus the headroom.
+                    if (auto window_capacity =
+                            sliding_window_target_capacity(*gqa, std::nullopt, m_sliding_window_headroom)) {
+                        const auto cap = std::min(*window_capacity, m_max_seq_len);
+                        LOG_INFO("GQA op '" << gqa->get_friendly_name()
+                                            << "' is an application-managed sliding-window layer (local_window_size="
+                                            << gqa->get_local_window_size() << ", sliding_window_cache off): pinning '"
+                                            << name << "' to window + headroom = " << cap
+                                            << " tokens instead of the model-wide " << m_max_seq_len);
+                        return {cap, CapacityMechanism::AppManagedWindow};
+                    }
+                }
+                LOG_INFO("'" << name << "' has no rt_info/op-attribute/seqlens-name sliding-window signal"
+                             << ": pinning it to the model-wide max_seq_len of " << m_max_seq_len << " tokens");
+                return {m_max_seq_len, CapacityMechanism::Default};
+            };
+
+            const auto first = resolve_for_gqa(consumers.gqas.front());
+            target_capacity = first.capacity;
+            winning_mechanism = first.mechanism;
+            for (size_t i = 1; i < consumers.gqas.size(); ++i) {
+                const auto next = resolve_for_gqa(consumers.gqas[i]);
+                if (consumers.consumed_as_kv) {
+                    // Only shared ATTENTION_BIAS takes max across consumers; resizing a shared
+                    // KV Parameter across incompatible rolling/global capacities would alter
+                    // the rolling layer's eviction point.
+                    OPENVINO_ASSERT(next.capacity == target_capacity,
+                                    "Shared KV-cache parameter '",
+                                    name,
+                                    "' has incompatible resolved capacities across consuming GQA ops (",
+                                    target_capacity,
+                                    " vs ",
+                                    next.capacity,
+                                    ")");
+                } else if (next.capacity > target_capacity) {
+                    target_capacity = next.capacity;
+                    winning_mechanism = next.mechanism;
+                }
+            }
+        }
+
+        switch (winning_mechanism) {
+        case CapacityMechanism::RtInfo:
+            resolved_via_rt_info++;
+            break;
+        case CapacityMechanism::OpAttribute:
+            resolved_via_op_attribute++;
+            break;
+        case CapacityMechanism::AppManagedWindow:
+            resolved_via_app_managed_window++;
+            break;
+        case CapacityMechanism::SeqlensNameFallback:
+            resolved_via_seqlens_name_fallback++;
+            break;
+        case CapacityMechanism::Default:
+            resolved_via_default++;
+            break;
         }
 
         auto new_shape = (*it)->get_partial_shape();
