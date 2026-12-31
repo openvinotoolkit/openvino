@@ -72,39 +72,74 @@ std::shared_ptr<ov::Model> residual_stream(bool scaled, const StreamOptions& opt
     results.insert(results.begin(), std::make_shared<ov::op::v0::Result>(rms(x)));
     return std::make_shared<ov::Model>(results, ov::ParameterVector{ids});
 }
+
+// A stream without a MatMul branch: x, y and Add(x, y) are each read by an RMS; with `same_input`, y is x.
+std::shared_ptr<ov::Model> add_stream(bool same_input) {
+    const auto rms_result = [](const ov::Output<ov::Node>& x) {
+        auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{hidden_size}, {1.f});
+        return std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::internal::RMS>(x, gamma, epsilon));
+    };
+    const auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, hidden_size});
+    const auto y = same_input ? x : std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, hidden_size});
+    ov::ResultVector results{rms_result(std::make_shared<ov::op::v1::Add>(x, y)), rms_result(x)};
+    ov::ParameterVector parameters{x};
+    if (!same_input) {
+        results.push_back(rms_result(y));
+        parameters.push_back(y);
+    }
+    return std::make_shared<ov::Model>(results, parameters);
+}
 }  // namespace
 
-TEST_F(TransformationTestsF, ScaleDownRMSResidualStream) {
+class ScaleDownRMSResidualStreamTest : public TransformationTestsF {
+public:
+    ScaleDownRMSResidualStreamTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ScaleDownRMSResidualStream>();
+    }
+};
+
+TEST_F(ScaleDownRMSResidualStreamTest, Applied) {
     model = residual_stream(false);
-    manager.register_pass<ScaleDownRMSResidualStream>();
     model_ref = residual_stream(true);
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+// On a second run the branches are Multiplies, so the stream is no longer a residual stream.
+TEST_F(ScaleDownRMSResidualStreamTest, IsIdempotent) {
+    model = residual_stream(false);
+    model_ref = residual_stream(true);
+    manager.register_pass<ScaleDownRMSResidualStream>();
 }
 
 // Scaling x1 would change the model output, and x0 and x2 are scaled only together with it.
-TEST_F(TransformationTestsF, ScaleDownRMSResidualStream_StreamIsModelOutput_NotApplied) {
+TEST_F(ScaleDownRMSResidualStreamTest, StreamIsModelOutput_NotApplied) {
     model = residual_stream(false, {ov::element::f16, false, true});
-    manager.register_pass<ScaleDownRMSResidualStream>();
-    model_ref = residual_stream(false, {ov::element::f16, false, true});
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
-TEST_F(TransformationTestsF, ScaleDownRMSResidualStream_BranchNotMatMul_NotApplied) {
+TEST_F(ScaleDownRMSResidualStreamTest, BranchNotMatMul_NotApplied) {
     model = residual_stream(false, {ov::element::f16, true, false});
-    manager.register_pass<ScaleDownRMSResidualStream>();
-    model_ref = residual_stream(false, {ov::element::f16, true, false});
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
-TEST_F(TransformationTestsF, ScaleDownRMSResidualStream_F32_NotApplied) {
+TEST_F(ScaleDownRMSResidualStreamTest, F32_NotApplied) {
     model = residual_stream(false, {ov::element::f32, false, false});
+}
+
+// Scaled, a stream without a MatMul branch has the same form, with the Multiplies after x and y as its sources, so
+// every run would scale it again. The pass leaves it as it is, also on a second run.
+TEST_F(ScaleDownRMSResidualStreamTest, NoMatMulBranch_NotApplied) {
+    model = add_stream(false);
     manager.register_pass<ScaleDownRMSResidualStream>();
-    model_ref = residual_stream(false, {ov::element::f32, false, false});
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST_F(ScaleDownRMSResidualStreamTest, NoMatMulBranchSameInput_NotApplied) {
+    model = add_stream(true);
+    manager.register_pass<ScaleDownRMSResidualStream>();
 }
 
 }  // namespace intel_gpu

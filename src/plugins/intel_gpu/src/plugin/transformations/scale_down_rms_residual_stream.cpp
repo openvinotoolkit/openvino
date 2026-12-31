@@ -94,9 +94,6 @@ bool ScaleDownRMSResidualStream::run_on_model(const std::shared_ptr<ov::Model>& 
             }
         }
     }
-    if (stream.empty()) {
-        return false;
-    }
 
     // Collected before the graph changes, as the Multiplies would otherwise look like branches.
     std::vector<ov::Input<ov::Node>> branches;
@@ -117,6 +114,11 @@ bool ScaleDownRMSResidualStream::run_on_model(const std::shared_ptr<ov::Model>& 
                 norms.push_back(ov::as_type<ov::op::internal::RMS>(input.get_node()));
             }
         }
+    }
+    // A residual stream has MatMul branches. Without one, as on a second run, when they are Multiplies already, the
+    // sources would be scaled again.
+    if (branches.empty()) {
+        return false;
     }
 
     const auto scaled_down = [this](const ov::Output<ov::Node>& value) {

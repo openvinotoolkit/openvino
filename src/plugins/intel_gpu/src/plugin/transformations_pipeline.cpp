@@ -2103,8 +2103,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
         // Before ConvertMatMulToFullyConnected: the branches of a residual stream are found as MatMuls.
-        // ActivationsScaling, when enabled, already scales the stream. LLMs keep their streams as they are,
-        // as they do not get the activations scale factor from rt_info either.
+        // ActivationsScaling, when enabled, already scales the stream. LLMs keep their streams as they are, as
+        // ExecutionConfig ignores the default activations scale factor of their rt_info. LLMs here are the stateful or
+        // paged-attention ones: a stateless-KV model is treated like any other model in both places.
         if (infer_precision == ov::element::f16 && !(config.get_activations_scale_factor() > 0.F) && !is_llm) {
             manager.register_pass<ov::intel_gpu::ScaleDownRMSResidualStream>();
         }
