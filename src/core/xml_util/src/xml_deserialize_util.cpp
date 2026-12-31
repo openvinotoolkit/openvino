@@ -26,6 +26,7 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/string_aligned_buffer.hpp"
 #include "openvino/util/common_util.hpp"
+#include "openvino/util/container_util.hpp"
 #include "openvino/util/stack_util.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "transformations/rt_info/attributes.hpp"
@@ -884,7 +885,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<std:
 void XmlDeserializer::set_constant_num_buffer(
     ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>& adapter) {
     OPENVINO_ASSERT(m_weights_provider, "Empty weights data in bin file or bin file cannot be found!");
-    std::vector<int64_t> shape;
+    ov::Shape shape;
     std::string el_type_str;
     const auto& dn = m_node.child("data");
     const auto node_type = pugixml::get_str_attr(m_node, "type");
@@ -892,7 +893,7 @@ void XmlDeserializer::set_constant_num_buffer(
     OPENVINO_ASSERT(getStrAttribute(dn, "element_type", el_type_str),
                     "Missing attribute 'element_type' for ",
                     node_type);
-    OPENVINO_ASSERT(getParameters<int64_t>(dn, "shape", shape), "Missing attribute 'shape' for ", node_type);
+    OPENVINO_ASSERT(getParameters<size_t>(dn, "shape", shape), "Missing attribute 'shape' for ", node_type);
 
     const auto size = static_cast<size_t>(pugixml::get_uint64_attr(dn, "size"));
     const auto offset = static_cast<size_t>(pugixml::get_uint64_attr(dn, "offset"));
@@ -906,15 +907,18 @@ void XmlDeserializer::set_constant_num_buffer(
             size);
         adapter.set(buffer);
     } else {
-        if (size < ((ov::shape_size(shape) * el_type.bitwidth() + 7) >> 3)) {
+        // An empty constant needs no data, even if the product of its non-zero dimensions overflows.
+        const auto required_size = ov::util::contains(shape, size_t{0})
+                                       ? std::make_optional(size_t{0})
+                                       : ov::util::get_memory_size_safe(el_type, shape);
+        OPENVINO_ASSERT(required_size, "Const shape size overflow for ", node_type);
+        if (size < *required_size) {
             OPENVINO_THROW("Attribute and shape size are inconsistent for ",
                            node_type,
                            " op!",
                            size,
                            ", ",
-                           ((ov::shape_size(shape) * el_type.bitwidth() + 7) >> 3),
-                           ", ",
-                           ov::util::get_memory_size(el_type, ov::shape_size(shape)));
+                           *required_size);
         }
 
         auto buffer = m_weights_provider->make_region(offset, size);

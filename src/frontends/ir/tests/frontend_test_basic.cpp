@@ -7,6 +7,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/proposal.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/transpose.hpp"
@@ -2053,3 +2054,143 @@ TEST_F(IRFrontendTests, read_value_layer_with_missing_variable_id_attribute) {
                     ov::Exception,
                     testing::HasSubstr("Variable is not initialized."));
 }
+
+TEST_F(IRFrontendTests, empty_const_with_overflowing_dims_serialize_and_read) {
+    // The product of the first two dimensions overflows size_t, but the last one makes the constant empty.
+    const ov::Shape shape{4294967296, 4294967296, 0};
+    const ov::op::v0::Constant empty(ov::element::f32, ov::Shape{0});
+    const auto constant = std::make_shared<ov::op::v0::Constant>(empty, shape);
+    ov::serialize(std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{}),
+                  xmlFileName,
+                  binFileName);
+
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = core.read_model(xmlFileName, binFileName));
+    ASSERT_NE(model, nullptr);
+    const auto read_constant =
+        ov::as_type_ptr<ov::op::v0::Constant>(model->output(0).get_node()->get_input_node_shared_ptr(0));
+    ASSERT_NE(read_constant, nullptr);
+    EXPECT_EQ(read_constant->get_element_type(), ov::element::f32);
+    EXPECT_EQ(read_constant->get_shape(), shape);
+}
+
+namespace {
+struct ConstSizeParams {
+    std::string element_type;
+    std::string shape;
+    size_t size;
+    std::string error = {};
+};
+
+void PrintTo(const ConstSizeParams& p, std::ostream* os) {
+    *os << p.element_type << " [" << p.shape << "] size " << p.size;
+}
+
+std::string get_const_size_test_name(const ::testing::TestParamInfo<ConstSizeParams>& info) {
+    auto shape = info.param.shape.empty() ? "scalar" : info.param.shape;
+    std::replace(shape.begin(), shape.end(), ',', 'x');
+    std::replace(shape.begin(), shape.end(), '-', 'm');
+    return info.param.element_type + "_shape_" + shape + "_size_" + std::to_string(info.param.size);
+}
+}  // namespace
+
+class IRFrontendConstSizeTests : public ::testing::TestWithParam<ConstSizeParams>, public IRFrontendTestsImpl {
+protected:
+    std::shared_ptr<ov::Model> read_const_model(const std::string& element_type,
+                                                const std::string& shape,
+                                                size_t size) {
+        const auto xml = R"(<?xml version="1.0"?>
+<net name="const_size" version="11">
+    <layers>
+        <layer id="0" name="c0" type="Const" version="opset1">
+            <data element_type=")" +
+                         element_type + R"(" shape=")" + shape + R"(" offset="0" size=")" + std::to_string(size) +
+                         R"("/>
+            <output><port id="0" precision=")" +
+                         element_type + R"("/></output>
+        </layer>
+        <layer id="1" name="r0" type="Result" version="opset1">
+            <input><port id="0"/></input>
+        </layer>
+    </layers>
+    <edges>
+        <edge from-layer="0" from-port="0" to-layer="1" to-port="0"/>
+    </edges>
+</net>
+)";
+        return core.read_model(xml, ov::Tensor(ov::element::u8, ov::Shape{size + 1}));
+    }
+};
+
+using IRFrontendValidConstSizeTests = IRFrontendConstSizeTests;
+using IRFrontendInvalidConstSizeTests = IRFrontendConstSizeTests;
+
+TEST_P(IRFrontendValidConstSizeTests, exact_size_is_accepted) {
+    const auto& p = GetParam();
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = read_const_model(p.element_type, p.shape, p.size));
+    ASSERT_NE(model, nullptr);
+}
+
+TEST_P(IRFrontendValidConstSizeTests, padded_size_is_accepted) {
+    const auto& p = GetParam();
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = read_const_model(p.element_type, p.shape, p.size + 1));
+    ASSERT_NE(model, nullptr);
+}
+
+INSTANTIATE_TEST_SUITE_P(IRFrontend,
+                         IRFrontendValidConstSizeTests,
+                         ::testing::Values(ConstSizeParams{"f32", "", 4},
+                                           ConstSizeParams{"f32", "2,3", 24},
+                                           ConstSizeParams{"f16", "2,3", 12},
+                                           ConstSizeParams{"bf16", "3", 6},
+                                           ConstSizeParams{"i8", "5", 5},
+                                           ConstSizeParams{"i32", "2,2", 16},
+                                           ConstSizeParams{"i64", "3", 24},
+                                           ConstSizeParams{"u8", "7", 7},
+                                           ConstSizeParams{"u4", "3", 2},
+                                           ConstSizeParams{"i4", "5", 3},
+                                           ConstSizeParams{"u4", "2,4", 4},
+                                           ConstSizeParams{"u1", "9", 2},
+                                           ConstSizeParams{"u2", "3", 1},
+                                           ConstSizeParams{"u3", "5", 2},
+                                           ConstSizeParams{"nf4", "3", 2},
+                                           ConstSizeParams{"f4e2m1", "5", 3},
+                                           ConstSizeParams{"f8e4m3", "3", 3},
+                                           ConstSizeParams{"dynamic", "0", 0},
+                                           ConstSizeParams{"f32", "0", 0},
+                                           ConstSizeParams{"f32", "0,4", 0},
+                                           ConstSizeParams{"u4", "4,0", 0},
+                                           ConstSizeParams{"f32", "16,16,0", 0}),
+                         get_const_size_test_name);
+
+TEST_P(IRFrontendInvalidConstSizeTests, read_model_throws) {
+    const auto& p = GetParam();
+    OV_EXPECT_THROW(read_const_model(p.element_type, p.shape, p.size), ov::Exception, testing::HasSubstr(p.error));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    IRFrontend,
+    IRFrontendInvalidConstSizeTests,
+    ::testing::Values(
+        // One byte short of the packed size.
+        ConstSizeParams{"f32", "", 3, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"f32", "2,3", 23, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"bf16", "3", 5, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"i64", "3", 23, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"f8e4m3", "3", 2, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"u4", "3", 1, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"nf4", "3", 1, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"u3", "5", 1, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"u2", "3", 0, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"u1", "9", 1, "Attribute and shape size are inconsistent"},
+        // The size in bits overflows to 32 for f32 with 2^59 + 1 elements, and to 8 for u8 with 2^61 + 1 elements.
+        ConstSizeParams{"f32", "576460752303423489", 4, "Attribute and shape size are inconsistent"},
+        ConstSizeParams{"u8", "2305843009213693953", 1, "Attribute and shape size are inconsistent"},
+        // The number of elements overflows to 0.
+        ConstSizeParams{"f32", "4294967296,4294967296", 4, "Const shape size overflow"},
+        // A negative dimension and a dimension above the int64_t range are rejected even if the constant is empty.
+        ConstSizeParams{"f32", "-1,0", 0, "Cannot parse '-1'"},
+        ConstSizeParams{"f32", "9223372036854775808,0", 0, "Cannot parse '9223372036854775808'"}),
+    get_const_size_test_name);
