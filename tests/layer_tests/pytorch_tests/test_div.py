@@ -186,3 +186,41 @@ class TestDivTypes(PytorchLayerTest):
             pytest.skip("Floor rounding mode and int inputs produce wrong results")
         self._test(*self.create_model(lhs_type, lhs_shape, rhs_type, rhs_shape, rounding_mode),
                    ie_device, precision, ir_version)
+
+
+class TestDivInplace(PytorchLayerTest):
+    def _prepare_input(self):
+        x = np.array([7, -7, 9, -9, 6, -6], dtype=self.dtype)
+        if self.scalar_divisor:
+            return (x,)
+        return (x, np.array([2, 2, -4, -4, 3, 3], dtype=self.dtype))
+
+    def create_model(self, rounding_mode, scalar_divisor):
+        class aten_div_(torch.nn.Module):
+            def __init__(self, rounding_mode, scalar_divisor):
+                super().__init__()
+                self.rounding_mode = rounding_mode
+                self.forward = self.forward_scalar if scalar_divisor else self.forward_tensor
+
+            def forward_scalar(self, x):
+                x = x.clone()
+                return x.div_(2, rounding_mode=self.rounding_mode), x
+
+            def forward_tensor(self, x, y):
+                x = x.clone()
+                return x.div_(y, rounding_mode=self.rounding_mode), x
+
+        return aten_div_(rounding_mode, scalar_divisor), "aten::div_"
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.int64])
+    @pytest.mark.parametrize("scalar_divisor", [False, True])
+    @pytest.mark.parametrize("rounding_mode", [None, "floor", "trunc"])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_div_inplace(self, rounding_mode, scalar_divisor, dtype, ie_device, precision, ir_version):
+        if rounding_mode is None and dtype == np.int64:
+            pytest.skip("PyTorch cannot store a true division result in an integer tensor")
+        self.dtype = dtype
+        self.scalar_divisor = scalar_divisor
+        self._test(*self.create_model(rounding_mode, scalar_divisor), ie_device, precision, ir_version)

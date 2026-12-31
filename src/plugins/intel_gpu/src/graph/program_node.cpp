@@ -1414,6 +1414,10 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
         }
     };
 
+    // The folds below change a shared constant in place, so they may run only once per node. Static nodes build their
+    // attributes once, in init_onednn_primitive_attributes(); dynamic nodes rebuild them in every update_impl().
+    const bool can_fold_into_constant = !is_dynamic();
+
     // Try to combine pairs of arithmetic post-ops (adds and muls) into one operation inside this cycle
     while (!optimization_done) {
         auto cur_type = cur_post_ops[cur_post_op_idx].op_type;
@@ -1525,8 +1529,8 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_eltwise(prev_post_op_idx, alg, alpha, beta);
 
                 // Eltwise operations can use runtime non-constant data buffers, so check that memory buffers consist of constant data only
-                auto bin_ops_can_be_optimized =
-                    cur_node.is_type<data>() && cur_node.is_constant() && cur_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
+                auto bin_ops_can_be_optimized = can_fold_into_constant && cur_node.is_type<data>() && cur_node.is_constant() &&
+                                                cur_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
                 auto bin_add_and_eltw = alpha == 1.0F && type_is_binary_add(cur_type) && bin_ops_can_be_optimized;
                 auto bin_mul_and_eltw = beta == 0.F && type_is_binary_mul(cur_type) && bin_ops_can_be_optimized;
@@ -1570,8 +1574,8 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_binary(prev_post_op_idx, alg, desc);
 
                 // Eltwise operations can use runtime non-constant data buffers, so check that memory buffers consist of constant data only
-                auto bin_ops_can_be_optimized =
-                    prev_node.is_type<data>() && prev_node.is_constant() && prev_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
+                auto bin_ops_can_be_optimized = can_fold_into_constant && prev_node.is_type<data>() && prev_node.is_constant() &&
+                                                prev_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
                 auto eltw_and_bin_add = alpha == 1.0F && type_is_binary_add(prev_type) && bin_ops_can_be_optimized;
                 auto eltw_and_bin_mul = beta == 0.F && type_is_binary_mul(prev_type) && bin_ops_can_be_optimized;
@@ -1613,7 +1617,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_eltwise(cur_post_op_idx, alg, alpha, beta);
 
                 // Eltwise can be inserted into the output_scale if cur_beta is equal to 0.f
-                if (beta == 0.F && prev_node.get_output_layout().data_type == data_types::f32) {
+                if (can_fold_into_constant && beta == 0.F && prev_node.get_output_layout().data_type == data_types::f32) {
                     memory::ptr prev_scale_mem_ptr = prev_node.as<data>().get_attached_memory_ptr();
                     if (prev_scale_mem_ptr == nullptr) {
                         throw std::runtime_error("OneDNN post-ops optimization error: nonexistent "
@@ -1825,9 +1829,10 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
 
     // A new attribute object, not an in-place edit: the impl of this node (and, for fully_connected, the attrs the impl was created
     // from) shares the old object. Everything else the impl needs (zero points, fpmath, accumulation mode) is re-applied by the impl
-    // creation that follows.
+    // creation that follows; the deterministic request is not, so it is carried over.
     auto new_attrs = std::make_shared<dnnl::primitive_attr>();
     new_attrs->set_scratchpad_mode(dnnl::scratchpad_mode::user);
+    new_attrs->set_deterministic(onednn_attrs->get_deterministic());
     new_attrs->set_post_ops(new_ops);
 
     auto& entry = fused_prims_onednn[entry_idx];
@@ -1838,6 +1843,25 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
     entry.flatten = false;  // mem_offset / mem_dep stay: the sum already owned a fused-memory slot
     onednn_attrs = new_attrs;
     return true;
+}
+
+// By default oneDNN may select implementations that accumulate with atomics (e.g. k-parallel GEMM of an f32 FullyConnected
+// with few rows), so the result changes from run to run. When accuracy is prioritized, request deterministic ones.
+// Only f32 FullyConnected and Convolution are affected: other primitives and f16 data keep the default implementations,
+// as the deterministic ones can be slower; oneDNN gemm is never selected for f32 inputs (GemmImplementationManager::validate_impl).
+// Inference precision dynamic keeps the model's precision, as ACCURACY mode does.
+static void set_onednn_deterministic_mode(dnnl::primitive_attr& attrs, const program_node& node) {
+    if (!node.is_type<fully_connected>() && !node.is_type<convolution>()) {
+        return;
+    }
+    if (node.get_input_layout(0).data_type != ov::element::f32) {
+        return;
+    }
+    const auto& config = node.get_config();
+    const auto precision = config.get_inference_precision();
+    if (precision == ov::element::f32 || precision == ov::element::dynamic || config.get_execution_mode() == ov::hint::ExecutionMode::ACCURACY) {
+        attrs.set_deterministic(true);
+    }
 }
 
 void program_node::create_onednn_primitive_attributes(const std::vector<fused_primitive_desc>& cldnn_post_ops,
@@ -1854,6 +1878,8 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
     if (attrs->get_scratchpad_mode() == dnnl::scratchpad_mode::library) {
         attrs->set_scratchpad_mode(dnnl::scratchpad_mode::user);
     }
+
+    set_onednn_deterministic_mode(*attrs, *this);
 
     const auto& get_input_layout = [&](int32_t idx) -> cldnn::layout {
         if (impl_params != nullptr) {
@@ -2276,6 +2302,9 @@ void program_node::init_onednn_primitive_attributes() {
     if (!is_dynamic()) {
         const std::vector<fused_primitive_desc>& cldnn_post_ops = get_fused_primitives();
         create_onednn_primitive_attributes(cldnn_post_ops, attrs, fused_ops, nullptr);
+    } else {
+        // Shape-agnostic oneDNN impls of a dynamic node are built from these attributes
+        set_onednn_deterministic_mode(*attrs, *this);
     }
 
     add_onednn_fused_primitives(fused_ops);

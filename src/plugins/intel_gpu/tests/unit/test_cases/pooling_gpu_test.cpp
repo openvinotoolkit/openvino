@@ -7,6 +7,7 @@
 #include "test_utils.h"
 #include "random_generator.hpp"
 
+#include <stdexcept>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/pooling.hpp>
 #include <intel_gpu/primitives/mutable_data.hpp>
@@ -167,6 +168,35 @@ VVVF<typename pooling_mode_output<InputT, Mode>::type> reference_pooling(const V
     }
     return result;
 }
+
+// Offsets of the elements of one x-row of a layout. The offset is linear in x for the formats used by the
+// pooling tests (none of them is blocked along x), so the real layout::get_linear_offset() is called only at
+// x = 0, 1, the middle and the last one, and the rest is computed with the stride. If the offset turns out
+// not to be linear, the test fails instead of silently reading a wrong element.
+struct x_row_offsets {
+    x_row_offsets(const cldnn::layout& lay, size_t b, size_t f, size_t z, size_t y, size_t nx) {
+        auto real_offset = [&](size_t x) {
+            return lay.get_linear_offset(cldnn::tensor(cldnn::batch(b), cldnn::feature(f), cldnn::spatial(x, y, z, 0)));
+        };
+        _base = real_offset(0);
+        if (nx > 1) {
+            _stride = real_offset(1) - _base;
+            for (size_t x : {nx / 2, nx - 1}) {
+                if (x > 1 && real_offset(x) != (*this)(x)) {
+                    throw std::runtime_error("Offset is not linear in x");
+                }
+            }
+        }
+    }
+
+    size_t operator()(size_t x) const {
+        return _base + _stride * x;
+    }
+
+private:
+    size_t _base = 0;
+    size_t _stride = 0;
+};
 
 template <typename T>
 VVVF<T> reference_scale_post_op(const VVVF<T>& input, const T& scale, const T& shift) {
@@ -1991,12 +2021,12 @@ public:
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < input_features(); ++fi)
                 for (size_t zi = 0; zi < input_z(); ++zi)
-                    for (size_t yi = 0; yi < input_y(); ++yi)
+                    for (size_t yi = 0; yi < input_y(); ++yi) {
+                        const x_row_offsets row_offset(input_lay, bi, fi, zi, yi, input_x());
                         for (size_t xi = 0; xi < input_x(); ++xi) {
-                            tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, zi, 0));
-                            size_t offset = input_lay.get_linear_offset(coords);
-                            input_flat[offset] = _input[bi][fi][zi][yi][xi];
+                            input_flat[row_offset(xi)] = _input[bi][fi][zi][yi][xi];
                         }
+                    }
         set_values(input_mem, input_flat);
 
         net->set_input_data("input", input_mem);
@@ -2028,10 +2058,10 @@ public:
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < expected[0].size(); ++fi)
                 for (size_t zi = 0; zi < expected[0][0].size(); ++zi)
-                    for (size_t yi = 0; yi < expected[0][0][0].size(); ++yi)
+                    for (size_t yi = 0; yi < expected[0][0][0].size(); ++yi) {
+                        const x_row_offsets row_offset(out_lay, bi, fi, zi, yi, expected[0][0][0][0].size());
                         for (size_t xi = 0; xi < expected[0][0][0][0].size(); ++xi) {
-                            tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, zi, 0));
-                            size_t offset = out_lay.get_linear_offset(coords);
+                            size_t offset = row_offset(xi);
                             auto ref_val = static_cast<float>(expected[bi][fi][zi][yi][xi]);
                             auto actual_val = static_cast<float>(out_ptr[offset]);
                             if (compare_with_tolerance) {
@@ -2043,6 +2073,7 @@ public:
                                     << "at b= " << bi << ", f= " << fi << ", z= " << zi << ", y= " << yi << ", x= " << xi;
                             }
                         }
+                    }
     }
 
     size_t batch_num() { return _input.size(); }
