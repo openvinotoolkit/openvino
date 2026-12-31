@@ -1566,6 +1566,21 @@ TEST(LLMHfaAttentionKeepTagTest, FollowsConfiguredKeepBlocks) {
               "attn");
 }
 
+TEST(LLMHfaAttentionKeepTagTest, AcceptsStringViewKeepBlocksOverride) {
+    const ov::AnyMap props{
+        {"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
+        {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_KEEP_BLOCKS", std::string_view{"5"}}}}};
+    EXPECT_EQ(prefill_keep_block_tags(4, props), "attn");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, RejectsNonFiniteKeepBlocksOverride) {
+    for (const auto value : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        const ov::AnyMap props{{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
+                               {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_KEEP_BLOCKS", value}}}};
+        OV_EXPECT_THROW_HAS_SUBSTRING(prefill_keep_block_tags(4, props), ov::Exception, "is not a valid");
+    }
+}
+
 TEST(LLMHfaAttentionKeepTagTest, AppendedToUserTags) {
     EXPECT_EQ(prefill_keep_block_tags(
                   4,

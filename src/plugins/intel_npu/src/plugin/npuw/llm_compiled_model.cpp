@@ -1002,11 +1002,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::npuw::DetectAttentionMask().run_on_model(kvcache_model);
     ov::npuw::log_detected_masks(kvcache_model);
 
-    // Do not keep the node list around: nodes removed by later passes would stay alive and
-    // still be listed as consumers of their producers.
+    const auto prefill_attn_hint = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>();
+    const bool prefill_attn_hfa = prefill_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
     std::size_t num_attention_layers = 0;
-    for (const auto& op : kvcache_model->get_ops()) {
-        num_attention_layers += ov::is_type<ov::op::v13::ScaledDotProductAttention>(op) ? 1 : 0;
+    if (m_use_chunk_prefill && prefill_attn_hfa) {
+        // Count before SDPA decomposition, without retaining nodes removed by later passes.
+        for (const auto& op : kvcache_model->get_ops()) {
+            num_attention_layers += ov::is_type<ov::op::v13::ScaledDotProductAttention>(op) ? 1 : 0;
+        }
     }
 
     const bool is_per_layer_inputs_model = has_per_layer_inputs(kvcache_model);
@@ -1194,7 +1197,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             .run_on_model(lm_head_model);
     }
 
-    const auto prefill_attn_hint = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>();
     const auto generate_attn_hint = m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>();
     const bool prefill_attn_dyn = prefill_attn_hint == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
     const bool generate_attn_dyn = generate_attn_hint == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
@@ -1202,7 +1204,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     const bool prefill_attn_pyramid = prefill_attn_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID;
     const bool generate_attn_pyramid = generate_attn_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID;
 
-    const bool prefill_attn_hfa = prefill_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
     const bool generate_attn_hfa = generate_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
 
     // Integer KV-cache compression finds the K/V concats through the decomposed SDPA
@@ -1407,9 +1408,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         // whole, so for models with only a few attention layers (e.g. hybrid Mamba models) keep
         // the attention blocks by tag.
         if (prefill_attn_hfa) {
-            const auto it = prefill_config.find("NPUW_ONLINE_KEEP_BLOCKS");
-            const auto keep_blocks = it == prefill_config.end() ? ::intel_npu::NPUW_ONLINE_KEEP_BLOCKS::defaultValue()
-                                                                : it->second.as<std::size_t>();
+            using KeepBlocks = ::intel_npu::NPUW_ONLINE_KEEP_BLOCKS;
+            const auto it = prefill_config.find(std::string(KeepBlocks::key()));
+            const auto keep_blocks = it == prefill_config.end() ? KeepBlocks::defaultValue()
+                                                                : KeepBlocks::parse(it->second.as<std::string>());
             // A single block never forms a repeated group, the tag cannot help there
             if (num_attention_layers > 1 && num_attention_layers < keep_blocks) {
                 ov::npuw::util::add_keep_block_tag(prefill_config, "attn");
