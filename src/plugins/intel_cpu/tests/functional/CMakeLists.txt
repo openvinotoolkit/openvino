@@ -34,6 +34,9 @@ if(OV_CPU_WITH_DNNL)
     list(APPEND CPU_UTILS_INCLUDE_PATHS
         $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/src
         $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/third_party)
+    if(AARCH64)
+        list(APPEND CPU_UTILS_INCLUDE_PATHS $<TARGET_PROPERTY:dnnl,INCLUDE_DIRECTORIES>)
+    endif()
 endif()
 if(RISCV64)
     list(APPEND CPU_UTILS_LINK_LIBRARIES xbyak_riscv)
@@ -42,10 +45,6 @@ target_link_libraries(cpuUtils PRIVATE ${CPU_UTILS_LINK_LIBRARIES})
 target_include_directories(cpuUtils PRIVATE ${CPU_UTILS_INCLUDE_PATHS})
 
 set(INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/src)
-if(X86_64)
-    # x64 tests compile CPU-specific op sources (e.g. QSAIndexer) which use transformations/itt.hpp
-    list(APPEND INCLUDES $<TARGET_PROPERTY:openvino::conditional_compilation,INTERFACE_INCLUDE_DIRECTORIES>)
-endif()
 set(DEPENDENCIES openvino_intel_cpu_plugin openvino_template_extension)
 set(LINK_LIBRARIES funcSharedTests cpuUtils openvino::snippets ov_snippets_models openvino::reference)
 

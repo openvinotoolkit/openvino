@@ -27,7 +27,7 @@ OutputVector translate_tuple_index(const NodeContext& context) {
         // Assume this case is when tuple is represented as tensor
         auto index = context.get_input(1);
         auto zero = v0::Constant::create(element::i32, Shape{}, {0});
-        return {std::make_shared<v8::Gather>(context.get_input(0), index, zero)};
+        return {context.mark_node(std::make_shared<v8::Gather>(context.get_input(0), index, zero))};
     }
 };
 

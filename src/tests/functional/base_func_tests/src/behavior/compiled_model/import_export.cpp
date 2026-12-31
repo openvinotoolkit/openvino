@@ -881,8 +881,9 @@ void OVCompiledModelHsmBlobTest::SetUp() {
 
 void OVCompiledModelHsmBlobTest::TearDown() {
     if (!cache_path.empty()) {
-        ov::test::utils::removeFilesWithExt(ov::util::path_to_string(cache_path), "blob");
-        ov::test::utils::removeDir(ov::util::path_to_string(cache_path));
+        const auto cache_dir = ov::util::path_to_string(cache_path);
+        EXPECT_GE(ov::test::utils::removeFilesWithExt<ov::test::opt::FORCE>(cache_dir, "blob"), 0);
+        ov::test::utils::removeDir(cache_dir);
     }
     APIBaseTest::TearDown();
 }
