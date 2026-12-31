@@ -2131,6 +2131,48 @@ protected:
     ov::npuw::compiled::PyramidAttention* m_pyramid = nullptr;
 };
 
+TEST_F(HostFlashAttentionRuntimeTest, ChunkedPrefillCreatesTilesWithAutomaticKeepTag) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.num_layers = 4;
+    cfg.force_gqa_broadcast = true;
+    cfg.rope = [](const ov::Output<ov::Node>& input, const std::string&) {
+        return input;
+    };
+    const ov::AnyMap props{{"NPUW_LLM", "YES"},
+                           {"NPUW_DEVICES", "CPU"},
+                           {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                           {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                           {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                           {"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"},
+                           {"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
+                           {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}};
+    std::shared_ptr<ov::npuw::CompiledModel> prefill;
+    const ov::npuw::LLMCompiledModel compiled(
+        ov::test::npuw::build_llm_test_model(cfg),
+        m_plugin,
+        props,
+        [&prefill](const auto& model, const auto& plugin, const auto& stage_props) {
+            auto stage = ov::npuw::LLMCompiledModel::make_compiled_model(model, plugin, stage_props);
+            if (model->get_friendly_name().ends_with("_prefill")) {
+                prefill = std::dynamic_pointer_cast<ov::npuw::CompiledModel>(stage);
+            }
+            return stage;
+        });
+
+    ASSERT_NE(prefill, nullptr);
+    size_t hfa_functions = 0;
+    for (const auto& desc : prefill->m_compiled_submodels) {
+        if (const auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
+            ++hfa_functions;
+            ASSERT_TRUE(hfa->_compiled_tile_model);
+            ASSERT_TRUE(hfa->_compiled_final_tile_model);
+            // CompiledModel requires the original prototype and its replacement to have the same arity.
+            EXPECT_EQ(hfa->_compiled_final_tile_model->outputs().size(), 1u);
+        }
+    }
+    EXPECT_GT(hfa_functions, 0u);
+}
+
 TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
     auto compiled = compile(true);
     ASSERT_NE(m_hfa, nullptr);
