@@ -292,14 +292,18 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
 
 // For external contexts we try to match underlying handles with default contexts created by plugin to find device name
 std::string RemoteContextImpl::get_device_name(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const cldnn::device::ptr current_device) {
-    std::string device_name = "GPU";
     for (const auto& c : known_contexts) {
-        if (c.second->m_device->is_same(current_device)) {
-            device_name = c.second->get_device_name();
-            break;
+        if (c.second->has_same_device(current_device)) {
+            return c.second->get_device_name();
         }
     }
-    return device_name;
+#ifdef OV_GPU_WITH_SYCL_RT
+    OPENVINO_THROW("[GPU] The device of the shared SYCL context is not among the devices enumerated by the GPU plugin. "
+                   "When a GPU is exposed through multiple SYCL backends, the GPU plugin selects only one of them. "
+                   "Use a SYCL context associated with the selected backend.");
+#else
+    return "GPU";
+#endif
 }
 
 const std::string& RemoteContextImpl::get_device_name() const {

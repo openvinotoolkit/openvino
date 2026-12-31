@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
+
 #include "intel_gpu/runtime/device.hpp"
 #include "sycl_common.hpp"
 
@@ -16,6 +19,15 @@
 namespace cldnn {
 namespace ocl { struct ocl_device; }
 namespace sycl {
+
+bool matches_build_config(uint32_t vendor_id, ::sycl::backend backend) noexcept;
+
+// Parses the PCI address of a device, unset if the backend does not provide it or it is malformed
+std::optional<pci_bus_info> get_pci_bus_info(const ::sycl::device& device);
+
+// The UUID of the physical device behind a device, unset if the backend does not provide it, i.e. the device lacks
+// the aspect or reports a UUID of zeros. A failed query of the driver is left to the caller.
+std::optional<ov::device::UUID> get_device_uuid(const ::sycl::device& device);
 
 struct sycl_device : public device {
 public:
