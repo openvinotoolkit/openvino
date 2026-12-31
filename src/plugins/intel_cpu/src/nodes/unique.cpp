@@ -413,7 +413,7 @@ void Unique::slicedTensorExec() {
         });
     }
 
-    const auto uniqueLenIB = uniqueLen * sizeof(T);
+    const auto uniqueLenIB = uniqueLen * sizeof(int);
 
     if (sorted) {
         const auto dstUniDataLen = dstOuterStep * outerLen;
