@@ -220,7 +220,10 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
             const float ds = SCALE_M2(d);
             gm2 += s[3] + (s[0] > 0.f ? (M2_UNIT * d) * (s[0] * d) : 0.f);
+#if INPUT0_TYPE_SIZE == 4
+            // The scaled M2 is only used for f32; it stays 0 for f16.
             gm2s += fma(s[0] * ds, ds, s[4]);
+#endif
         }
         float gh = rh, gl = rl + rel;
         FUNC_CALL(mvn_fsv16_two_sum)(&gh, &gl);
@@ -274,7 +277,10 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
         const float ds = SCALE_M2(d);
         m2 += s[3] + (s[0] > 0.f ? (M2_UNIT * d) * (s[0] * d) : 0.f);
+#if INPUT0_TYPE_SIZE == 4
+        // The scaled M2 is only used for f32; it stays 0 for f16.
         m2s += fma(s[0] * ds, ds, s[4]);
+#endif
     }
     float hi = rh, lo = rl + rel;
     FUNC_CALL(mvn_fsv16_two_sum)(&hi, &lo);
