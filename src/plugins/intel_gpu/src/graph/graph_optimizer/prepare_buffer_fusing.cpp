@@ -33,6 +33,7 @@
 #endif
 #include <algorithm>
 #include <list>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -492,6 +493,47 @@ static bool requires_contiguous_input(const program_node& node) {
            ((node.is_type<rms>() || node.is_type<mvn>()) && has_fused_dynamic_quantize(node));
 }
 
+// A reshape is only marked as optimized after the crops are handled, so by type it may forward the padded view. The one
+// reshape known to execute and to write an unpadded buffer is a base-mode network output: an output is never optimized,
+// base mode drops the input padding, and its own output padding is final unless a crop feeds it directly (the crop pass
+// then writes the crop padding into that layout).
+static bool may_forward_crop_padding(const program_node& node) {
+    if (node.can_be_optimized()) {
+        return true;
+    }
+    if (!node.is_type<reshape>()) {
+        return false;
+    }
+    const auto& reshape_node = node.as<reshape>();
+    if (!node.is_output() || reshape_node.get_primitive()->mode != reshape::reshape_mode::base || reshape_node.input().is_type<crop>() ||
+        !node.is_valid_output_layout()) {
+        return true;
+    }
+    const auto& pad = node.get_output_layout().data_padding;
+    return pad || pad.is_dynamic();
+}
+
+// The padded view of an in-place crop is passed on unchanged by the consumers that are optimized out, so the first
+// consumer that is executed is the one that has to read it. Each node is expanded once: the walk runs for every crop at
+// every inference and nodes that skip at runtime can reconverge.
+bool crop_in_place_optimization::feeds_contiguous_input_consumer(const program_node& node) {
+    std::vector<const program_node*> pending{&node};
+    std::unordered_set<const program_node*> visited{&node};
+    while (!pending.empty()) {
+        const auto* producer = pending.back();
+        pending.pop_back();
+        for (const auto* user : producer->get_users()) {
+            if (requires_contiguous_input(*user)) {
+                return true;
+            }
+            if (may_forward_crop_padding(*user) && visited.insert(user).second) {
+                pending.push_back(user);
+            }
+        }
+    }
+    return false;
+}
+
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
                                                                      const layout& input_layout) {
     auto format = crop_layout.format;
@@ -618,6 +660,12 @@ bool crop_in_place_optimization::match(const program_node& node,
         return false;
     }
 
+    // Kernels that assume contiguous input do not read dynamic padding. This runs at build time and at runtime,
+    // where the nodes marked as skippable after prepare_buffer_fusing are known.
+    if (dyn_aware && feeds_contiguous_input_consumer(node)) {
+        return false;
+    }
+
     const auto& crop_layout = crop_params.get_output_layout();
     for (const auto* user : node.get_users()) {
         // If the user node's output shape is already static, the padding
@@ -640,8 +688,7 @@ bool crop_in_place_optimization::match(const program_node& node,
         // If the input tensor of convolution includes dynamic padding, there is an issue
         // where the total size of tensor is not properly calculated and becomes 0
         // It causes issue for internal buffer allocation during runtime
-        // TODO: Need to allow optimization for gemm user
-        if (dyn_aware && (user->is_type<convolution>() || user->is_type<gemm>())) {
+        if (dyn_aware && user->is_type<convolution>()) {
             return false;
         }
         if (user->is_type<reshape>()) {
@@ -876,13 +923,6 @@ bool crop_in_place_optimization::update_in_place_crop_padding_along_feature(cons
             // scaling cannot be represented on the L (batch) axis.
             const bool is_axis1_size1_squeeze = reshape_mode == reshape::reshape_mode::base && crop_axis == 1 && crop_dim_val == 1 &&
                                                 reshape_ps.size() + 1 == crop_ps.size() && reshape_ps.size() >= 2 && reshape_ps[1].is_static();
-
-            const auto& reshape_users = user_info.first->get_users();
-            const bool feeds_unsafe_consumer = std::any_of(reshape_users.begin(), reshape_users.end(),
-                [](const program_node* user) { return requires_contiguous_input(*user); });
-            if (feeds_unsafe_consumer) {
-                return false;
-            }
 
             if (is_axis1_size1_squeeze) {
                 const auto h_size = reshape_ps[1].get_length();
