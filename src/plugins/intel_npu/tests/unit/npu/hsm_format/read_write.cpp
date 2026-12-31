@@ -42,7 +42,7 @@ class IncompatibleRuntimeRequirementsWriter : public ov::runtime::hsm::ISectionE
 public:
     void encode(const ov::runtime::hsm::SectionSink& sink) const override {
         const std::string content("version=1.0");
-        sink({reinterpret_cast<const std::byte*>(content.data()), content.size()});
+        sink(ov::util::as_memory_view(content));
     }
 };
 

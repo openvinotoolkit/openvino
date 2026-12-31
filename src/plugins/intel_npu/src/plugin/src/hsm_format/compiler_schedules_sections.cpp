@@ -102,7 +102,7 @@ void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) c
         encrypted_payload = m_encryption_callback(tmp_plain_payload);  // +2x blob size
     }  // -1x blob size when deallocating temporary blob string
 
-    sink({reinterpret_cast<const std::byte*>(encrypted_payload.c_str()), encrypted_payload.size()});
+    sink(ov::util::as_memory_view(encrypted_payload));
 }
 
 void ELFMainScheduleSection::set_graph(const std::shared_ptr<IGraph>& graph) {
@@ -276,7 +276,7 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
             for (auto& init_size : init_sizes) {
                 encrypted_payload = m_encryption_callback(
                     tmp_plain_payload.substr(cursor, init_size));  // +2x single init schedule size
-                sink({reinterpret_cast<const std::byte*>(encrypted_payload.c_str()), encrypted_payload.size()});
+                sink(ov::util::as_memory_view(encrypted_payload));
 
                 cursor += init_size;
                 init_size = encrypted_payload.size();  // The final init size should correspond to the encrypted content
@@ -286,11 +286,11 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
 
     // Go back and write the sizes of the init schedules
     for (const uint64_t init_size : init_sizes) {
-        sink({reinterpret_cast<const std::byte*>(&init_size), sizeof(init_size)});
+        sink(ov::util::as_memory_view(init_size));
         m_logger.debug("Init size %" PRIu64 " written", init_size);
     }
 
-    sink({reinterpret_cast<const std::byte*>(&number_of_inits), sizeof(number_of_inits)});
+    sink(ov::util::as_memory_view(number_of_inits));
 }
 
 void ELFInitSchedulesSection::set_graph(const std::shared_ptr<IGraph>& weightless_graph) {

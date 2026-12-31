@@ -33,11 +33,11 @@ void write_requirements_entry(const ov::runtime::hsm::SectionSink& sink,
                               std::string_view value,
                               const bool is_first_entry = false) {
     if (!is_first_entry) {
-        sink({reinterpret_cast<const std::byte*>(&REQUIREMENTS_SEPARATOR), sizeof(REQUIREMENTS_SEPARATOR)});
+        sink(ov::util::as_memory_view(REQUIREMENTS_SEPARATOR));
     }
-    sink({reinterpret_cast<const std::byte*>(key.data()), key.size()});
-    sink({reinterpret_cast<const std::byte*>(&KEY_VALUE_SEPARATOR), sizeof(KEY_VALUE_SEPARATOR)});
-    sink({reinterpret_cast<const std::byte*>(value.data()), value.size()});
+    sink(ov::util::as_memory_view(key));
+    sink(ov::util::as_memory_view(KEY_VALUE_SEPARATOR));
+    sink(ov::util::as_memory_view(value));
 }
 
 bool unknown_token_in_cre(const CRE& cre) {

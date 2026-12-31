@@ -25,8 +25,8 @@ IOLayoutsSection::IOLayoutsSection(std::vector<ov::Layout> input_layouts, std::v
 void IOLayoutsSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     const auto number_of_input_layouts = static_cast<uint32_t>(m_input_layouts.size());
     const auto number_of_output_layouts = static_cast<uint32_t>(m_output_layouts.size());
-    sink({reinterpret_cast<const std::byte*>(&number_of_input_layouts), sizeof(number_of_input_layouts)});
-    sink({reinterpret_cast<const std::byte*>(&number_of_output_layouts), sizeof(number_of_output_layouts)});
+    sink(ov::util::as_memory_view(number_of_input_layouts));
+    sink(ov::util::as_memory_view(number_of_output_layouts));
 
     m_logger.debug("Writting %" PRIu32 " input layouts and %" PRIu32 " output layouts",
                    number_of_input_layouts,
@@ -36,8 +36,8 @@ void IOLayoutsSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
         for (const ov::Layout& layout : layouts) {
             const std::string layout_string = layout.to_string();
             const uint16_t string_length = static_cast<uint16_t>(layout_string.size());
-            sink({reinterpret_cast<const std::byte*>(&string_length), sizeof(string_length)});
-            sink({reinterpret_cast<const std::byte*>(layout_string.c_str()), string_length});
+            sink(ov::util::as_memory_view(string_length));
+            sink(ov::util::as_memory_view(layout_string));
 
             m_logger.trace("Layout %s written", layout_string.data());
         }
