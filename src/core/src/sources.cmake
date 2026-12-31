@@ -370,6 +370,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/pattern/op/or.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pattern/op/pattern.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pattern/op/predicate.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pattern/op/repeat_branches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pattern/op/true.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pattern/op/wrap_type.cpp
     ${CMAKE_CURRENT_LIST_DIR}/preprocess/color_utils.cpp

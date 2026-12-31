@@ -16,6 +16,7 @@
 #include "openvino/core/log_util.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/pass/backward_graph_rewrite.hpp"
+#include "openvino/pass/pattern/op/repeat_branches.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/log.hpp"
 #include "perf_counters.hpp"
@@ -116,6 +117,9 @@ bool ov::pass::GraphRewrite::apply_matcher_passes(std::shared_ptr<Model> f,
         }
 
         auto root = matcher->get_pattern_value().get_node_shared_ptr();
+        if (auto repeat_branches = ov::as_type_ptr<pattern::op::RepeatBranches>(root)) {
+            root = repeat_branches->get_branch_pattern().get_node_shared_ptr();
+        }
         // pattern::op::AnyOutput operation automatically appends for multi output operations inside
         // Matcher and to gen actual root node we need to take it's parent.
         if (auto any_type = ov::as_type_ptr<pattern::op::AnyOutput>(root)) {

@@ -11,6 +11,7 @@
   - [Optional nodes and alternatives](#optional-nodes-and-alternatives)
   - [Shape symbols](#shape-symbols)
   - [Pattern blocks](#pattern-blocks)
+  - [Repeated branches with a shared input](#repeated-branches-with-a-shared-input)
 - [Writing the callback](#writing-the-callback)
 - [Modifying the graph](#modifying-the-graph)
 - [Documenting the pass](#documenting-the-pass)
@@ -259,6 +260,38 @@ For dynamic shapes, `ov::symbol::util::dims_are_equal` compares dimensions that 
 ### Pattern blocks
 
 Recurring subgraph shapes (compressed weights, dequantization chains, MLP blocks) are described once as a `pattern::op::Block` and reused. See [pattern_blocks/](../include/transformations/pattern_blocks/) — e.g. `CompressedWeightsBlock`. Add a new block instead of re-describing the same subgraph in a third pass.
+
+### Repeated branches with a shared input
+
+Wrap the branch pattern in `pattern::repeat_branches` when several branches must match and consume the same graph
+output. For example, `ReduceSum(Multiply(data_m, weight_m))` can be matched as a repeated group:
+
+```cpp
+auto data_m = pattern::any_input();
+auto weight_m = pattern::wrap_const();
+auto sum_m = pattern::wrap_type<ov::op::v1::ReduceSum>({
+    pattern::wrap_type<ov::op::v1::Multiply>({data_m, weight_m}),
+    pattern::any_input(),
+});
+auto group_m = pattern::repeat_branches(sum_m, data_m, /*min_count=*/2);
+
+auto matcher = std::make_shared<pattern::Matcher>(group_m, "FuseRepeatedBranches");
+register_matcher(matcher, [](pattern::Matcher& m) {
+    for (const auto& branch : m.get_pattern_value_maps())
+        replace_branch(branch);
+    return true;
+});
+```
+
+`repeat_branches` is a root pattern. It finds at least `min_count` branches by traversing consumers from the output
+matched by `data_m`, bounded by the branch pattern's depth. The shared anchor is the exact graph output (node and port);
+captures such as `weight_m` are independent for each branch. The current branch is included in
+`Matcher::get_pattern_value_maps()`. To avoid duplicate matches while `GraphRewrite` visits each branch root, only the
+lowest graph output in the group is accepted as the match root. The callback should rewrite all branches together.
+
+`GraphRewrite` dispatches on the branch root's op type, so the wrapper does not disable type-based matching. Constrain
+the other inputs of the anchor's consumer (here `weight_m = wrap_const()`): inputs of commutative ops are matched in any
+order, so with two `any_input()` labels the anchor may bind to the weight.
 
 ## Writing the callback
 
