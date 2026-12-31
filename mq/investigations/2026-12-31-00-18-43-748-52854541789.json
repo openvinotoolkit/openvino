@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-00-18-43-748-52854541789",
+  "timestamp": "2026-12-31T00:18:43.748Z",
+  "run_id": "52854541789",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52854541789",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39981",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39981",
+  "author": "osabnis",
+  "category": "Code Issue",
+  "title": "CPU multi-app threading test reports 2 streams instead of 4 on Windows",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "The parallel CPU functional step reported one failing test; the same 4-versus-2 ov::num_streams assertion fired twice."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exited 1 after CPU functional tests failed; not an independent failure."
+    }
+  ],
+  "key_errors": [
+    "src\\plugins\\intel_cpu\\tests\\functional\\shared_tests_instances\\behavior\\ov_plugin\\core_threading_tests.cpp(71): error: Expected equality of these values:\n  static_cast<int32_t>(numThreads)\n    Which is: 4\n  compiledModel.get_property(ov::num_streams)\n    Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_, where GetParam() = (\"CPU\", { (\"PERF_COUNT\", YES) }) (112 ms)"
+  ],
+  "root_cause": "At core_threading_tests.cpp:60–71, the test requests four streams from a single-convolution model with CPU pinning off and requires the compiled model to report exactly four. The assertion fires before inference in both the sync-disabled and sync-enabled compilations (lines 122–123); each reports two streams. A topology-sensitive stream planning or test-expectation mismatch on Windows is the leading explanation. CI does not show the effective CPU topology or the policy branch that selected two streams, so whether the plugin or the test violates the contract is unconfirmed. The eight changed files in the tested commit are all Intel GPU files, and the identical CPU failure predates this run on several unrelated PRs; the GPU diff does not explain the failure.",
+  "reproduction_steps": "Not run locally. On comparable Windows VS 2022 Release hardware, build or install the CPU functional tests for the merge-group commit and its base. Initialize the matching build environment and run `ov_cpu_func_tests.exe --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams*` on both builds. Record the requested/effective streams, visible processor topology, and CPU affinity for both sync modes. If isolated runs pass, compare under the CI suite-level parallel load.",
+  "recommended_actions": [
+    "Route to Intel CPU maintainers. Compare the merge-group and base builds on the same Windows worker and identify the last green baseline with matching topology.",
+    "Trace the four-to-two decision in CPU stream planning. If reduction is valid, use an independent topology-based precondition or test on a worker that can supply four streams; if explicit four streams should be honored, fix the planner. Keep the concurrency barrier and output comparison intact.",
+    "Do not automatically rerun or change the GPU PR for this assertion. Treat any temporary skip as narrow, tracked, and time-limited."
+  ],
+  "prevention_strategies": "Run the concurrency test on an explicit four-stream-capable Windows configuration and cover topology-constrained stream planning separately with a controlled fixture. Include requested/effective streams and visible CPU topology in assertion diagnostics.",
+  "historical_context": "Seven previous investigations match this exact signature; the most recent prior run was 52839431674 on PR #41163, and run 52793239342 already recorded it for PR #39981. No resolution is recorded in memory; exact test-symbol search found no matching GitHub issue."
+}
