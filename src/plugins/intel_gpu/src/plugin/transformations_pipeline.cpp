@@ -119,6 +119,7 @@
 #include "plugin/transformations/fc_convert_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
+#include "plugin/transformations/fully_connected_unbind_split.hpp"
 #include "plugin/transformations/fuse_avg_down.hpp"
 #include "plugin/transformations/fuse_atan2_decomposed.hpp"
 #include "plugin/transformations/fuse_grouped_depth_to_space.hpp"
@@ -2132,6 +2133,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (!disable_horizontal_fc_fusion) {
             const bool evict_folded_weights = config.get_offload_ratio() == 0;
             manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
+
+            // The split adds weight Constants that are not in the weights blob, so it is off with weightless
+            // caching or weight offload.
+            const bool weightless_cache_enabled = config.get_enable_weightless() || config.get_offload_ratio() > 0;
+            const bool immad_fc_path = device_info.arch >= cldnn::gpu_arch::xe_lp && device_info.supports_immad;
+            if (immad_fc_path && !weightless_cache_enabled) {
+                manager.register_pass<ov::intel_gpu::FullyConnectedUnbindSplit>();
+            }
 
             if (config.get_enable_lora_operation()) {
                 manager.register_pass<ov::intel_gpu::LoRASubgraphHorizontalFusion>();
