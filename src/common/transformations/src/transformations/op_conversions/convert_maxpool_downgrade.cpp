@@ -4,35 +4,30 @@
 
 #include "transformations/op_conversions/convert_maxpool_downgrade.hpp"
 
+#include <cstdint>
+#include <vector>
+
 #include "itt.hpp"
-#include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
-#include "openvino/op/avg_pool.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/op/convert_like.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/greater.hpp"
 #include "openvino/op/max_pool.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/pad.hpp"
-#include "openvino/op/range.hpp"
-#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
-#include "openvino/op/subtract.hpp"
-#include "openvino/pass/manager.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/pass/visualize_tree.hpp"
 
 using ov::pass::pattern::Matcher;
 using ov::pass::pattern::wrap_type;
 
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
+namespace v3 = ov::op::v3;
 namespace v8 = ov::op::v8;
 namespace v14 = ov::op::v14;
+
 ov::pass::ConvertMaxPool8ToMaxPool1::ConvertMaxPool8ToMaxPool1() {
     MATCHER_SCOPE(ConvertMaxPool8ToMaxPool1);
 
@@ -73,107 +68,135 @@ ov::pass::ConvertMaxPool14ToMaxPool8::ConvertMaxPool14ToMaxPool8() {
     const auto max_pool_v14_pattern = wrap_type<v14::MaxPool>();
 
     const matcher_pass_callback callback = [=, this](Matcher& m) {
-        using v0::Constant;
-        using v0::Concat;
-        using v1::Subtract;
-        using v1::Multiply;
-        using v1::Greater;
-        using v1::Select;
-        using v1::ConvertLike;
-        using v1::Add;
-        using ov::op::v3::ShapeOf;
-        using ov::op::v4::Range;
-        using v8::Gather;
-        using ov::op::v12::Pad;
-
         const auto max_pool_v14 = ov::as_type_ptr<v14::MaxPool>(m.get_match_root());
         if (!max_pool_v14 || transformation_callback(max_pool_v14)) {
             return false;
         }
+
         const auto rounding_type_v14 = max_pool_v14->get_rounding_type();
-        std::shared_ptr<v8::MaxPool> max_pool_v8;
+        const auto rounding_type_v8 =
+            rounding_type_v14 == ov::op::RoundingType::CEIL_TORCH ? ov::op::RoundingType::CEIL : rounding_type_v14;
+        const auto input = max_pool_v14->input_value(0);
+        const auto auto_pad = max_pool_v14->get_auto_pad();
+
         NodeRegistry node_registry;
+        const auto max_pool_v8 = node_registry.make<v8::MaxPool>(input,
+                                                                 max_pool_v14->get_strides(),
+                                                                 max_pool_v14->get_dilations(),
+                                                                 max_pool_v14->get_pads_begin(),
+                                                                 max_pool_v14->get_pads_end(),
+                                                                 max_pool_v14->get_kernel(),
+                                                                 rounding_type_v8,
+                                                                 auto_pad,
+                                                                 max_pool_v14->get_index_element_type(),
+                                                                 max_pool_v14->get_axis());
+
+        ov::Output<ov::Node> values_out = max_pool_v8->output(0);
+        ov::Output<ov::Node> indices_out = max_pool_v8->output(1);
+        bool sliced = false;
+
         if (rounding_type_v14 == ov::op::RoundingType::CEIL_TORCH) {
-            auto input = max_pool_v14->input_value(0);
-            const auto strides = max_pool_v14->get_strides();
-            const auto padding_begin = max_pool_v14->get_pads_begin();
-            const auto padding_begin_node =
-                node_registry.make<Constant>(element::i32, Shape{padding_begin.size()}, padding_begin);
-            const auto padding_end = max_pool_v14->get_pads_end();
-            const auto padding_end_node =
-                node_registry.make<Constant>(element::i32, Shape{padding_end.size()}, padding_end);
-            const auto zero = node_registry.make<Constant>(element::i32, Shape{}, 0);
-            const auto one = node_registry.make<Constant>(element::i32, Shape{}, 1);
-            const auto two = node_registry.make<Constant>(element::i32, Shape{}, 2);
+            // Unlike CEIL_TORCH, CEIL keeps a last window starting in the right padding; slice it off.
+            const auto& kernel = max_pool_v14->get_kernel();
+            const auto& strides = max_pool_v14->get_strides();
+            const auto& dilations = max_pool_v14->get_dilations();
+            const auto& pads_begin = max_pool_v14->get_pads_begin();
+            const auto& pads_end = max_pool_v14->get_pads_end();
+            const auto& shape_in = input.get_partial_shape();
+            const auto& shape_v14 = max_pool_v14->get_output_partial_shape(0);
+            const auto& shape_v8 = max_pool_v8->get_output_partial_shape(0);
+            const auto spatial = kernel.size();
 
-            const auto pads_size = max_pool_v14->get_pads_begin().size();
-            const auto pads_len = node_registry.make<Constant>(element::i32, Shape{}, pads_size);
-            const auto pads_remaining =
-                node_registry.make<Constant>(element::i32, Shape{2}, std::vector<int64_t>{0, 0});
+            std::vector<int64_t> axes, offsets, steps, stops;
+            bool static_stops = true;
 
-            // gather input spatial dims and prepare for compare as values (in_dim + pad)
-            const auto end = node_registry.make<Constant>(element::i32, Shape{}, pads_size + 2);
-            const auto dim_idxs = node_registry.make<Range>(two, end, one, element::i32);
-            const auto shape = node_registry.make<ShapeOf>(input, element::i32);
-            const auto gth_in_dims = node_registry.make<Gather>(shape, dim_idxs, zero);
-            const auto in_left_padded = node_registry.make<Add>(gth_in_dims, padding_begin_node);
+            for (size_t i = 0; i < spatial; ++i) {
+                const auto axis = static_cast<int64_t>(2 + i);
+                const bool is_static = shape_in.rank().is_static() && shape_v14.rank().is_static() &&
+                                       shape_v8.rank().is_static() && shape_in[axis].is_static() &&
+                                       shape_v14[axis].is_static() && shape_v8[axis].is_static();
+                if (is_static) {
+                    const auto out_v14 = shape_v14[axis].get_length();
+                    const auto out_v8 = shape_v8[axis].get_length();
+                    if (out_v14 < out_v8) {
+                        stops.push_back(out_v14);
+                        // Makes the runtime bound below evaluate to the exact static extent.
+                        offsets.push_back(out_v14 - shape_in[axis].get_length());
+                        steps.push_back(1);
+                        axes.push_back(axis);
+                    }
+                    continue;
+                }
 
-            // gather output spatial dims and prepare it for compare as values (out_dim - 1) * stride
-            const auto mp = node_registry.make<v8::MaxPool>(input,
-                                                            max_pool_v14->get_strides(),
-                                                            max_pool_v14->get_dilations(),
-                                                            max_pool_v14->get_pads_begin(),
-                                                            max_pool_v14->get_pads_end(),
-                                                            max_pool_v14->get_kernel(),
-                                                            ov::op::RoundingType::CEIL);
-            const auto shape_of_mp = node_registry.make<ShapeOf>(mp, element::i32);
-            const auto gth_out_dims = node_registry.make<Gather>(shape_of_mp, dim_idxs, zero);
-            const auto out_sub_one = node_registry.make<Subtract>(gth_out_dims, one);
-            const auto stride_node = node_registry.make<Constant>(element::i32, Shape{strides.size()}, strides);
-            const auto out_mul_stride = node_registry.make<Multiply>(out_sub_one, stride_node);
+                const auto dilation = dilations.empty() ? size_t{1} : dilations[i];
+                const auto kernel_dilated = (kernel[i] - 1) * dilation + 1;
+                if (auto_pad == ov::op::PadType::EXPLICIT) {
+                    if (pads_end[i] >= kernel_dilated) {
+                        // With pads_end >= kernel_dilated, CEIL always adds one extra window.
+                        stops.push_back(-1);
+                        offsets.push_back(
+                            static_cast<int64_t>(pads_begin[i] + (pads_end[i] - kernel_dilated) + strides[i] - 1));
+                        steps.push_back(static_cast<int64_t>(strides[i]));
+                        axes.push_back(axis);
+                    } else if (pads_end[i] + strides[i] > kernel_dilated) {
+                        static_stops = false;
+                        offsets.push_back(static_cast<int64_t>(pads_begin[i] + strides[i] - 1));
+                        steps.push_back(static_cast<int64_t>(strides[i]));
+                        axes.push_back(axis);
+                    }
+                } else if (strides[i] > kernel_dilated) {
+                    // For VALID and SAME_UPPER/SAME_LOWER, CEIL_TORCH yields ceil(L / stride).
+                    static_stops = false;
+                    offsets.push_back(static_cast<int64_t>(strides[i] - 1));
+                    steps.push_back(static_cast<int64_t>(strides[i]));
+                    axes.push_back(axis);
+                }
+            }
 
-            // if (in_dim + pad) > ((out_dim - 1) * stride) sliding window in bound use end padding.
-            const auto in_gt_out = node_registry.make<Greater>(in_left_padded, out_mul_stride);
-            const auto selected_pads = node_registry.make<Select>(in_gt_out, padding_end_node, zero);
+            const bool values_used = !max_pool_v14->get_output_target_inputs(0).empty();
+            const bool indices_used = !max_pool_v14->get_output_target_inputs(1).empty();
+            if (!axes.empty() && (values_used || indices_used)) {
+                const auto axes_node = node_registry.make<v0::Constant>(element::i64, Shape{axes.size()}, axes);
+                ov::Output<ov::Node> stop;
+                if (static_stops) {
+                    stop = node_registry.make<v0::Constant>(element::i64, Shape{stops.size()}, stops);
+                } else {
+                    const auto shape = node_registry.make<v3::ShapeOf>(input, element::i64);
+                    const auto zero = node_registry.make<v0::Constant>(element::i64, Shape{}, 0);
+                    const auto lengths = node_registry.make<v8::Gather>(shape, axes_node, zero);
+                    const auto offsets_node =
+                        node_registry.make<v0::Constant>(element::i64, Shape{offsets.size()}, offsets);
+                    const auto shifted = node_registry.make<v1::Add>(lengths, offsets_node);
+                    const auto steps_node = node_registry.make<v0::Constant>(element::i64, Shape{steps.size()}, steps);
+                    stop = node_registry.make<v1::Divide>(shifted, steps_node);
+                }
+                const auto start = node_registry.make<v0::Constant>(element::i64, Shape{axes.size()}, 0);
+                const auto step = node_registry.make<v0::Constant>(element::i64, Shape{axes.size()}, 1);
 
-            // apply padding on input clear pads attribute
-            const auto pb = node_registry.make<Concat>(OutputVector{pads_remaining->output(0), padding_begin_node}, 0);
-            const auto pe = node_registry.make<Concat>(OutputVector{pads_remaining, selected_pads}, 0);
-            auto minus_inf =
-                node_registry.make<Constant>(element::f32, Shape{}, -std::numeric_limits<float>::infinity());
-            std::shared_ptr<ov::Node> convert_like_node = node_registry.make<ConvertLike>(minus_inf, input);
-            const auto pad_node = node_registry.make<Pad>(input, pb, pe, convert_like_node, op::PadMode::CONSTANT);
-            auto pads_begin = max_pool_v14->get_pads_begin();
-            auto pads_end = max_pool_v14->get_pads_end();
-            std::fill_n(pads_begin.begin(), pads_begin.size(), 0);
-            std::fill_n(pads_end.begin(), pads_end.size(), 0);
-
-            max_pool_v8 = node_registry.make<v8::MaxPool>(pad_node,
-                                                          max_pool_v14->get_strides(),
-                                                          max_pool_v14->get_dilations(),
-                                                          pads_begin,
-                                                          pads_end,
-                                                          max_pool_v14->get_kernel(),
-                                                          ov::op::RoundingType::CEIL,
-                                                          ov::op::PadType::EXPLICIT,
-                                                          max_pool_v14->get_index_element_type(),
-                                                          max_pool_v14->get_axis());
-            copy_runtime_info(max_pool_v14, node_registry.get());
-        } else {
-            max_pool_v8 = std::make_shared<v8::MaxPool>(max_pool_v14->input_value(0),
-                                                        max_pool_v14->get_strides(),
-                                                        max_pool_v14->get_dilations(),
-                                                        max_pool_v14->get_pads_begin(),
-                                                        max_pool_v14->get_pads_end(),
-                                                        max_pool_v14->get_kernel(),
-                                                        rounding_type_v14,
-                                                        max_pool_v14->get_auto_pad(),
-                                                        max_pool_v14->get_index_element_type(),
-                                                        max_pool_v14->get_axis());
-            copy_runtime_info(max_pool_v14, max_pool_v8);
+                if (values_used) {
+                    values_out = node_registry.make<v8::Slice>(max_pool_v8->output(0), start, stop, step, axes_node);
+                }
+                if (indices_used) {
+                    indices_out = node_registry.make<v8::Slice>(max_pool_v8->output(1), start, stop, step, axes_node);
+                }
+                sliced = true;
+            }
         }
-        max_pool_v8->set_friendly_name(max_pool_v14->get_friendly_name());
-        replace_node(max_pool_v14, max_pool_v8);
+
+        const auto& orig_name = max_pool_v14->get_friendly_name();
+        if (!sliced) {
+            max_pool_v8->set_friendly_name(orig_name);
+        } else if (values_out.get_node() != max_pool_v8.get() && indices_out.get_node() != max_pool_v8.get()) {
+            values_out.get_node()->set_friendly_name(orig_name + ".0");
+            indices_out.get_node()->set_friendly_name(orig_name + ".1");
+        } else if (values_out.get_node() != max_pool_v8.get()) {
+            values_out.get_node()->set_friendly_name(orig_name);
+        } else {
+            indices_out.get_node()->set_friendly_name(orig_name);
+        }
+
+        copy_runtime_info(max_pool_v14, node_registry.get());
+        replace_node(max_pool_v14, {values_out, indices_out});
         max_pool_v14->clear_control_dependencies();
         return true;
     };
