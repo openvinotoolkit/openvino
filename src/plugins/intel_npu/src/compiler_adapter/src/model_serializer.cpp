@@ -709,15 +709,30 @@ std::string serializeConfig(const Config& originalConfig,
     // Compiler log level decoupling: the compiler only understands the LOG_LEVEL key. When the user explicitly set
     // NPU_COMPILE_LOG_LEVEL, copy the config and overwrite LOG_LEVEL on the copy with that (resolved) value, then
     // use the copy for the remainder of this function so every subsequent read observes the compiler-specific
-    // level instead of the plugin one. When NPU_COMPILE_LOG_LEVEL is unset, no copy
-    // is made and the compiler keeps inheriting the plugin LOG_LEVEL exactly as before.
-    std::optional<Config> configWithCompileLogLevel;
+    // level instead of the plugin one.
+    std::optional<Config> normalizedConfig;
+    auto ensureConfigCopy = [&]() -> Config& {
+        if (!normalizedConfig.has_value()) {
+            normalizedConfig = originalConfig;
+        }
+        return *normalizedConfig;
+    };
+
     if (originalConfig.has<COMPILE_LOG_LEVEL>()) {
-        configWithCompileLogLevel = originalConfig;
-        configWithCompileLogLevel->update(ov::log::level.name(), originalConfig.get<COMPILE_LOG_LEVEL>());
-        configWithCompileLogLevel->remove(ov::intel_npu::compile_log_level.name());
+        auto& copy = ensureConfigCopy();
+        copy.update(ov::log::level.name(), originalConfig.get<COMPILE_LOG_LEVEL>());
+        copy.remove(ov::intel_npu::compile_log_level.name());
     }
-    const Config& config = configWithCompileLogLevel.has_value() ? *configWithCompileLogLevel : originalConfig;
+
+    // Forward the plugin's default NPU_QDQ_OPTIMIZATION value explicitly when the user did not set it and
+    // the compiler supports the option, so compilers with a different internal default stay aligned with
+    // QDQ_OPTIMIZATION::defaultValue() (false / "NO").
+    if (!originalConfig.has<QDQ_OPTIMIZATION>() && originalConfig.hasOpt(ov::intel_npu::qdq_optimization.name()) &&
+        isOptionSupportedByCompiler && isOptionSupportedByCompiler(ov::intel_npu::qdq_optimization.name())) {
+        ensureConfigCopy().update(ov::intel_npu::qdq_optimization.name(), QDQ_OPTIMIZATION::defaultValue());
+    }
+
+    const Config& config = normalizedConfig.has_value() ? *normalizedConfig : originalConfig;
 
     std::string content = {};
 
