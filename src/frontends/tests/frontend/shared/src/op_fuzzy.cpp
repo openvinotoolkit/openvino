@@ -9,6 +9,7 @@
 #include "common_test_utils/test_case.hpp"
 #include "common_test_utils/test_control.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "utils.hpp"
 
 using namespace ov::frontend;
@@ -71,6 +72,8 @@ void FrontEndFuzzyOpTest::runConvertedModel(const std::shared_ptr<ov::Model> mod
 
         if (input_dtype == ov::element::f32) {
             addInputOutput<float>(input, testCase, true);
+        } else if (input_dtype == ov::element::f16) {
+            addInputOutput<ov::float16>(input, testCase, true);
         } else if (input_dtype == ov::element::i32) {
             addInputOutput<int32_t>(input, testCase, true);
         } else if (input_dtype == ov::element::i64) {
@@ -91,6 +94,9 @@ void FrontEndFuzzyOpTest::runConvertedModel(const std::shared_ptr<ov::Model> mod
         auto outputDtype = results[i]->get_element_type();
         if (outputDtype == ov::element::f32) {
             addInputOutput<float>(output, testCase, false);
+            useFloatTest = true;
+        } else if (outputDtype == ov::element::f16) {
+            addInputOutput<ov::float16>(output, testCase, false);
             useFloatTest = true;
         } else if (outputDtype == ov::element::i32) {
             addInputOutput<int32_t>(output, testCase, false);
