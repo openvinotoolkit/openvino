@@ -51,6 +51,18 @@ static int get_cl_map_type(mem_lock_type type) {
     }
 }
 
+static void CL_CALLBACK release_host_owner(cl_mem /*buffer*/, void* user_data) {
+    delete static_cast<std::shared_ptr<const void>*>(user_data);
+}
+
+void gpu_buffer::retain_host_owner(std::shared_ptr<const void> owner) {
+    // Sub-buffers and queued commands can outlive the C++ wrapper.
+    auto holder = std::make_unique<std::shared_ptr<const void>>(std::move(owner));
+    const auto err = clSetMemObjectDestructorCallback(_buffer.get(), release_host_owner, holder.get());
+    OPENVINO_ASSERT(err == CL_SUCCESS, "Failed to retain imported host storage, OpenCL error ", err);
+    holder.release();
+}
+
 gpu_buffer::gpu_buffer(ocl_engine* engine, const layout& layout) : memory(engine, layout, allocation_type::cl_mem, nullptr) {
     const auto actual_bytes_count = std::max<size_t>(_bytes_count, 1);
     _buffer = cl::Buffer(engine->get_cl_context(), CL_MEM_READ_WRITE, actual_bytes_count);

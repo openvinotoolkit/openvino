@@ -47,6 +47,11 @@ struct memory {
     memory(engine* engine, const layout& layout, allocation_type type, std::shared_ptr<MemoryTracker> mem_tracker);
 
     virtual ~memory() = default;
+
+    // Keep imported storage alive until the native allocation and all its views are released.
+    virtual void retain_host_owner(std::shared_ptr<const void> /*owner*/) {
+        OPENVINO_THROW("Host storage retention is unsupported for this memory type");
+    }
     virtual void* lock(const stream& stream, mem_lock_type type = mem_lock_type::read_write) = 0;
     virtual void unlock(const stream& stream) = 0;
     virtual event::ptr fill(stream& stream, unsigned char pattern, const std::vector<event::ptr>& dep_events = {}, bool blocking = true) = 0;

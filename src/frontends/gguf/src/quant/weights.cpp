@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "openvino/core/except.hpp"
@@ -761,6 +762,34 @@ WeightTensors requantize_extracted_q8_0_groups(const WeightTensors& t) {
 
 }  // namespace
 
+namespace {
+// Marks the Constants of a weight subgraph that hold storage the frontend allocated itself: an integrated-GPU plugin
+// may then use that memory in place, because the Constant keeps it alive. The rt_info key is read in
+// src/plugins/intel_gpu/src/plugin/ops/constant.cpp.
+void mark_owned_host_memory(const std::shared_ptr<ov::Node>& node, const WeightTensors& tensors) {
+    if (!tensors.frontend_allocated)
+        return;
+    std::vector<ov::Node*> stack{node.get()};
+    std::unordered_set<ov::Node*> seen;
+    while (!stack.empty()) {
+        auto* current = stack.back();
+        stack.pop_back();
+        if (!seen.insert(current).second)
+            continue;
+        if (auto* constant = ov::as_type<ov::op::v0::Constant>(current)) {
+            for (const auto* tensor : {&tensors.weight, &tensors.scales, &tensors.zero_point}) {
+                if (*tensor && constant->get_data_ptr() == tensor->data() &&
+                    constant->get_byte_size() == tensor->get_byte_size())
+                    constant->get_rt_info()["owned_host_memory"] = true;
+            }
+            continue;
+        }
+        for (const auto& input : current->input_values())
+            stack.push_back(input.get_node());
+    }
+}
+}  // namespace
+
 std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
                                            GgufTensorType qtype,
                                            const std::string& name) {
@@ -809,6 +838,7 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
                                   (fractional_zp && node_et.bitwidth() >= 4);
         node = make_compressed(tensors, node_et, explicit_f32);
     }
+    mark_owned_host_memory(node, tensors);
     node->set_friendly_name(name);
     return node;
 }

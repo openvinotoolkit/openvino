@@ -31,6 +31,7 @@ struct lockable_gpu_mem {
 };
 
 struct gpu_buffer : public lockable_gpu_mem, public memory {
+    void retain_host_owner(std::shared_ptr<const void> owner) override;
     gpu_buffer(ocl_engine* engine, const layout& new_layout, const cl::Buffer& buffer,
                std::shared_ptr<MemoryTracker> mem_tracker);
     gpu_buffer(ocl_engine* engine, const layout& layout);
