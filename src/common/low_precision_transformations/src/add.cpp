@@ -254,6 +254,18 @@ bool AddTransformation::canBeTransformed(const std::shared_ptr<Node>& layer) con
         return false;
     }
 
+    // transform() rebuilds this Add, the Multiply ops that feed it and the dequantization Subtract ops
+    // with NUMPY broadcasting
+    std::vector<std::shared_ptr<Node>> rebuiltOps = {layer, dequantization1.subtract, dequantization2.subtract};
+    for (size_t i = 0; i < layer->get_input_size(); ++i) {
+        rebuiltOps.push_back(ov::as_type_ptr<ov::opset1::Multiply>(layer->get_input_node_shared_ptr(i)));
+    }
+    if (std::any_of(rebuiltOps.begin(), rebuiltOps.end(), [](const std::shared_ptr<Node>& op) {
+            return (op != nullptr) && !NetworkHelper::broadcastsAsNumpy(op);
+        })) {
+        return false;
+    }
+
     return EltwiseBaseTransformation::canBeTransformed(layer);
 }
 

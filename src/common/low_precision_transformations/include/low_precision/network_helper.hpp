@@ -66,6 +66,9 @@ public:
 
     static size_t getGroupsCount(std::shared_ptr<Node> layer);
 
+    // return true if the eltwise aligns its inputs as NUMPY broadcasting does
+    static bool broadcastsAsNumpy(const std::shared_ptr<Node>& eltwise);
+
     static std::shared_ptr<Node> swapMultiplyAndAdd(std::shared_ptr<ov::opset1::Add> addAfterMultiply, const int multiplyBranch);
 
     static void copyInfo(const std::vector<std::shared_ptr<Node>>& sources, const std::vector<std::shared_ptr<Node>>& targets, bool overrideName = true);

@@ -72,9 +72,11 @@ std::shared_ptr<op::v0::FakeQuantize> makeFakeQuantize(const Output<Node>& input
         test::utils::make_fake_quantize(input, type, 256, {}, {low}, {high}, {low}, {high}));
 }
 
-std::shared_ptr<Node> applyScale(const Output<Node>& data) {
-    return std::make_shared<op::v1::Multiply>(data,
-                                              op::v0::Constant::create(element::f32, {1}, {dequantization_scale}));
+std::shared_ptr<Node> applyScale(const Output<Node>& data,
+                                 const Shape& scale_shape = Shape{1},
+                                 const op::AutoBroadcastSpec& autob = numpy_broadcast) {
+    const auto scale = op::v0::Constant::create(element::f32, scale_shape, {dequantization_scale});
+    return std::make_shared<op::v1::Multiply>(data, scale, autob);
 }
 
 std::shared_ptr<Model> getModel(
@@ -83,10 +85,12 @@ std::shared_ptr<Model> getModel(
     const std::shared_ptr<op::v0::Constant>& bias = op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f}),
     const op::AutoBroadcastSpec& autob = numpy_broadcast,
     bool bias_first = false,
-    bool keep_fq_output_precision = false) {
+    bool keep_fq_output_precision = false,
+    const Shape& scale_shape = Shape{1},
+    const op::AutoBroadcastSpec& scale_autob = numpy_broadcast) {
     const auto input = std::make_shared<op::v0::Parameter>(input_type, Shape{1, 3, 224, 224});
     const auto conv = makeConvolution(input, weights_type);
-    const auto scaled = applyScale(conv);
+    const auto scaled = applyScale(conv, scale_shape, scale_autob);
     const auto add = bias_first ? makeAdd(bias, scaled, autob) : makeAdd(scaled, bias, autob);
     const auto fq = makeFakeQuantize(add, input_type);
     fq->set_output_type(0, keep_fq_output_precision ? element::f32 : input_type, fq->get_output_shape(0));
@@ -163,6 +167,17 @@ TEST_F(ConvertConvolutionBiasTest, FqOutputDoesNotMatchActivationPrecision_NotAp
 TEST_F(ConvertConvolutionBiasTest, PdpdAxis1Bias_NotApplied) {
     const auto bias = op::v0::Constant::create(element::f32, {16}, {1.5f});
     model = getModel(element::u8, element::i8, bias, op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 1));
+}
+
+TEST_F(ConvertConvolutionBiasTest, PdpdAxis1Scale_NotApplied) {
+    model = getModel(element::u8,
+                     element::i8,
+                     op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f}),
+                     numpy_broadcast,
+                     /*bias_first=*/false,
+                     /*keep_fq_output_precision=*/false,
+                     Shape{16},
+                     op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 1));
 }
 
 }  // namespace
