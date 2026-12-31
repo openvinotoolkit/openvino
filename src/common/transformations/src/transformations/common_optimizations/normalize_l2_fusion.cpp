@@ -4,6 +4,7 @@
 
 #include "transformations/common_optimizations/normalize_l2_fusion.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -84,6 +85,39 @@ NormalizeL2Fusion::NormalizeL2Fusion() {
 
         if (!eps_attr || shape_size(eps_attr->get_shape()) > 1) {
             return false;
+        }
+
+        // NormalizeL2 always produces a tensor with the shape of its data input, and normalizes along `axes`
+        // as if the reduction kept the reduced dimensions. The matched subgraph is equivalent only if the
+        // final Divide/Multiply does not change the shape (e.g. due to a broadcasting eps constant) and the
+        // reduced tensor lines up with `data` after numpy broadcasting.
+        const auto& data_shape = data_input.get_partial_shape();
+        const auto& root_shape = m.get_match_root()->get_output_partial_shape(0);
+        if (data_shape.rank().is_dynamic() || root_shape.rank().is_dynamic() || !data_shape.compatible(root_shape)) {
+            return false;
+        }
+
+        const auto reduce_node = ov::as_type_ptr<v1::ReduceSum>(pattern_to_output.at(reduce_sum).get_node_shared_ptr());
+        OPENVINO_ASSERT(reduce_node, "NormalizeL2Fusion: matched reduce_sum is not a ReduceSum");
+        if (!reduce_node->get_keep_dims()) {
+            // Without keep_dims the reduced tensor is broadcast against the trailing dimensions of `data`,
+            // which matches the keep_dims semantics only when the leading axes 0..k-1 were reduced.
+            const auto rank = data_shape.rank().get_length();
+            auto axes_values = axes_input->cast_vector<int64_t>();
+            for (auto& axis : axes_values) {
+                if (axis < -rank || axis >= rank) {
+                    return false;
+                }
+                if (axis < 0) {
+                    axis += rank;
+                }
+            }
+            std::sort(axes_values.begin(), axes_values.end());
+            for (size_t i = 0; i < axes_values.size(); ++i) {
+                if (axes_values[i] != static_cast<int64_t>(i)) {
+                    return false;
+                }
+            }
         }
 
         const auto eps_attr_value = eps_attr->cast_vector<float>()[0];
