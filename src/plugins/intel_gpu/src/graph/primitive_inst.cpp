@@ -1498,16 +1498,19 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                     user->set_flag(ExecutionFlags::SHAPE_CHANGED);
                 }
                 user->_update_shape_done_by_other = true;
-                auto fc_impl_params = *user->_impl_params;
-                auto fc_input_layout = user->get_node().type()->get_fake_aligned_params(fc_impl_params).input_layouts[0];
-                if (fc_input_layout.bytes_count() > updated_layouts[dep_idx].bytes_count()) {
-                    GPU_DEBUG_TRACE_DETAIL << id() << ": increase output layout allocation size from " << actual_layouts[dep_idx].to_short_string() << " -> "
-                                           << fc_input_layout.to_short_string() << " to meet the input buffer alignment requirements for FC\n";
-                    updated_layouts[dep_idx] = fc_input_layout;
+                const bool feeds_first_fc_input = user->_deps[0].first == this;
+                if (feeds_first_fc_input) {
+                    auto fc_impl_params = *user->_impl_params;
+                    auto fc_input_layout = user->get_node().type()->get_fake_aligned_params(fc_impl_params).input_layouts[0];
+                    if (fc_input_layout.bytes_count() > updated_layouts[dep_idx].bytes_count()) {
+                        GPU_DEBUG_TRACE_DETAIL << id() << ": increase output layout allocation size from " << actual_layouts[dep_idx].to_short_string()
+                                               << " -> " << fc_input_layout.to_short_string() << " to meet the input buffer alignment requirements for FC\n";
+                        updated_layouts[dep_idx] = fc_input_layout;
+                    }
                 }
 
                 // dynamic quantization is only applied to activation of FC
-                if (get_node().is_type<dynamic_quantize>()) {
+                if (feeds_first_fc_input && get_node().is_type<dynamic_quantize>()) {
                     const auto& desc = get_node().as<dynamic_quantize>().get_primitive();
                     auto dyn_quan_layouts = dynamic_quantize_inst::__calc_output_layouts<ov::PartialShape>(get_node().as<dynamic_quantize>(),
                                                                                                             updated_layouts[dep_idx],
