@@ -4,6 +4,7 @@
 import numpy as np
 import pytest
 import torch
+from openvino import Core, PartialShape, convert_model
 
 from pytorch_layer_test_class import PytorchLayerTest
 
@@ -39,6 +40,15 @@ class aten_cummin_runtime_dim(torch.nn.Module):
     def forward(self, x, dim: int):
         values, indices = torch.cummin(x, dim)
         return values, indices
+
+
+class aten_cummax_scalar_in_loop(torch.nn.Module):
+    def forward(self, x):
+        y = x
+        for _ in range(3):
+            x = torch.sum(x + 1)
+            y = torch.cummax(x, 0)[0]
+        return x, y
 
 
 class TestCumMaxCumMin(PytorchLayerTest):
@@ -204,3 +214,43 @@ class TestCumMaxCumMinEmpty(PytorchLayerTest):
         # Without convert_model the shape is only known at runtime.
         self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"shape": shape})
+
+
+class TestCumMaxCumMinGraph:
+    @pytest.mark.parametrize("model", [aten_cummax_runtime_dim, aten_cummin_runtime_dim])
+    @pytest.mark.parametrize("shape,dim", [([2, 3], -4), ([2, 3], 2), ([0, 3], 2), ([], 1), ([], -2)])
+    @pytest.mark.parametrize("static_rank", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cum_extreme_runtime_dim_out_of_range(self, model, shape, dim, static_rank, ie_device, precision):
+        input_shape = PartialShape([-1] * len(shape)) if static_rank else PartialShape.dynamic()
+        ov_model = convert_model(torch.jit.script(model()), input=[(input_shape, np.float32), ([], np.int64)])
+        ov_model.reshape({0: PartialShape([-1] * len(shape))})
+        compiled = Core().compile_model(ov_model, ie_device)
+        with pytest.raises(RuntimeError):
+            compiled([np.zeros(shape, dtype=np.float32), np.array(dim, dtype=np.int64)])
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("length", [1, 2, 7])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cum_extreme_reshape(self, length, op, ie_device, precision):
+        # The axis can have another length after the model is reshaped, also if it had the length 1 at conversion.
+        model = aten_cum_extreme(op, 1)
+        ov_model = convert_model(model, example_input=torch.zeros(3, length), input=[3, length])
+        ov_model.reshape([3, 5])
+        x = np.array([[1, 3, 2, 3, 0], [5, 4, 3, 2, 1], [0, 1, 2, 3, 4]], dtype=np.float32)
+        values, indices = Core().compile_model(ov_model, ie_device)(x).to_tuple()
+        expected_values, expected_indices = model(torch.from_numpy(x))
+        np.testing.assert_array_equal(values, expected_values.numpy())
+        np.testing.assert_array_equal(indices, expected_indices.numpy())
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cummax_scalar_in_loop(self, ie_device, precision):
+        # The loop body returns both the input and the result of the operation, which must be different tensors.
+        model = torch.jit.script(aten_cummax_scalar_in_loop())
+        compiled = Core().compile_model(convert_model(model, input=[([], np.float32)]), ie_device)
+        x, y = compiled([np.array(1.5, dtype=np.float32)]).to_tuple()
+        assert x == 4.5
+        assert y == 4.5
