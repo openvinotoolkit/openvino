@@ -12,7 +12,7 @@
 
 namespace ov::op::internal {
 
-/// \brief MOECompressed experts that support compressed weights for GEMM3_SWIGLU MOE.
+/// \brief MOECompressed experts that support compressed weights for GEMM3_SWIGLU and GEMM2_ACT MOE.
 class TRANSFORMATIONS_API MOECompressed : public ov::op::internal::MOE {
 public:
     OPENVINO_OP("MOECompressed", "", ov::op::internal::MOE);
@@ -42,7 +42,8 @@ public:
     ///   1: routing_weights - [..., topk] normalized routing weights for selected experts.
     ///   2: router_topk_output_indices - [..., topk] indices of selected top-k experts
     ///   3: w0_weight - expert weights for first projection,
-    ///   shape [num_experts, inter_size, group_num, group_size]
+    ///   shape [num_experts, inter_size, group_num, group_size]; GEMM2_ACT has no gate: inputs 3-5 are empty inputs
+    ///   of dynamic element type
     ///   4: w0_scale - expert scale for first projection for compressed experts,
     ///   shape [num_experts, inter_size, group_num, 1]
     ///   5: w0_zp - expert zp for first projection for compressed experts,

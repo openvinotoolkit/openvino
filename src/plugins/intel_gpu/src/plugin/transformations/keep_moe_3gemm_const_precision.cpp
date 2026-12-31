@@ -17,7 +17,8 @@ namespace ov::intel_gpu {
 using namespace ov::pass::pattern;
 
 KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
-    // Any weight type: the routed and the shared experts may differ (e.g. u3 or 8-bit routed next to a 4-bit shared expert).
+    // Any weight type: the routed and the shared experts may differ (e.g. u3 or 8-bit routed next to a 4-bit shared expert),
+    // and GEMM2_ACT has an empty gate.
     auto wei_0_m = wrap_type<ov::op::v0::Constant>();
     auto wei_1_m = wrap_type<ov::op::v0::Constant>();
     auto wei_2_m = wrap_type<ov::op::v0::Constant>();
@@ -52,8 +53,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
         if (!moe_compressed || transformation_callback(moe_compressed)) {
             return false;
         }
-        // Only apply to GEMM3_SWIGLU (the 3-GEMM fused path)
-        if (moe_compressed->get_config().expert_type != ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU) {
+        // Only apply to the 3-GEMM fused path
+        if (!ov::op::internal::MOE::uses_gemm3_layout(moe_compressed->get_config().expert_type)) {
             return false;
         }
 

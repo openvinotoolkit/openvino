@@ -51,12 +51,17 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
         // The routed experts and the shared expert, if any, are validated independently: a shared expert compressed
         // otherwise than the routed ones runs on batched GEMV dispatches of its own.
         const bool has_shared = has_shared_expert(config, node.get_dependencies().size());
+        const bool has_gate = first_gemm(config) == 0;
+        // The kernels compute the shared expert as act(gate) * up
+        if (has_shared && !has_gate) {
+            return false;
+        }
         for (const bool shared : {false, true}) {
             if (shared && !has_shared) {
                 continue;
             }
             std::array<MoeGemmCompression, 3> gemms;
-            for (size_t gemm = 0; gemm < gemms.size(); ++gemm) {
+            for (size_t gemm = first_gemm(config); gemm < gemms.size(); ++gemm) {
                 const auto first = moe_weight_input(gemm, shared);
                 const auto zp = layout_of(first + 2);
                 const bool has_zp = gemm_has_zp(config.has_zp, zp);
@@ -76,6 +81,14 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
                                group_size,
                                k,
                                has_zp && zp.is_static() && zp.count() == 1};
+            }
+            if (!has_gate) {
+                // The u3 kernels compute act(gate) * up
+                if (gemms[1].weight == ov::element::u3) {
+                    return false;
+                }
+                // Up has the gate_up GEMV to itself, so there is no gate to agree with
+                gemms[0] = gemms[1];
             }
             if (!is_supported_expert_compression(gemms, ov::element::f16)) {
                 return false;

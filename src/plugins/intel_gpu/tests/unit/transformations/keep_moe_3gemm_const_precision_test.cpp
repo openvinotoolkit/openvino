@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -31,13 +32,14 @@ constexpr size_t group_size = 32;
 
 // An element::dynamic zero-point type builds the symmetric placeholder (has_zp=false). A shared expert of
 // shared_weight_type, with zero points of that type, is added unless it is element::dynamic; mark_shared marks its
-// weights and zero points.
+// weights and zero points. gateless builds the empty gate inputs of GEMM2_ACT.
 std::shared_ptr<ov::Model> make_moe_model(ov::element::Type weight_type,
                                           ov::element::Type zp_type,
                                           bool mark_weights = false,
                                           bool mark_zero_points = false,
                                           ov::element::Type shared_weight_type = ov::element::dynamic,
-                                          bool mark_shared = false) {
+                                          bool mark_shared = false,
+                                          bool gateless = false) {
     const bool has_zp = zp_type != ov::element::dynamic;
     const bool has_shared = shared_weight_type != ov::element::dynamic;
     auto hidden_states = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{4, hidden_size});
@@ -46,7 +48,14 @@ std::shared_ptr<ov::Model> make_moe_model(ov::element::Type weight_type,
 
     ov::OutputVector args{hidden_states, routing_weights, topk_indices};
     // {ofm, K} of gate, up and down.
-    for (const auto& [ofm, k] : {std::pair{inter_size, hidden_size}, std::pair{inter_size, hidden_size}, std::pair{hidden_size, inter_size}}) {
+    std::vector<std::pair<size_t, size_t>> gemms{{inter_size, hidden_size}, {inter_size, hidden_size}, {hidden_size, inter_size}};
+    if (gateless) {
+        gemms.erase(gemms.begin());
+        for (size_t i = 0; i < 3; ++i) {
+            args.push_back(ov::op::v0::Constant::create(ov::element::dynamic, ov::Shape{0}, {}));
+        }
+    }
+    for (const auto& [ofm, k] : gemms) {
         const size_t groups = k / group_size;
         auto weights = ov::op::v0::Constant::create(weight_type, ov::Shape{num_experts, ofm, groups, group_size}, {1});
         auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{num_experts, ofm, groups}, {0.01f});
@@ -76,6 +85,10 @@ std::shared_ptr<ov::Model> make_moe_model(ov::element::Type weight_type,
 
     MOECompressed::Config config;
     config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+    if (gateless) {
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM2_ACT;
+        config.activation_type = ov::op::internal::MOE::Activation_type::RELU_SQUARED;
+    }
     config.hidden_size = hidden_size;
     config.inter_size = inter_size;
     config.num_expert = num_experts;
@@ -100,6 +113,7 @@ struct KeepPrecisionCase {
     ov::element::Type weights;
     ov::element::Type zero_points;
     ov::element::Type shared = ov::element::dynamic;
+    bool gateless = false;
 };
 
 bool is_4bit(ov::element::Type type) {
@@ -107,7 +121,13 @@ bool is_4bit(ov::element::Type type) {
 }
 
 std::shared_ptr<ov::Model> make_moe_model(const KeepPrecisionCase& c, bool marked) {
-    return make_moe_model(c.weights, c.zero_points, marked && is_4bit(c.weights), marked && is_4bit(c.zero_points), c.shared, marked && is_4bit(c.shared));
+    return make_moe_model(c.weights,
+                          c.zero_points,
+                          marked && is_4bit(c.weights),
+                          marked && is_4bit(c.zero_points),
+                          c.shared,
+                          marked && is_4bit(c.shared),
+                          c.gateless);
 }
 
 std::string case_name(const testing::TestParamInfo<KeepPrecisionCase>& info) {
@@ -149,6 +169,9 @@ TEST_P(KeepMOE3GemmConstPrecisionUnmarkedTest, Unmarked) {
             EXPECT_FALSE(ov::is_keep_const_precision(moe_input(model, index))) << "MOECompressed input " << index;
         }
     };
+    if (c.gateless) {
+        expect_unmarked_if_not_4bit(ov::element::dynamic, {3, 5});
+    }
     expect_unmarked_if_not_4bit(c.weights, {3, 6, 9});
     expect_unmarked_if_not_4bit(c.zero_points, {5, 8, 11});
     if (c.shared != ov::element::dynamic) {
@@ -167,6 +190,8 @@ const std::vector<KeepPrecisionCase> keep_precision_cases{
     {"I4WeightsWithU8SharedExpert", ov::element::i4, ov::element::dynamic, ov::element::u8},
     {"U4SharedExpertNextToU8Weights", ov::element::u8, ov::element::u8, ov::element::u4},
     {"U4SharedExpertNextToU3Weights", ov::element::u3, ov::element::u8, ov::element::u4},
+    // GEMM2_ACT: the empty gate inputs stay unmarked
+    {"GatelessU4WeightsWithU4ZeroPoints", ov::element::u4, ov::element::u4, ov::element::dynamic, true},
 };
 
 INSTANTIATE_TEST_SUITE_P(KeepMOE3GemmConstPrecision, KeepMOE3GemmConstPrecisionTest, testing::ValuesIn(keep_precision_cases), case_name);

@@ -21,11 +21,7 @@ void MOECompressed::validate_and_infer_types() {
 
     set_output_type(0, output_type, get_input_partial_shape(0));
 
-    if (m_config.expert_type == Expert_type::GEMM2_BIAS_SWIGLU_CLAMP) {
-        NODE_VALIDATION_CHECK(this,
-                              m_config.activation_type == Activation_type::SWIGLU,
-                              "GEMM2_BIAS_SWIGLU_CLAMP expert type only supports SWIGLU activation");
-    }
+    MOE::validate_activation(this, m_config);
 
     // Check that routing_weights and router_topk_output_indices have the same shape
     const auto& routing_weights_shape = get_input_partial_shape(1);
@@ -155,6 +151,25 @@ void MOECompressed::validate_and_infer_types() {
                             get_input_element_type(8) != ov::element::dynamic ||
                             get_input_element_type(11) != ov::element::dynamic,
                         "MOECompressed config.has_zp=true but all GEMM3 zp inputs have dynamic element type");
+    } else if (m_config.expert_type == ov::op::internal::MOE::Expert_type::GEMM2_ACT &&
+               get_input_size() == expected_gemm3_inputs) {
+        // The GEMM3 layout with an empty gate: hidden, routing, topk, {}, {}, {}, up_{w,scale,zp}, down_{w,scale,zp}
+        for (size_t gate_idx : {3, 4, 5}) {
+            OPENVINO_ASSERT(get_input_element_type(gate_idx) == ov::element::dynamic &&
+                                get_input_partial_shape(gate_idx) == ov::PartialShape{0},
+                            "MOECompressed GEMM2_ACT gate input ",
+                            gate_idx,
+                            " must be empty");
+        }
+        check_weight_K(6, m_config.hidden_size, "GEMM2_ACT up");
+        check_weight_K(9, m_config.inter_size, "GEMM2_ACT down");
+        check_scale(7, m_config.hidden_size, "GEMM2_ACT up");
+        check_scale(10, m_config.inter_size, "GEMM2_ACT down");
+        check_zp(8, "GEMM2_ACT up", true);
+        check_zp(11, "GEMM2_ACT down", true);
+        OPENVINO_ASSERT(!m_config.has_zp || get_input_element_type(8) != ov::element::dynamic ||
+                            get_input_element_type(11) != ov::element::dynamic,
+                        "MOECompressed config.has_zp=true but both GEMM2_ACT zp inputs have dynamic element type");
     } else if (m_config.expert_type == ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP &&
                (get_input_size() == expected_gemm2_no_zp || get_input_size() == expected_gemm2_with_zp)) {
         // hidden, routing, topk, gate_up_{w,scale,[zp,]bias}, down_{w,scale,[zp,]bias}.

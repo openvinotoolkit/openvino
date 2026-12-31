@@ -684,8 +684,8 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
             } else {
-                y[n] = sum_all0;
-                y[n + 1] = sum_all1;
+                y[n] = MOE_UP_ACT(sum_all0);
+                y[n + 1] = MOE_UP_ACT(sum_all1);
             }
         }
     }
@@ -831,8 +831,8 @@ inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
             } else {
-                y[n] = sum_all0;
-                y[n + 1] = sum_all1;
+                y[n] = MOE_UP_ACT(sum_all0);
+                y[n + 1] = MOE_UP_ACT(sum_all1);
             }
         }
     }
@@ -923,8 +923,8 @@ inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight, __global hal
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
             } else {
-                y[n] = sum_all0;
-                y[n + 1] = sum_all1;
+                y[n] = MOE_UP_ACT(sum_all0);
+                y[n + 1] = MOE_UP_ACT(sum_all1);
             }
         }
     }
@@ -1026,7 +1026,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     __local float shared_gate_partial[SUBGROUP_NUM];  // one slot per subgroup for scalar gate reduction
 #    endif
 
-#    if GATE_WEIGHT_DT == 0 && !MOE_WIDE
+#    if ((MOE_HAS_GATE && GATE_WEIGHT_DT == 0) || (!MOE_HAS_GATE && UP_WEIGHT_DT == 0)) && !MOE_WIDE
     //# interleaving x into x2
     int id_sg = get_sub_group_id();
     int num_sg = get_num_sub_groups();
@@ -1148,15 +1148,23 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #        endif
         {
             FUNC_CALL(moe_w_rows4)(up_weight, up_scale, up_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, UP_ZP_INT4, UP_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, au);
+#        if MOE_HAS_GATE
             FUNC_CALL(moe_w_rows4)(gate_weight, gate_scale, gate_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, GATE_ZP_INT4, GATE_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, ag);
+#        endif
         }
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const float u = sub_group_reduce_add(au[r]);
+#        if MOE_HAS_GATE
             const float g = sub_group_reduce_add(ag[r]);
             if (id_local == 0) {
                 // rounded as y[n] = up, then y[n] *= act(gate)
                 y[n0 + r] = (half)((float)(half)u * MOE_GATE_ACT(g));
             }
+#        else
+            if (id_local == 0) {
+                y[n0 + r] = MOE_UP_ACT(u);
+            }
+#        endif
         }
         return;
     }
@@ -1185,7 +1193,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    elif UP_WEIGHT_DT == 2
     FUNC_CALL(gate_up_gemv_n2x_f16)(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
 #    endif
-#    if GATE_WEIGHT_DT == 0
+#    if !MOE_HAS_GATE
+    // Without a gate the up GEMV already stored MOE_UP_ACT(up)
+#    elif GATE_WEIGHT_DT == 0
     FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4, GATE_ZP_SIGNED);
 #    elif GATE_WEIGHT_DT == 1
     FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_SIGNED);
