@@ -4,6 +4,7 @@
 
 #include "partitioning.hpp"
 
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <set>
@@ -2367,7 +2368,11 @@ void Partitioner::optimize(const std::string& func_name) {
                 // closure tensors and parameters (minus base).
                 // Based on our logic (when tensors get transferred from lazy tensors via bank
                 // to the closure), this tensor should be non-empty to avoid this process.
-                funcall.get()._closure.push_back(ov::Tensor(new_elem_type, new_shape));
+                // NB: the tensor is exported with the blob as a CPU closure, so it must not carry
+                // uninitialized memory (it would make the blob differ from run to run).
+                ov::Tensor dummy(new_elem_type, new_shape);
+                std::memset(dummy.data(), 0, dummy.get_byte_size());
+                funcall.get()._closure.push_back(std::move(dummy));
                 funcall.get()._lazy_closure.push_back(LazyTensor());
                 funcall.get()._is_lazy_unpack.push_back(false);
             }
@@ -2390,7 +2395,10 @@ void Partitioner::optimize(const std::string& func_name) {
                     // closure tensors and parameters (minus base).
                     // Based on our logic (when tensors get transferred from lazy tensors via bank
                     // to the closure), this tensor should be non-empty to avoid this process.
-                    funcall.get()._closure.push_back(ov::Tensor(new_elem_type, new_shape));
+                    // NB: exported with the blob as a CPU closure: keep it deterministic (see above).
+                    ov::Tensor dummy(new_elem_type, new_shape);
+                    std::memset(dummy.data(), 0, dummy.get_byte_size());
+                    funcall.get()._closure.push_back(std::move(dummy));
                     funcall.get()._lazy_closure.push_back(LazyTensor());
                     funcall.get()._is_lazy_unpack.push_back(false);
                 }
