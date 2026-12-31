@@ -2152,12 +2152,13 @@ TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {
     const auto& impl = ov::intel_gpu::Registry<mvn>::get_implementations().front();
     ASSERT_EQ(impl->get_shape_type(), shape_types::static_shape);
 
-    auto validate = [&](int64_t features, const padding& pad) {
+    auto validate = [&](int64_t features, const padding& pad, int64_t batch = 1,
+                        std::vector<int64_t> axes = {2, 3, 4}) {
         program prog(engine);
         auto& in_node = prog.get_or_create(std::make_shared<input_layout>(
-            "input", layout{ov::PartialShape{1, features, 4, 4, 4}, data_types::f16, format::bzyxf, pad}));
+            "input", layout{ov::PartialShape{batch, features, 4, 4, 4}, data_types::f16, format::bzyxf, pad}));
         auto& mvn_node = prog.get_or_create(
-            std::make_shared<mvn>("mvn", input_info("input"), true, 1e-5f, false, std::vector<int64_t>{2, 3, 4}));
+            std::make_shared<mvn>("mvn", input_info("input"), true, 1e-5f, false, axes));
         program_wrapper::add_connection(prog, in_node, mvn_node);
         mvn_node.recalc_output_layout();
         return impl->validate(mvn_node);
@@ -2166,4 +2167,9 @@ TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {
     EXPECT_TRUE(validate(32, padding()));
     EXPECT_FALSE(validate(33, padding()));
     EXPECT_FALSE(validate(8, padding({0, 0, 1, 1, 1}, {0, 0, 1, 1, 1})));
+    // The kernel never reduces across batches.
+    EXPECT_FALSE(validate(8, padding(), 2, {0, 2, 3, 4}));
+    EXPECT_FALSE(validate(8, padding(), 2, {-5, 2, 3, 4}));
+    EXPECT_TRUE(validate(8, padding(), 1, {0, 2, 3, 4}));
+    EXPECT_TRUE(validate(8, padding(), 2));
 }

@@ -62,7 +62,11 @@ struct MvnImplementationManager : public ImplementationManagerLegacy<mvn> {
             if (!input_pshape.is_static())
                 return false;
             const auto shape = input_pshape.to_shape();
-            return !prim->requires_alignment(input_pshape) &&
+            // mvn_gpu_bzyxf computes statistics per batch.
+            const auto rank = static_cast<int64_t>(shape.size());
+            const bool reduces_batch = shape[0] > 1 && std::any_of(prim->reduction_axes.begin(), prim->reduction_axes.end(),
+                                                                   [rank](int64_t a) { return a == 0 || a == -rank; });
+            return !reduces_batch && !prim->requires_alignment(input_pshape) &&
                    input_pshape[1].get_length() <= bzyxf_max_features && !input_layout.data_padding &&
                    !node.get_output_layout().data_padding &&
                    ov::shape_size(shape.begin() + 2, shape.end()) <=
