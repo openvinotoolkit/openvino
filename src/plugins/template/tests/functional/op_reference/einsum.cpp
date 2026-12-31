@@ -471,7 +471,22 @@ std::vector<EinsumParams> generateParams() {
             .inputs({{ET, {}, std::vector<T>{2}}})
             .equation("->")
             .expectedResult({ET, {}, std::vector<T>{2}})
-            .testcaseName("einsum_scalar")};
+            .testcaseName("einsum_scalar"),
+        Builder{}
+            .inputs({{ET, {3, 3}, std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9}}})
+            .equation("ii")
+            .expectedResult({ET, {}, std::vector<T>{15}})
+            .testcaseName("einsum_implicit_trace"),
+        Builder{}
+            .inputs({{ET, {2, 2, 3}, std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}}})
+            .equation("iij")
+            .expectedResult({ET, {3}, std::vector<T>{11, 13, 15}})
+            .testcaseName("einsum_implicit_repeated_label_adjacent"),
+        Builder{}
+            .inputs({{ET, {2, 3, 2}, std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}}})
+            .equation("iji")
+            .expectedResult({ET, {3}, std::vector<T>{9, 13, 17}})
+            .testcaseName("einsum_implicit_repeated_label_not_adjacent")};
     return params;
 }
 
