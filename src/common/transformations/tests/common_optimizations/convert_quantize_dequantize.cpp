@@ -521,3 +521,111 @@ TEST(TransformationTests, ConvertQuantizeDequantizeInvalidOutLowOutHighWithFP32Z
                            element::f32,
                            element::f32);
 }
+
+// The scale broadcasts the data up ([7, 1] -> [7, 4]); folding it into the FakeQuantize ranges would drop the
+// broadcast.
+TEST(TransformationTests, ConvertQuantizeDequantizeScaleBroadcastsDataUp) {
+    negative_test<int8_t>(Shape{7, 1},
+                          0,
+                          5,
+                          -128,
+                          127,
+                          Shape{},
+                          std::vector<float>{2},
+                          Shape{4},
+                          std::vector<float>{3, 3, 3, 3},
+                          256,
+                          element::f32,
+                          element::f32);
+}
+
+TEST(TransformationTests, ConvertQuantizeDequantizeZeroPointBroadcastsDataUp) {
+    negative_test<int8_t>(Shape{7, 1},
+                          0,
+                          5,
+                          -128,
+                          127,
+                          Shape{4},
+                          std::vector<float>{1, 2, 3, 4},
+                          Shape{},
+                          std::vector<float>{3},
+                          256,
+                          element::f32,
+                          element::f32);
+}
+
+// Same rank, the scale broadcasts the dimension of size 1.
+TEST(TransformationTests, ConvertQuantizeDequantizeScaleBroadcastsDataUpSameRank) {
+    negative_test<int8_t>(Shape{7, 1},
+                          0,
+                          5,
+                          -128,
+                          127,
+                          Shape{},
+                          std::vector<float>{2},
+                          Shape{1, 4},
+                          std::vector<float>{3, 3, 3, 3},
+                          256,
+                          element::f32,
+                          element::f32);
+}
+
+class ConvertQuantizeDequantizeBroadcastTests : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::ConvertQuantizeDequantize>();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    static std::shared_ptr<Node> make_fq(const Output<Node>& data,
+                                         const std::shared_ptr<Node>& out_low,
+                                         const std::shared_ptr<Node>& out_high) {
+        return std::make_shared<opset1::FakeQuantize>(data,
+                                                      opset1::Constant::create(element::f32, Shape{}, {0.f}),
+                                                      opset1::Constant::create(element::f32, Shape{}, {5.f}),
+                                                      out_low,
+                                                      out_high,
+                                                      256);
+    }
+
+    static std::shared_ptr<Node> make_q_dq(const Output<Node>& data, const Output<Node>& scale) {
+        auto fq = make_fq(data,
+                          opset1::Constant::create(element::f32, Shape{}, {-128.f}),
+                          opset1::Constant::create(element::f32, Shape{}, {127.f}));
+        auto convert1 = std::make_shared<opset1::Convert>(fq, element::i8);
+        auto convert2 = std::make_shared<opset1::Convert>(convert1, element::f32);
+        return std::make_shared<opset1::Multiply>(convert2, scale);
+    }
+};
+
+// Equal partial shapes do not prove that the data is not broadcast up when the scale has a dynamic dimension:
+// data [1, 4] and scale [7, 1] give [7, 4] at runtime. The transformation must not fire (model_ref stays the model).
+TEST_F(ConvertQuantizeDequantizeBroadcastTests, DynamicScaleIsNotConverted) {
+    auto data = std::make_shared<opset1::Parameter>(element::f32, PartialShape{{1, 7}, 4});
+    auto scale = std::make_shared<opset1::Parameter>(element::f32, PartialShape{{1, 7}, 1});
+    model = std::make_shared<Model>(OutputVector{make_q_dq(data, scale)}, ParameterVector{data, scale});
+}
+
+// Positive control: the data shape is kept, so the scale is folded into the FakeQuantize output ranges.
+TEST_F(ConvertQuantizeDequantizeBroadcastTests, ScaleMatchesTrailingDataDim) {
+    const Shape data_shape{7, 4};
+    const std::vector<float> scale_values{1, 2, 3, 4};
+    {
+        auto data = std::make_shared<opset1::Parameter>(element::f32, data_shape);
+        auto scale = opset1::Constant::create(element::f32, Shape{4}, scale_values);
+        model = std::make_shared<Model>(OutputVector{make_q_dq(data, scale)}, ParameterVector{data});
+    }
+    {
+        auto data = std::make_shared<opset1::Parameter>(element::f32, data_shape);
+        std::vector<float> out_low, out_high;
+        for (const auto value : scale_values) {
+            out_low.push_back(-128.f * value);
+            out_high.push_back(127.f * value);
+        }
+        auto fq = make_fq(data,
+                          opset1::Constant::create(element::f32, Shape{4}, out_low),
+                          opset1::Constant::create(element::f32, Shape{4}, out_high));
+        model_ref = std::make_shared<Model>(OutputVector{fq}, ParameterVector{data});
+    }
+}

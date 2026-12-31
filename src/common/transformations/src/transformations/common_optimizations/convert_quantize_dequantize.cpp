@@ -9,6 +9,7 @@
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
@@ -23,6 +24,30 @@
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace op_util = ov::op::util;
+
+namespace {
+// FakeQuantize types its output with the data shape, so the new output ranges must broadcast to the data without
+// enlarging it. A rank check is not enough: data [A, 1] with a range [N] broadcasts the data up to [A, N].
+// Dimensions are compared conservatively: a range dimension has to be 1, or has to be static and equal to a static
+// data dimension, because a dynamic dimension may turn out to be 1 at runtime and get broadcast up.
+bool ranges_keep_data_shape(const ov::PartialShape& data_shape, const ov::PartialShape& range_shape) {
+    if (data_shape.rank().is_dynamic() || range_shape.rank().is_dynamic() || range_shape.size() > data_shape.size()) {
+        return false;
+    }
+    const auto rank_diff = data_shape.size() - range_shape.size();
+    for (size_t i = 0; i < range_shape.size(); ++i) {
+        const auto& range_dim = range_shape[i];
+        const auto& data_dim = data_shape[rank_diff + i];
+        if (range_dim.is_dynamic()) {
+            return false;
+        }
+        if (range_dim.get_length() != 1 && !(data_dim.is_static() && data_dim == range_dim)) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
 
 namespace ov::pass {
 
@@ -192,11 +217,8 @@ ConvertQuantizeDequantize::ConvertQuantizeDequantize(const ov::element::TypeVect
         auto data_shape = data.get_partial_shape();
         if (data_shape.rank().is_dynamic())
             return false;
-        auto out_low_shape = new_out_low->get_output_partial_shape(0);
-        if (out_low_shape.rank().is_dynamic() || out_low_shape.rank().get_length() > data_shape.rank().get_length())
-            return false;
-        auto out_high_shape = new_out_high->get_output_partial_shape(0);
-        if (out_high_shape.rank().is_dynamic() || out_high_shape.rank().get_length() > data_shape.rank().get_length())
+        if (!ranges_keep_data_shape(data_shape, new_out_low->get_output_partial_shape(0)) ||
+            !ranges_keep_data_shape(data_shape, new_out_high->get_output_partial_shape(0)))
             return false;
 
         std::shared_ptr<Node> const_out_low = ov::util::get_constant_from_source(new_out_low);
