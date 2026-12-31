@@ -2,7 +2,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM features beyond plain decoding work through OV, also those that fall back to vLLM's Python sampler.
+"""vLLM features beyond plain decoding work through OV.
 
 The tests share one LLM per module: building one costs about a minute, and its memory stays flat as shapes are added.
 """
@@ -10,36 +10,38 @@ The tests share one LLM per module: building one costs about a minute, and its m
 import gc
 
 import pytest
-from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
+import torch
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 from conftest import new_openvino_llm
 
 PROMPT = "The capital of France is"
 
 
-class _BanTokenLogitsProcessor(AdapterLogitsProcessor):
+class _BanTokenLogitsProcessor(LogitsProcessor):
     """Bans the token in a request's extra_args["ban_token_id"].
 
     Module-level, so the spawned EngineCore can unpickle it.
     """
 
-    def is_argmax_invariant(self) -> bool:
-        return False
+    def __init__(self, vllm_config, req_states):
+        self.banned = torch.full((req_states.max_num_reqs,), -1, dtype=torch.long)
 
-    def new_req_logits_processor(self, params):
-        banned = (params.extra_args or {}).get("ban_token_id")
-        if banned is None:
-            return None
+    def add_request(self, req_idx, sampling_params):
+        banned = (sampling_params.extra_args or {}).get("ban_token_id")
+        self.banned[req_idx] = -1 if banned is None else banned
+        return banned is not None
 
-        def _ban(output_ids, logits):
-            logits[banned] = float("-inf")
-            return logits
-        return _ban
+    def apply(self, logits, ctx):
+        banned = self.banned[ctx.expanded_idx_mapping.long()]
+        rows = (banned >= 0).nonzero().flatten()
+        logits[rows, banned[rows]] = float("-inf")
+        return logits
 
 
 @pytest.fixture(scope="module")
 def llm():
-    """Every test here runs greedy or on the Python sampler, so the logits processor changes nothing for the others."""
+    """Only requests that set ban_token_id are affected by the logits processor, so the other tests can share it."""
     llm = new_openvino_llm(logits_processors=[_BanTokenLogitsProcessor])
     yield llm
     del llm

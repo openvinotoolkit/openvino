@@ -38,6 +38,7 @@
 #    include "cpu_memory.h"
 #    include "memory_desc/blocked_memory_desc.h"
 #    include "memory_desc/cpu_blocked_memory_desc.h"
+#    include "nodes/common/cpu_convert.h"
 #    include "openvino/core/parallel.hpp"
 #    include "openvino/core/shape.hpp"
 #    include "openvino/core/type/bfloat16.hpp"
@@ -53,6 +54,18 @@
 namespace ov::intel_cpu::node {
 
 #if defined(OPENVINO_ARCH_X86_64)
+
+// bf16 weights are converted here, not by a Reorder in the graph, so the f16 copy is freed after the repack
+static void convert_bf16_weights_to_f16(PlainTensor& w) {
+    if (w.get_precision() != ov::element::bf16) {
+        return;
+    }
+    OPENVINO_ASSERT(w.is_dense());
+    PlainTensor w_f16;
+    w_f16.resize<ov::float16>(w.shape());
+    cpu_parallel_convert(w.ptr_v(), w_f16.ptr_v(), ov::element::bf16, ov::element::f16, shape_size(w.shape()));
+    w = w_f16;
+}
 
 template <typename T>
 class LinearKsplit2 {
@@ -374,6 +387,11 @@ struct LLMMLP::Executor : public LLMMLP::ExecutorBase {
         PlainTensor w_gate(pnode->getSrcMemoryAtPort(1));
         PlainTensor w_up(pnode->getSrcMemoryAtPort(2));
         PlainTensor w_down(pnode->getSrcMemoryAtPort(3));
+        convert_bf16_weights_to_f16(w_gate);
+        if (m_config.gate_up_type == LLMMLPNode::GATE_UP_TYPE::SEPARATE) {
+            convert_bf16_weights_to_f16(w_up);  // combined gate_up is read from w_gate only
+        }
+        convert_bf16_weights_to_f16(w_down);
 
         // [N, K] [N, K] interleave (16-16-...) into [2*N, K]
         auto K = w_gate.size(1);
@@ -610,13 +628,16 @@ void LLMMLP::initSupportedPrimitiveDescriptors() {
         // initialize output port
         outPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getOutputShapeAtPort(0), false, -1);
     } else {
-        auto weightPrecision = ov::element::f16;
+        // bf16 weights are converted to f16 by the executor, other weights by a Reorder
+        auto weightPrecision = [&](size_t port) {
+            return getOriginalInputPrecisionAtPort(port) == ov::element::bf16 ? ov::element::bf16 : ov::element::f16;
+        };
 
         // initialize input ports
-        inPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getInputShapeAtPort(0), false, -1);      // input
-        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision, getInputShapeAtPort(1), false, -1);  // gate
-        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision, getInputShapeAtPort(2), false, -1);  // up
-        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision, getInputShapeAtPort(3), false, -1);  // down
+        inPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getInputShapeAtPort(0), false, -1);         // input
+        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision(1), getInputShapeAtPort(1), false, -1);  // gate
+        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision(2), getInputShapeAtPort(2), false, -1);  // up
+        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision(3), getInputShapeAtPort(3), false, -1);  // down
 
         // initialize output port
         outPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getOutputShapeAtPort(0), false, -1);

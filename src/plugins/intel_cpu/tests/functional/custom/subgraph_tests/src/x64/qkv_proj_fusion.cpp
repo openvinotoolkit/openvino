@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "custom/subgraph_tests/include/weights_from_const.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "openvino/op/constant.hpp"
@@ -28,6 +29,8 @@ struct QKVProjFusionParams {
     bool weights_combined = false;
     int64_t split_axis = -1;
     ov::element::Type split_lengths_type = ov::element::i32;
+    // bf16: bf16 activations and bf16 weight Constants feeding the MatMuls directly, as vLLM models are converted
+    ov::element::Type weight_type = ov::element::f32;
 };
 
 class QKVProjFusionTest : public testing::WithParamInterface<QKVProjFusionParams>,
@@ -49,6 +52,7 @@ public:
         if (obj.param.weights_combined) {
             result << "combined_axis=" << obj.param.split_axis << "_lengths=" << obj.param.split_lengths_type << "_";
         }
+        result << "weight_type=" << obj.param.weight_type << "_";
         result << obj.index;
         return result.str();
     }
@@ -63,7 +67,9 @@ protected:
 
         init_input_shapes({param.inputShape});
 
-        auto src = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        const bool bf16_model = param.weight_type == ov::element::bf16;
+        auto src = std::make_shared<ov::op::v0::Parameter>(bf16_model ? ov::element::bf16 : ov::element::f32,
+                                                           inputDynamicShapes[0]);
 
         auto create_const = [&](size_t OC, size_t IC) -> std::shared_ptr<ov::Node> {
             if (param.use_dynamic_quant) {
@@ -90,7 +96,7 @@ protected:
             in_data.start_from = -0.5;
             in_data.range = 1;
             in_data.resolution = 128;
-            auto tensor = ov::test::utils::create_and_fill_tensor(ov::element::f32, ov::Shape{OC, IC}, in_data);
+            auto tensor = ov::test::utils::create_and_fill_tensor(param.weight_type, ov::Shape{OC, IC}, in_data);
             return std::make_shared<ov::op::v0::Constant>(tensor);
         };
         if (param.use_dynamic_quant)
@@ -129,6 +135,8 @@ protected:
                 fused_node_found++;
         }
         ASSERT_EQ(fused_node_found, 1);
+        if (GetParam().weight_type == ov::element::bf16)
+            check_weights_from_const(exec_model, "QKVProjection", 1, GetParam().weights_combined ? 1 : 3);
     }
 };
 
@@ -168,6 +176,9 @@ const std::vector<QKVProjFusionParams> qkv_params = {
     {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, false, true, 1, ov::element::i64},
     {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, false, true, -1, ov::element::i32},
     {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, true, true, 1, ov::element::i64},
+    // bf16 weights without a Reorder
+    {ishape_qwen2_7b, 3584, 128 * 28, 128 * 4, 128 * 4, false, false, -1, ov::element::i32, ov::element::bf16},
+    {ishape_qwen2_7b_2d, 3584, 128 * 28, 128 * 4, 128 * 4, false, true, -1, ov::element::i64, ov::element::bf16},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_QKVProjFusion,

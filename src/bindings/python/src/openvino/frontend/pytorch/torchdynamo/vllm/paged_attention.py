@@ -5,8 +5,8 @@
 """Rewrite vLLM's attention HOP into ov_ext::paged_attention, which the translator lowers to PagedAttentionExtension.
 
 The op carries what the FX graph can't recover: `scale` (Gemma 4 uses 1.0, not 1/sqrt(head_dim); 0.0 means derive it)
-and `kv_sharing_target` (vLLM hands KV-sharing layers raw k/v and skips their cache write, but PA always writes, so the
-translator reuses the target's k/v instead; "" means not shared).
+and `kv_sharing_target` (a KV-sharing layer passes no k/v and vLLM skips its cache write, but PA always writes, so it
+gets the target's k/v; "" means not shared).
 """
 
 
@@ -110,19 +110,27 @@ def rewrite_unified_attention_to_paged_attention(gm: "torch.fx.GraphModule") -> 
         return 0
 
     rewrites = 0
+    layer_kv: dict[str, tuple[torch.fx.Node, torch.fx.Node]] = {}
     for node in to_rewrite:
         kw = dict(node.kwargs)
         query = kw.get("query")
         key = kw.get("key")
         value = kw.get("value")
         layer_name = kw.get("layer_name")
-        if query is None or key is None or value is None or layer_name is None:
-            logger.warning(
-                "Skipping unified_attention rewrite: missing q/k/v/layer_name in kwargs"
-            )
+        if query is None or layer_name is None:
+            logger.warning("Skipping unified_attention rewrite: missing query/layer_name in kwargs")
             continue
 
         scale, kv_sharing_target = _attention_layer_meta(layer_name)
+        if key is None or value is None:
+            # A KV-sharing layer passes no k/v (vLLM >= 0.30); the translator uses its target's anyway.
+            if kv_sharing_target not in layer_kv:
+                logger.warning("Skipping unified_attention rewrite of %s: no k/v and no earlier KV-sharing "
+                               "target in this graph", layer_name)
+                continue
+            key, value = layer_kv[kv_sharing_target]
+        elif not kv_sharing_target:
+            layer_kv[layer_name] = (key, value)
         with gm.graph.inserting_after(node):
             new_node = gm.graph.call_function(
                 paged_attention_op,

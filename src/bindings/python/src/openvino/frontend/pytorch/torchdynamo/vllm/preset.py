@@ -76,6 +76,16 @@ def precision_config(model_precision: str | None = None) -> dict[str, str]:
     return {"INFERENCE_PRECISION_HINT": et, "KV_CACHE_PRECISION": et}
 
 
+def effective_precision_config(model_precision: str | None = None) -> dict[str, str]:
+    """precision_config() with the OV_INFERENCE_PRECISION_HINT / OV_KV_CACHE_PRECISION overrides applied."""
+    config = precision_config(model_precision)
+    for key, env in (("KV_CACHE_PRECISION", "OV_KV_CACHE_PRECISION"),
+                     ("INFERENCE_PRECISION_HINT", "OV_INFERENCE_PRECISION_HINT")):
+        if (override := os.environ.get(env)):
+            config[key] = override
+    return config
+
+
 def is_vllm_preset(options: Mapping[str, Any] | None) -> bool:
     """True iff options["vllm"] is set to a truthy value."""
     return bool_opt(options, "vllm", False)

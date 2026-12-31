@@ -72,7 +72,7 @@ def _shape_agnostic_compile(gm, args, options):
         if not (bool_opt(options, "vllm", False) or n_int):
             return False
         if n_int == 0:
-            return bool_opt(options, "dynamic_shapes", True)
+            return bool_opt(options, "dynamic_shapes", True) or bool(_vh.symbolic_tensor_dims(gm, args))
         return len(_vh.symint_shape_sources(gm, args)) == n_int
     except Exception as e:
         logger.debug("shape-agnostic check unavailable: %s", e)
@@ -195,7 +195,8 @@ def _structural_key(gm, args, options=None):
             # Counted separately from placeholders, which reorder across traces.
             node_id[node] = f"n{op_i}"
             op_i += 1
-        parts.append(f"nph={ph_i}")
+        # Shape-agnostic: int placeholders are stripped, and re-traces may lift one per equal-size tensor or share one.
+        parts.append(f"nph={sum(1 for v in ph_label.values() if v != 'phI') if ph_label else ph_i}")
     except Exception:
         parts = [str(id(gm))]
     # Scope reuse to one model: same-architecture models differ only in weights.
@@ -355,7 +356,9 @@ def openvino_execute(
             if _pa_out is _rh.PA_SKIP:
                 _eager_out = gm(*args)
                 # A profile compile is never reused; drop it so its repacked weights are freed.
-                if _fresh_compile and os.environ.get("OV_EVICT_PROFILE_COMPILE", "1") != "0":
+                # A shape-agnostic compile is the serving model, so it stays.
+                if (_fresh_compile and os.environ.get("OV_EVICT_PROFILE_COMPILE", "1") != "0"
+                        and not _shape_agnostic_compile(gm, args, options)):
                     compiled_cache.pop(cache_key, None)
                     req_cache.pop(cache_key, None)
                     skip_ints_cache.pop(cache_key, None)

@@ -34,13 +34,17 @@ OV_LAZY_KVCACHE=1 python -m pytest tests/vllm_tests -m precommit -v
 | `test_run.py` | End to end | OpenVINO backend output vs vLLM eager |
 | `test_advanced_features.py` | End to end | logprobs, prompt-length changes and continuous batching, grammar, beam search, prefix caching, logits processors, on one shared LLM |
 | `test_speculative_decoding.py` | End to end | n-gram speculative decoding |
-| `test_tiny_models.py` | End to end | Tiny random-weight MoE and Gated DeltaNet models vs eager |
+| `test_tiny_models.py` | End to end | Tiny random-weight MoE, Gated DeltaNet and KV-shared Gemma 4 models vs eager |
 | `test_reload_weights.py`, `test_lm_head_reload.py` | End to end | The OV model and lm_head pick up weights changed after load |
 | `test_attention_support.py` | Unit | Refusing attention features the PagedAttention rewrite can't express |
 | `test_pa_partitioning.py` | Unit | Attention calls always land in an OV partition; KV-sharing pairs stay together |
 | `test_pa_input_binding.py`, `test_fast_infer.py` | Unit | Side-channel and fast-infer input binding |
-| `test_fused_sampler.py` | Unit | The OV-fused sampler |
 | `test_nncf_loader.py` | Unit | `load_format="nncf_hooks"` for int4 and int8, sym and asym |
+| `test_nncf_moe.py`, `test_int4_embedding.py`, `test_int8_embedding.py`, `test_lm_head_int8.py` | Unit | Compressed MoE experts, embeddings and lm_head |
+| `test_step_overhead.py` | Unit | OV-owned GDN state, fused LM head and sampling, host-thread scoping |
+| `test_dynamo_guards.py`, `test_symbolic_shapes.py` | Unit | Guard filter; one compiled model for all token counts |
+| `test_cpu_precision_match.py`, `test_pinning_warning.py` | Unit | KV pool and logits precision on CPUs without AMX; pinning warning |
+| `test_gpu.py` | End to end | OV GPU device; `nightly` marker, skipped without a GPU, not run in CI |
 | `test_omp_wait_policy.py`, `test_bench_run.py` | Unit | Worker OpenMP environment; benchmark script arguments and timing |
 
 New tests that should run in CI need the `precommit` marker. Prefer unit tests on hand-built FX graphs or
@@ -51,8 +55,8 @@ tie-aware token comparison of `test_tiny_models.py`, because random weights give
 
 [job_vllm_tests.yml](../../../../.github/workflows/job_vllm_tests.yml) runs `pytest -m precommit` on the installed
 test package in the Ubuntu 22.04 and 24.04 workflows, when the PyTorch frontend is affected and the run isn't a
-scheduled nightly. It installs `libnuma1` and the Python headers (vLLM's own sampler compiles a C++ extension
-through Inductor), then `requirements_vllm`, and sets `OV_LAZY_KVCACHE=1`.
+scheduled nightly. It installs `libnuma1` and the Python headers (Triton-CPU builds its kernel launchers at runtime),
+then `requirements_vllm` (`vllm-cpu` plus the triton-cpu wheel), and sets `OV_LAZY_KVCACHE=1`.
 
 ## PyTorch frontend tests
 

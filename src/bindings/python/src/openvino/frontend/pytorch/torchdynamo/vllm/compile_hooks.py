@@ -112,6 +112,27 @@ def symint_shape_sources(gm: "torch.fx.GraphModule | None", args: Sequence[Any])
         return {}
 
 
+def symbolic_tensor_dims(gm: "torch.fx.GraphModule | None", args: Sequence[Any]) -> dict[int, set[int]]:
+    """{tensor_arg_index: dims dynamo traced symbolically}, read off meta['val'].
+
+    Empty when gm is None, placeholders don't match args, or the trace is static.
+    """
+    if gm is None:
+        return {}
+    import torch
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) != len(args):
+        return {}
+    dims: dict[int, set[int]] = {}
+    for idx, node in enumerate(placeholders):
+        meta_val = node.meta.get("val", None)
+        if isinstance(args[idx], torch.Tensor) and isinstance(meta_val, torch.Tensor):
+            symbolic = {d for d, extent in enumerate(meta_val.shape) if isinstance(extent, torch.SymInt)}
+            if symbolic:
+                dims[idx] = symbolic
+    return dims
+
+
 def bake_symint_constants(om: "Model", args: Sequence[Any], dyn_shapes: bool = True,
                           gm: "torch.fx.GraphModule | None" = None) -> None:
     """Replace integer FX input Parameters (their upper bound of 0 collapses shapes) by ShapeOf dims or Constants.
@@ -170,6 +191,7 @@ def bake_symint_constants(om: "Model", args: Sequence[Any], dyn_shapes: bool = T
     for param in params_to_remove:
         om.remove_parameter(param)
 
+    symbolic_dims = symbolic_tensor_dims(gm, args) if n_int_args == 0 else {}
     all_symints_sourced = n_int_args > 0 and len(sources) == n_int_args
     if all_symints_sourced and not dyn_shapes:
         logger.debug("symint inputs sourced from ShapeOf; forcing dynamic input shapes")
@@ -190,6 +212,9 @@ def bake_symint_constants(om: "Model", args: Sequence[Any], dyn_shapes: bool = T
             om_input.get_node().set_partial_shape(PartialShape(list(input_data.size())))
         elif dyn:
             om_input.get_node().set_partial_shape(PartialShape([-1] * input_data.ndim))
+        elif idx in symbolic_dims:
+            om_input.get_node().set_partial_shape(PartialShape(
+                [-1 if d in symbolic_dims[idx] else size for d, size in enumerate(input_data.size())]))
         else:
             om_input.get_node().set_partial_shape(PartialShape(list(input_data.size())))
 
@@ -302,7 +327,7 @@ def retype_kv_cache_parameters(om: "Model | None", et_name: str) -> int:
     Otherwise the plugin splices a Convert after them and PA's in-place cache writes land in its temporary.
     """
     from openvino import Type
-    target = {"bf16": Type.bf16, "f16": Type.f16, "f32": Type.f32}.get(et_name)
+    target = {"bf16": Type.bf16, "f16": Type.f16, "f32": Type.f32, "dynamic": Type.dynamic}.get(et_name)
     if om is None or target is None:
         return 0
     changed = 0
@@ -320,20 +345,25 @@ def retype_kv_cache_parameters(om: "Model | None", et_name: str) -> int:
 
 
 def apply_post_config(config: dict[str, Any], device: str, options: Mapping[str, Any] | None, om: "Model") -> None:
-    """Fill the vLLM KV-cache and FC-quantization defaults into a CPU compile config; caller entries win."""
-    if device != "CPU" or not _preset.is_vllm_preset(options):
+    """Fill the vLLM KV-cache and FC-quantization defaults into a CPU compile config; caller entries win.
+
+    On GPU, the KV-cache Parameters become dynamic-typed instead, as GenAI's SDPAToPagedAttention makes them: the GPU
+    plugin's ConvertPagedAttnInputs then picks their precision and block layout. A typed Parameter gets a Convert
+    from precision conversion first, the pass no longer sees a Parameter, and the cache shape stays dynamic.
+    """
+    if not _preset.is_vllm_preset(options):
+        return
+    if device.startswith("GPU"):
+        retype_kv_cache_parameters(om, "dynamic")
+        return
+    if device != "CPU":
         return
     for key, value in _preset._PRESET_CONFIG.items():
         config.setdefault(key, value)
 
-    precisions = _preset.precision_config(model_float_precision(om))
-    # Env var overrides; setting only one risks a mismatch.
-    for key, env in (("KV_CACHE_PRECISION", "OV_KV_CACHE_PRECISION"),
-                     ("INFERENCE_PRECISION_HINT", "OV_INFERENCE_PRECISION_HINT")):
-        if (override := os.environ.get(env)):
-            config.setdefault(key, override)
-        else:
-            config.setdefault(key, precisions[key])
+    # Env var overrides included; setting only one risks a mismatch.
+    for key, precision in _preset.effective_precision_config(model_float_precision(om)).items():
+        config.setdefault(key, precision)
     if config["KV_CACHE_PRECISION"] != config["INFERENCE_PRECISION_HINT"]:
         logger.warning(
             "KV_CACHE_PRECISION=%s and INFERENCE_PRECISION_HINT=%s differ; the OV CPU "

@@ -65,7 +65,7 @@ def _plain_conv_weight(layer: Any) -> "torch.Tensor | None":
     weight = layer.conv1d.weight.detach().reshape(channels, -1)
     if not torch.cpu._is_amx_tile_supported():
         return weight
-    import vllm._custom_ops as ops
+    import vllm._cpu_ops as ops
     key = (tuple(weight.shape), weight.dtype)
     if key not in _conv_perm_cache:
         _conv_perm_cache[key] = packing_permutation(ops.causal_conv1d_weight_pack, weight.shape, weight.dtype)
