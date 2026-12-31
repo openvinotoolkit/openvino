@@ -337,18 +337,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_MaxPool_GPU_4D, PoolingLayerGPUTest,
                             ::testing::ValuesIn(inpOutPrecision)),
                         PoolingLayerGPUTest::getTestCaseName);
 
-// Both outputs are checked. Materializing the leading pad shifts indices while preserving the maxima.
+// Check both outputs. A leading pad of one exposes shifted indices, while a pad of four
+// produces empty windows that must still write the minimum value and the plane's first index.
+const std::vector<ov::test::poolSpecificParams> paramsMaxCeilTorch4D = {
+    {ov::test::utils::PoolingTypes::MAX, {2, 2}, {2, 2}, {1, 1}, {0, 0}, ov::op::RoundingType::CEIL_TORCH, ov::op::PadType::EXPLICIT, false},
+    {ov::test::utils::PoolingTypes::MAX, {2, 2}, {2, 2}, {4, 4}, {0, 0}, ov::op::RoundingType::CEIL_TORCH, ov::op::PadType::EXPLICIT, false},
+};
+
 INSTANTIATE_TEST_SUITE_P(smoke_MaxPool_CeilTorch_Indices_GPU_4D,
                          PoolingLayerGPUTest,
-                         ::testing::Combine(::testing::Values(ov::test::poolSpecificParams{ov::test::utils::PoolingTypes::MAX,
-                                                                                           {2, 2},
-                                                                                           {2, 2},
-                                                                                           {1, 1},
-                                                                                           {0, 0},
-                                                                                           ov::op::RoundingType::CEIL_TORCH,
-                                                                                           ov::op::PadType::EXPLICIT,
-                                                                                           false}),
-                                            ::testing::Values(InputShape{{}, {{1, 1, 3, 3}}}),
+                         ::testing::Combine(::testing::ValuesIn(paramsMaxCeilTorch4D),
+                                            ::testing::Values(InputShape{{}, {{1, 1, 3, 3}}}, InputShape{{}, {{2, 2, 3, 3}}}),
                                             ::testing::ValuesIn(inpOutPrecision)),
                          PoolingLayerGPUTest::getTestCaseName);
 

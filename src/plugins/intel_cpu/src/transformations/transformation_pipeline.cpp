@@ -883,12 +883,23 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
             if (maxpool->get_rounding_type() != ov::op::RoundingType::CEIL_TORCH) {
                 return false;
             }
-            // LPT moves dequantization through v1. Keep the native v14 path when v8 cannot lower to v1.
+            // LPT moves dequantization through v1. Keep v14 if v8 cannot lower to v1 or a
+            // window can contain only padding: dequantizing the integer minimum changes its value.
+            if (!useLpt || !maxpool->get_output_target_inputs(1).empty()) {
+                return true;
+            }
             const auto& dilations = maxpool->get_dilations();
-            return !useLpt || !maxpool->get_output_target_inputs(1).empty() ||
-                   std::any_of(dilations.begin(), dilations.end(), [](size_t d) {
-                       return d != 1;
-                   });
+            const auto& kernel = maxpool->get_kernel();
+            const auto& pads_begin = maxpool->get_pads_begin();
+            const auto& pads_end = maxpool->get_pads_end();
+            for (size_t i = 0; i < kernel.size(); ++i) {
+                const bool dilated = !dilations.empty() && dilations[i] != 1;
+                // CEIL_TORCH removes one trailing window if it starts in padding.
+                if (dilated || pads_begin[i] >= kernel[i] || pads_end[i] > kernel[i]) {
+                    return true;
+                }
+            }
+            return false;
         },
         ov::pass::ConvertMaxPool14ToMaxPool8);
 

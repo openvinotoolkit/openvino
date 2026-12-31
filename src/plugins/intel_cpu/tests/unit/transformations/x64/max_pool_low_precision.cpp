@@ -12,6 +12,7 @@
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/parameter.hpp"
 #include "transformations/transformation_pipeline.h"
+#include "utils/precision_support.h"
 
 namespace ov::intel_cpu {
 namespace {
@@ -44,6 +45,12 @@ TEST(TransformationPipeline, QuantizedCeilTorchMaxPoolBeforeConvolution) {
     ASSERT_EQ(model->get_output_shape(0), (Shape{1, 16, 2, 2}));
     for (const auto& node : model->get_ordered_ops()) {
         if (is_type<op::v1::Convolution>(node)) {
+            if (!hasAvx2Support()) {
+                // The CPU pipeline disables ConvolutionTransformation below AVX2.
+                EXPECT_EQ(node->get_input_element_type(0), element::f32);
+                EXPECT_EQ(node->get_input_element_type(1), element::f32);
+                return;
+            }
             const auto input_pool = as_type_ptr<op::v1::MaxPool>(node->get_input_node_shared_ptr(0));
             ASSERT_NE(input_pool, nullptr);
             EXPECT_EQ(input_pool->get_input_element_type(0), element::u8);

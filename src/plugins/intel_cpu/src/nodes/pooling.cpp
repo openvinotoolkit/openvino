@@ -244,6 +244,8 @@ Pooling::Pooling(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& 
     if (auto maxPoolOp_v14 = ov::as_type_ptr<const ov::op::v14::MaxPool>(op)) {
         isNotMaxPool1 = true;
         get_attributes(poolingAttrs.dilation, maxPoolOp_v14->get_dilations());
+        // MaxPool shape inference treats omitted dilations as ones.
+        poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
     } else if (auto maxPoolOp_v8 = ov::as_type_ptr<const ov::op::v8::MaxPool>(op)) {
         isNotMaxPool1 = true;
         get_attributes(poolingAttrs.dilation, maxPoolOp_v8->get_dilations());

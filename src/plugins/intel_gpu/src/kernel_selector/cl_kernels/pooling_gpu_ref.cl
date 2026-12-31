@@ -91,7 +91,8 @@ KERNEL(pooling_gpu)(
     ACCUMULATOR_TYPE result = INIT_VAL;
 
 #ifdef SELECTED_INDICES_TYPE
-    uint result_idx = 0;
+    // The reference index for an empty window is the start of the current spatial plane.
+    uint result_idx = (b * INPUT0_FEATURE_NUM + f) * INPUT0_SIZE_Z * INPUT0_SIZE_Y * INPUT0_SIZE_X;
 #endif
 
 #ifdef CHECK_BOUNDARY
@@ -105,6 +106,8 @@ KERNEL(pooling_gpu)(
     #define DILATION_SIZE_Z 1
 #endif
 
+    // Max pooling must store the initialized minimum and index even when all samples are padding.
+#if AVG_POOLING
     const int extent_x = (POOL_SIZE_X - 1) * DILATION_SIZE_X + 1;
     const int extent_y = (POOL_SIZE_Y - 1) * DILATION_SIZE_Y + 1;
     const int extent_z = (POOL_SIZE_Z - 1) * DILATION_SIZE_Z + 1;
@@ -114,6 +117,7 @@ KERNEL(pooling_gpu)(
     {
         return;
     }
+#endif
 
 #ifdef DYNAMIC_KERNEL_DIVIDER
     uint num_elementes = 0;

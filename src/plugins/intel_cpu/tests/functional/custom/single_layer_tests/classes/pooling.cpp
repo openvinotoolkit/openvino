@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <limits>
+#include <vector>
+
 #include "gtest/gtest.h"
 #include "pooling.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "common_test_utils/node_builders/fake_quantize.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "openvino/runtime/core.hpp"
 
 #if defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_ARM)
 #    include "openvino/op/convert.hpp"
@@ -363,6 +368,45 @@ TEST_P(MaxPoolingV8LayerCPUTest, CompareWithRefs) {
 TEST_P(MaxPoolingV14LayerCPUTest, CompareWithRefs) {
     run();
     CheckPluginRelatedResults(compiledModel, "Pooling");
+}
+
+TEST(smoke_CPUMaxPool, CeilTorchPaddingOnlyWindows) {
+    Core core;
+    const auto check = [&](const Strides& dilations,
+                           const Shape& pads_begin,
+                           const Shape& pads_end,
+                           const Shape& expected_shape,
+                           const std::vector<float>& expected) {
+        auto input = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 3, 4});
+        auto fq = utils::make_fake_quantize(input, element::f32, 256, {}, {0.f}, {2.55f}, {0.f}, {2.55f});
+        auto pool = std::make_shared<op::v14::MaxPool>(fq,
+                                                       Strides{2, 2},
+                                                       dilations,
+                                                       pads_begin,
+                                                       pads_end,
+                                                       Shape{2, 2},
+                                                       op::RoundingType::CEIL_TORCH);
+        auto model = std::make_shared<Model>(OutputVector{pool->output(0)}, ParameterVector{input});
+        auto compiled = core.compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+        auto request = compiled.create_infer_request();
+        auto data = request.get_input_tensor();
+        std::fill_n(data.data<float>(), data.get_size(), 1.f);
+        request.infer();
+
+        const auto result = request.get_output_tensor();
+        ASSERT_EQ(result.get_shape(), expected_shape);
+        ASSERT_EQ(result.get_size(), expected.size());
+        const auto* values = result.data<const float>();
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_NEAR(values[i], expected[i], 1e-6f) << "output " << i;
+        }
+    };
+
+    // An empty first row or last column must keep the f32 minimum through quantization.
+    constexpr float low = std::numeric_limits<float>::lowest();
+    check({1, 1}, {2, 0}, {0, 0}, {1, 1, 3, 2}, {low, low, 1, 1, 1, 1});
+    check({}, {2, 0}, {0, 0}, {1, 1, 3, 2}, {low, low, 1, 1, 1, 1});
+    check({1, 1}, {0, 0}, {0, 3}, {1, 1, 2, 3}, {1, 1, low, 1, 1, low});
 }
 
 namespace Pooling {
