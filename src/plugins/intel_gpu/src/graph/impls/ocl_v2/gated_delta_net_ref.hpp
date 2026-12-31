@@ -22,6 +22,9 @@ struct GatedDeltaNetRef : public ImplementationManager {
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         assert(node.is_type<gated_delta_net>());
+        if (node.as<gated_delta_net>().get_primitive()->input_size() != 6) {
+            return false;
+        }
         static constexpr std::array supported_fmts = {
             format::bfyx,
         };
@@ -41,6 +44,14 @@ struct GatedDeltaNetRef : public ImplementationManager {
         const auto& out_layout = node.get_output_layout(0);
         return one_of(out_layout.format, supported_fmts) && one_of(out_layout.data_type, supported_types);
     }
+};
+
+struct GatedDeltaNetReplayImplManager : public ImplementationManager {
+    OV_GPU_PRIMITIVE_IMPL("ocl::gated_delta_net::replay")
+    explicit GatedDeltaNetReplayImplManager(shape_types shape_type) : ImplementationManager(impl_types::ocl, shape_type) {}
+
+    [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
+    [[nodiscard]] bool validate_impl(const program_node& node) const override;
 };
 
 }  // namespace ov::intel_gpu::ocl
