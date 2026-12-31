@@ -985,8 +985,8 @@ ov::Tensor ov::npuw::util::permute(const ov::Tensor& t, const std::vector<std::s
         }
         return tnew;
     } else if (axes[0] == 1 && axes[1] == 0 && axes[2] == 2) {
-        NPUW_ASSERT(t.get_element_type() == ov::element::i4 || t.get_element_type() == ov::element::u2 ||
-                    t.get_element_type() == ov::element::f16);
+        NPUW_ASSERT(t.get_element_type() == ov::element::i4 || t.get_element_type() == ov::element::u4 ||
+                    t.get_element_type() == ov::element::u2 || t.get_element_type() == ov::element::f16);
         ov::Shape tshape = {shape[1], shape[0], shape[2]};
         ov::Tensor tnew(t.get_element_type(), tshape);
         switch (t.get_element_type()) {
@@ -1015,7 +1015,8 @@ ov::Tensor ov::npuw::util::permute(const ov::Tensor& t, const std::vector<std::s
             }
             break;
         }
-        case ov::element::i4: {
+        case ov::element::i4:
+        case ov::element::u4: {
             NPUW_ASSERT(shape[2] % 2 == 0);
             const uint8_t* src = static_cast<const uint8_t*>(t.data());
             uint8_t* dst = static_cast<uint8_t*>(tnew.data());

@@ -31,8 +31,12 @@ struct GroupQuantModel {
 
 // Param(W)[OC,G,GS] -> Convert(f16) -> Subtract(Convert(Param(Z)[OC,G,1])) -> Multiply(Param(S)[OC,G,1])
 //   -> Reshape[OC,IC] -> Convert(f32) -> MatMul(Act[1,N,IC], transpose_b=true)
-GroupQuantModel make_model(const element::Type zero_point_type, const size_t num_tokens, const bool rank4_act = false) {
-    auto weight = std::make_shared<op::v0::Parameter>(element::u2, Shape{kOutFeatures, kGroups, kGroupSize});
+// A f16 zero point is connected to Subtract directly.
+GroupQuantModel make_model(const element::Type zero_point_type,
+                           const size_t num_tokens,
+                           const bool rank4_act = false,
+                           const element::Type weight_type = element::u2) {
+    auto weight = std::make_shared<op::v0::Parameter>(weight_type, Shape{kOutFeatures, kGroups, kGroupSize});
     auto zero_point = std::make_shared<op::v0::Parameter>(zero_point_type, Shape{kOutFeatures, kGroups, 1});
     auto scale = std::make_shared<op::v0::Parameter>(element::f16, Shape{kOutFeatures, kGroups, 1});
     const Shape act_shape =
@@ -40,8 +44,11 @@ GroupQuantModel make_model(const element::Type zero_point_type, const size_t num
     auto act = std::make_shared<op::v0::Parameter>(element::f32, act_shape);
 
     auto weight_cvt = std::make_shared<op::v0::Convert>(weight, element::f16);
-    auto zero_point_cvt = std::make_shared<op::v0::Convert>(zero_point, element::f16);
-    auto subtract = std::make_shared<op::v1::Subtract>(weight_cvt, zero_point_cvt);
+    std::shared_ptr<ov::Node> zero_point_input = zero_point;
+    if (zero_point_type != element::f16) {
+        zero_point_input = std::make_shared<op::v0::Convert>(zero_point, element::f16);
+    }
+    auto subtract = std::make_shared<op::v1::Subtract>(weight_cvt, zero_point_input);
     auto multiply = std::make_shared<op::v1::Multiply>(scale, subtract);
     auto reshape_shape = op::v0::Constant::create(element::i64, Shape{2}, {kOutFeatures, kGroups * kGroupSize});
     auto reshape = std::make_shared<op::v1::Reshape>(multiply, reshape_shape, false);
@@ -133,11 +140,52 @@ TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphWithZeroPointInFullMode) {
     EXPECT_EQ(m.weight->get_shape(), (Shape{kOutFeatures, kGroups, kGroupSize}));
 }
 
+TEST(DQMatMulGQ2iZeroPointTest, PermutesU4WeightsWithF16ZeroPointForGenerate) {
+    const auto m = make_model(element::f16, 1, false, element::u4);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, false);
+
+    EXPECT_EQ(ctx.closures_to_permute.size(), 3u);
+    expect_group_major_layout(m);
+}
+
+TEST(DQMatMulGQ2iZeroPointTest, PermutesU4WeightsWithF16ZeroPointForPrefill) {
+    const auto m = make_model(element::f16, 5, false, element::u4);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2iP>(m, false);
+
+    EXPECT_EQ(ctx.closures_to_permute.size(), 3u);
+    EXPECT_EQ(m.weight->get_shape(), (Shape{kGroups, kOutFeatures, kGroupSize}));
+    EXPECT_EQ(m.zero_point->get_shape(), (Shape{kGroups, kOutFeatures, 1}));
+    EXPECT_EQ(count_transposes(m.model), 1u);
+}
+
+TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForU4WeightsWithIntegerZeroPoint) {
+    const auto m = make_model(element::u4, 1, false, element::u4);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, false);
+
+    EXPECT_TRUE(ctx.closures_to_permute.empty());
+    EXPECT_EQ(count_transposes(m.model), 0u);
+}
+
+TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForU2WeightsWithF16ZeroPoint) {
+    const auto m = make_model(element::f16, 1);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, false);
+
+    EXPECT_TRUE(ctx.closures_to_permute.empty());
+    EXPECT_EQ(count_transposes(m.model), 0u);
+}
+
+TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForU4WeightsInFullMode) {
+    const auto m = make_model(element::f16, 1, false, element::u4);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, true);
+
+    EXPECT_TRUE(ctx.closures_to_permute.empty());
+}
+
 namespace {
 
-// Permutes {1,0,2} of a u2 tensor of the given shape and returns the values as a flat vector.
-std::vector<uint8_t> permute_u2(const Shape& shape, const std::vector<uint8_t>& values) {
-    const auto input = op::v0::Constant::create(element::u2, shape, values);
+// Permutes {1,0,2} of a packed tensor of the given type and shape and returns the values as a flat vector.
+std::vector<uint8_t> permute_packed(const element::Type type, const Shape& shape, const std::vector<uint8_t>& values) {
+    const auto input = op::v0::Constant::create(type, shape, values);
     const ov::Tensor src(input->get_element_type(), input->get_shape(), const_cast<void*>(input->get_data_ptr()));
     const ov::Tensor dst = ov::npuw::util::permute(src, {1, 0, 2});
     return op::v0::Constant(dst).cast_vector<uint8_t>();
@@ -155,10 +203,10 @@ std::vector<uint8_t> expected_permute(const Shape& shape, const std::vector<uint
     return expected;
 }
 
-std::vector<uint8_t> make_values(const size_t count) {
+std::vector<uint8_t> make_values(const size_t count, const size_t num_levels = 4) {
     std::vector<uint8_t> values(count);
     for (size_t i = 0; i < count; ++i) {
-        values[i] = static_cast<uint8_t>((i * 7 + i / 3) % 4);
+        values[i] = static_cast<uint8_t>((i * 7 + i / 3) % num_levels);
     }
     return values;
 }
@@ -168,11 +216,17 @@ std::vector<uint8_t> make_values(const size_t count) {
 TEST(NpuwPermuteU2Test, PermutesByteAlignedRows) {
     const Shape shape{3, 5, 8};
     const auto values = make_values(ov::shape_size(shape));
-    EXPECT_EQ(permute_u2(shape, values), expected_permute(shape, values));
+    EXPECT_EQ(permute_packed(element::u2, shape, values), expected_permute(shape, values));
 }
 
 TEST(NpuwPermuteU2Test, PermutesSingleElementRows) {
     const Shape shape{7, 5, 1};
     const auto values = make_values(ov::shape_size(shape));
-    EXPECT_EQ(permute_u2(shape, values), expected_permute(shape, values));
+    EXPECT_EQ(permute_packed(element::u2, shape, values), expected_permute(shape, values));
+}
+
+TEST(NpuwPermuteU4Test, PermutesRows) {
+    const Shape shape{3, 5, 8};
+    const auto values = make_values(ov::shape_size(shape), 16);
+    EXPECT_EQ(permute_packed(element::u4, shape, values), expected_permute(shape, values));
 }

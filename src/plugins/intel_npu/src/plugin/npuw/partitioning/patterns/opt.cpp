@@ -33,8 +33,8 @@ std::shared_ptr<ov::op::v0::Parameter> find_matched_param(const ov::pass::patter
                                : std::static_pointer_cast<ov::op::v0::Parameter>(it->second.get_node_shared_ptr());
 }
 
-// Group-wise weights are i4 without a zero point, or u2 with a zero point of the same type and the scale
-// shape. The split-by-groups (full) mode has no zero point support.
+// Group-wise weights are i4 without a zero point, u2 with a u2 zero point, or u4 with a f16 zero point. The zero
+// point has the scale shape. The split-by-groups (full) mode has no zero point support.
 bool is_group_quantized_weight(const std::shared_ptr<ov::op::v0::Parameter>& weight,
                                const std::shared_ptr<ov::op::v0::Parameter>& zerop,
                                const ov::Shape& coeff_shape,
@@ -42,8 +42,11 @@ bool is_group_quantized_weight(const std::shared_ptr<ov::op::v0::Parameter>& wei
     if (!zerop) {
         return weight->get_element_type() == ov::element::i4;
     }
-    return !mm_dq_full && weight->get_element_type() == ov::element::u2 &&
-           zerop->get_element_type() == ov::element::u2 && zerop->get_shape() == coeff_shape;
+    const bool is_u2 = weight->get_element_type() == ov::element::u2 && zerop->get_element_type() == ov::element::u2;
+    // Packed u4 rows are permuted byte by byte, so a row has to hold an even number of elements
+    const bool is_u4 = weight->get_element_type() == ov::element::u4 && zerop->get_element_type() == ov::element::f16 &&
+                       weight->get_shape().back() % 2 == 0;
+    return !mm_dq_full && (is_u2 || is_u4) && zerop->get_shape() == coeff_shape;
 }
 
 // Only the split-by-groups (full) mode reshapes the activation and requires rank 3. The permute-only mode
@@ -583,8 +586,9 @@ DQMatMulGQ2i::DQMatMulGQ2i(Context::Ref ctx) {
     auto qzerop = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcoeff = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcvtw = opp::wrap_type<ov::op::v0::Convert>({qweight});
-    auto qcvtz = opp::wrap_type<ov::op::v0::Convert>({qzerop});
-    auto qsubt = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz->output(0)});
+    // An integer zero point is converted to f16 first, a f16 one is connected to Subtract directly
+    auto qcvtz = opp::optional<ov::op::v0::Convert>({qzerop});
+    auto qsubt = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz});
     auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qsubt, qcoeff});
     auto qcvtm = opp::optional<ov::op::v0::Convert>({qmuls->output(0)});
     auto qreshp = opp::wrap_type<ov::op::v1::Reshape>({qcvtm, opp::any_input()});
@@ -880,8 +884,9 @@ DQMatMulGQ2iP::DQMatMulGQ2iP(Context::Ref ctx) {
     auto qzerop = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcoeff = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcvtw = opp::wrap_type<ov::op::v0::Convert>({qweight});
-    auto qcvtz = opp::wrap_type<ov::op::v0::Convert>({qzerop});
-    auto qsubt = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz->output(0)});
+    // An integer zero point is converted to f16 first, a f16 one is connected to Subtract directly
+    auto qcvtz = opp::optional<ov::op::v0::Convert>({qzerop});
+    auto qsubt = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz});
     auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qsubt, qcoeff});
     auto qcvtm = opp::optional<ov::op::v0::Convert>({qmuls->output(0)});
     auto qreshp = opp::wrap_type<ov::op::v1::Reshape>({qcvtm, opp::any_input()});
