@@ -21,6 +21,9 @@
  *     enabling FakeQuantizeDecomposition to produce matching quantization types
  *     that ACL can fuse into the convolution.
  *
+ *     If the convolution input has multiple candidate precisions, the pass reads
+ *     the concrete type from the input dequantization chain if allowed, else skips.
+ *
  * Before:
  *
  *               +-----+------+

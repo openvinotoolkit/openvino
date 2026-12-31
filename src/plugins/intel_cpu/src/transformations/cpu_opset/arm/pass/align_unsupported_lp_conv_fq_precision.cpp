@@ -10,8 +10,8 @@
 #include "low_precision/network_helper.hpp"
 #include "low_precision/resolve_precision_attribute.hpp"
 #include "low_precision/rt_info/precisions_attribute.hpp"
-#include "openvino/core/except.hpp"
 #include "openvino/core/type.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
@@ -46,8 +46,22 @@ ov::intel_cpu::AlignUnsupportedLPConvFQPrecision::AlignUnsupportedLPConvFQPrecis
         if (conv_precisions.empty()) {
             return false;
         }
-        OPENVINO_ASSERT(conv_precisions.size() == 1, "Convolution input precision should be single");
-        const auto conv_precision = conv_precisions[0];
+        ov::element::Type conv_precision;
+        if (conv_precisions.size() == 1) {
+            conv_precision = conv_precisions[0];
+        } else {
+            // Markup can leave several candidate precisions on the convolution input.
+            // Use the dequantized tensor type when it is one of those candidates.
+            const auto dequantization = low_precision::NetworkHelper::getDequantization(conv_node);
+            if (dequantization.empty()) {
+                return false;
+            }
+            const auto data_precision = dequantization.data.get_element_type();
+            if (std::find(conv_precisions.begin(), conv_precisions.end(), data_precision) == conv_precisions.end()) {
+                return false;
+            }
+            conv_precision = data_precision;
+        }
 
         auto fq_attr = low_precision::getAttributeFromOutput<ov::PrecisionsAttribute>(fq_node->output(0));
         if (fq_attr.empty()) {
