@@ -24,9 +24,12 @@ class TRANSFORMATIONS_API SpaceToBatchFusion;
  * Transpose (or Reshape) -> Pad -> SpaceToDepth -> Transpose (or Reshape)
  * to SpaceToBatch
  * Restrictions:
- * - input rank must be 4
- * - Transpose permutation must be [1, 0, 2, 3]
+ * - input rank must be 4 and its shape static
+ * - Transpose permutation must be [1, 0, 2, 3]; a Reshape is accepted instead only when it swaps the two leading
+ *   dimensions and one of them is 1
  * - pad value is 0, PadMode is CONSTANT
+ * - pads must be non-negative and may only pad the spatial dimensions: the two leading dimensions are swapped
+ *   between the Pad and the SpaceToBatch input
  * - SpaceToDepthMode must be BLOCKS_FIRST
  */
 

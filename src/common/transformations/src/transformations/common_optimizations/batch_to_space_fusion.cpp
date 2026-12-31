@@ -4,6 +4,7 @@
 
 #include "transformations/common_optimizations/batch_to_space_fusion.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "openvino/op/strided_slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -27,22 +29,47 @@ namespace ov::pass {
 
 BatchToSpaceFusion::BatchToSpaceFusion() {
     MATCHER_SCOPE(BatchToSpaceFusion);
-    auto data_pattern = pattern::any_input(pattern::has_static_shape());
+    // BatchToSpace crops have no equivalent of the StridedSlice masks. An unset mask may be empty or all zeros, so
+    // attrs_match, which compares exact values, cannot express this.
+    auto has_no_masks = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto slice = ov::as_type_ptr<v1::StridedSlice>(output.get_node_shared_ptr());
+            if (!slice)
+                return false;
+            for (const auto& mask : {slice->get_begin_mask(),
+                                     slice->get_end_mask(),
+                                     slice->get_new_axis_mask(),
+                                     slice->get_shrink_axis_mask(),
+                                     slice->get_ellipsis_mask()}) {
+                if (std::any_of(mask.begin(), mask.end(), [](int64_t v) {
+                        return v != 0;
+                    }))
+                    return false;
+            }
+            return true;
+        },
+        "has_no_masks");
+
+    auto data_pattern = pattern::any_input(pattern::has_static_shape() && pattern::rank_equals(4));
     auto reshape_before_pattern =
         pattern::wrap_type<v1::Reshape>({data_pattern, pattern::wrap_type<v0::Constant>()}, pattern::rank_equals(4));
-    auto trans_before_pattern =
-        pattern::wrap_type<v1::Transpose>({data_pattern, pattern::wrap_type<v0::Constant>()}, pattern::rank_equals(4));
+    auto trans_before_pattern = pattern::wrap_type<v1::Transpose>(
+        {data_pattern, pattern::wrap_type<v0::Constant>(pattern::value_matches("1, 0, 2, 3"))},
+        pattern::rank_equals(4));
     auto reshape_or_transpose_before_pattern =
         std::make_shared<pattern::op::Or>(OutputVector{reshape_before_pattern, trans_before_pattern});
     auto depth_to_space_pattern = pattern::wrap_type<v0::DepthToSpace>({reshape_or_transpose_before_pattern});
-    auto starts_pattern = pattern::wrap_type<v0::Constant>();
-    auto ends_pattern = pattern::wrap_type<v0::Constant>();
-    auto slice_pattern = pattern::wrap_type<v1::StridedSlice>(
-        {depth_to_space_pattern, starts_pattern, ends_pattern, pattern::wrap_type<v0::Constant>()});
+    auto starts_pattern = pattern::wrap_type<v0::Constant>(pattern::value_matches("?, ?, ?, ?"));
+    auto ends_pattern = pattern::wrap_type<v0::Constant>(pattern::value_matches("?, ?, ?, ?"));
+    auto strides_pattern = pattern::wrap_type<v0::Constant>(pattern::value_matches("1, 1, 1, 1"));
+    auto slice_pattern =
+        pattern::wrap_type<v1::StridedSlice>({depth_to_space_pattern, starts_pattern, ends_pattern, strides_pattern},
+                                             has_no_masks);
     auto reshape_after_pattern =
         pattern::wrap_type<v1::Reshape>({slice_pattern, pattern::wrap_type<v0::Constant>()}, pattern::rank_equals(4));
-    auto trans_after_pattern =
-        pattern::wrap_type<v1::Transpose>({slice_pattern, pattern::wrap_type<v0::Constant>()}, pattern::rank_equals(4));
+    auto trans_after_pattern = pattern::wrap_type<v1::Transpose>(
+        {slice_pattern, pattern::wrap_type<v0::Constant>(pattern::value_matches("1, 0, 2, 3"))},
+        pattern::rank_equals(4));
     auto reshape_or_transpose_after_pattern =
         std::make_shared<pattern::op::Or>(OutputVector{reshape_after_pattern, trans_after_pattern});
 
@@ -58,12 +85,16 @@ BatchToSpaceFusion::BatchToSpaceFusion() {
                 return pattern_map.at(trans_pattern).get_node_shared_ptr();
             return nullptr;
         };
+        // The pattern only accepts a Transpose with perm = [1, 0, 2, 3]. A Reshape is equivalent to it only when it
+        // swaps the sizes of the two leading dimensions and one of them is 1, so that no element moves.
         auto check_input_output_shape = [](const std::shared_ptr<Node>& node) -> bool {
+            if (!ov::is_type<v1::Reshape>(node))
+                return true;
             const auto& input_shape = node->get_input_shape(0);
             const auto& output_shape = node->get_output_shape(0);
-            // Transpose permutation has to be [1, 0, 2, 3]
             return input_shape[0] == output_shape[1] && input_shape[1] == output_shape[0] &&
-                   input_shape[2] == output_shape[2] && input_shape[3] == output_shape[3];
+                   input_shape[2] == output_shape[2] && input_shape[3] == output_shape[3] &&
+                   (input_shape[0] == 1 || input_shape[1] == 1);
         };
 
         std::shared_ptr<Node> reshape_or_trans_before =
@@ -97,26 +128,49 @@ BatchToSpaceFusion::BatchToSpaceFusion() {
         auto ends = ov::as_type_ptr<v0::Constant>(pattern_map.at(ends_pattern).get_node_shared_ptr());
         if (!ends)
             return false;
-        auto starts_value = starts->cast_vector<int64_t>();
-        auto ends_value = ends->cast_vector<int64_t>();
-        // Convert StridedSlice's 'ends' input to BatchToSpace's 'crops_ends'
-        for (size_t i = 0; i < ends_value.size(); i++) {
-            if (ends_value[i] < 0) {
-                // negative ends become positive crops
+        const auto starts_value = starts->cast_vector<int64_t>();
+        const auto ends_value = ends->cast_vector<int64_t>();
+
+        // The slice runs on the DepthToSpace output [C, N / block^2, H * block, W * block], while the crops run on
+        // the BatchToSpace output [N / block^2, C, H * block, W * block]. Dimensions 0 and 1 are swapped between
+        // the two, and BatchToSpace cannot crop its batch dimension, so the slice must keep both of them whole.
+        // Only the spatial dimensions, which line up in both layouts, may be cropped:
+        //   crops_begin[i] = begin[i], crops_end[i] = dim[i] - end[i], with a negative end[i] counted from dim[i].
+        std::vector<int64_t> crops_begin_value(4, 0);
+        std::vector<int64_t> crops_end_value(4, 0);
+        for (size_t i = 0; i < 4; i++) {
+            const auto dim = static_cast<int64_t>(dts_shape[i]);
+            const auto begin = starts_value[i];
+            auto end = ends_value[i];
+            if (begin < 0)
+                return false;
+            if (end < 0) {
                 // e.g. ends[i] == -2 means cropping i-th dimension by 2 from the back
-                ends_value[i] = -ends_value[i];
-            } else if (ends_value[i] > static_cast<int64_t>(dts_shape[i])) {
-                // no cropping from the back if ends[i] > shape[i]
-                ends_value[i] = 0;
-            } else {
-                // else if ends[i] is positive and within [0, shape[i]] - crop the difference: shape[i] - ends[i]
-                ends_value[i] = dts_shape[i] - ends_value[i];
+                if (end < -dim)
+                    return false;
+                end += dim;
+            } else if (end > dim) {
+                end = dim;
             }
+            if (begin >= end)
+                return false;
+            if (i < 2) {
+                if (begin != 0 || end != dim)
+                    return false;
+                continue;
+            }
+            crops_begin_value[i] = begin;
+            crops_end_value[i] = dim - end;
         }
-        auto crops_begin = v0::Constant::create(element::i64, Shape{4}, starts_value);
-        auto crops_end = v0::Constant::create(element::i64, Shape{4}, ends_value);
+
+        auto crops_begin = v0::Constant::create(element::i64, Shape{4}, crops_begin_value);
+        auto crops_end = v0::Constant::create(element::i64, Shape{4}, crops_end_value);
         auto batch_to_space =
-            register_new_node<v1::BatchToSpace>(pattern_map.at(data_pattern), block_shape, crops_begin, crops_end);
+            std::make_shared<v1::BatchToSpace>(pattern_map.at(data_pattern), block_shape, crops_begin, crops_end);
+        // The fused node must produce exactly the shape of the subgraph it replaces.
+        if (batch_to_space->get_output_partial_shape(0) != reshape_or_trans_after->get_output_partial_shape(0))
+            return false;
+        register_new_node(batch_to_space);
         batch_to_space->set_friendly_name(reshape_or_trans_after->get_friendly_name());
 
         copy_runtime_info({reshape_or_trans_before,
