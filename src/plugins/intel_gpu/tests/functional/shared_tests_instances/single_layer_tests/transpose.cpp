@@ -70,6 +70,19 @@ INSTANTIATE_TEST_SUITE_P(smoke_Transpose_5D,
                                           testing::Values(ov::test::utils::DEVICE_GPU)),
                          TransposeLayerTest::getTestCaseName);
 
+// 5D spatial rotations (z,y,x) -> (x,z,y) and (y,x,z), used around 3D segmentation networks.
+INSTANTIATE_TEST_SUITE_P(smoke_Transpose_5D_SpatialRotate,
+                         TransposeLayerTest,
+                         testing::Combine(testing::Values(std::vector<size_t>{0, 1, 4, 2, 3},
+                                                          std::vector<size_t>{0, 1, 3, 4, 2}),
+                                          testing::Values(ov::element::f32, ov::element::f16),
+                                          testing::ValuesIn(ov::test::static_shapes_to_test_representation(
+                                              std::vector<std::vector<ov::Shape>>{{{1, 1, 40, 28, 32}},
+                                                                                  {{1, 2, 32, 40, 28}},
+                                                                                  {{2, 3, 9, 17, 33}}})),
+                                          testing::Values(ov::test::utils::DEVICE_GPU)),
+                         TransposeLayerTest::getTestCaseName);
+
 /**
  * 6D permute tests
  */

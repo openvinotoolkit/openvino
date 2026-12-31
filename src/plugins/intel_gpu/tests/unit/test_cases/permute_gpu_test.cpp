@@ -7,10 +7,12 @@
 #include "random_generator.hpp"
 
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/implementation_desc.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/crop.hpp>
@@ -3513,3 +3515,176 @@ TEST(permute_ref_out_vec_dynamic, shape_agnostic_stays_scalar) {
         ASSERT_NO_FATAL_FAILURE(check_permute_output(output, input_data, shape, order));
     }
 }
+
+// 5D spatial rotations (OV orders [0,1,4,2,3] / [0,1,3,4,2]) with an optional fused op, checked against a
+// direct index-mapping reference. Broadcast fused Adds and planar output must fall back from permute_spatial_rotate.
+enum class spatial_rotate_fused { none, sigmoid, add_full, add_scalar, add_per_channel };
+
+struct permute_spatial_rotate_params {
+    data_types dt;
+    format in_fmt;
+    format out_fmt;
+    std::vector<uint16_t> order;
+    ov::Shape shape;  // b, f, z, y, x
+    spatial_rotate_fused fused;
+};
+
+class permute_spatial_rotate_test : public ::testing::TestWithParam<permute_spatial_rotate_params> {};
+
+TEST_P(permute_spatial_rotate_test, run) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+
+    const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto src = rg.generate_random_1d<float>(ov::shape_size(p.shape), -4.f, 4.f);
+    auto input = engine.allocate_memory(in_l);
+    if (p.dt == data_types::f16) {
+        std::vector<ov::float16> h(src.begin(), src.end());
+        set_values(input, h);
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = static_cast<float>(h[i]);
+    } else {
+        set_values(input, src);
+    }
+
+    ov::Shape out_shape(5);
+    for (size_t i = 0; i < 5; ++i)
+        out_shape[i] = p.shape[p.order[i]];
+
+    const bool is_add = p.fused == spatial_rotate_fused::add_full || p.fused == spatial_rotate_fused::add_scalar ||
+                        p.fused == spatial_rotate_fused::add_per_channel;
+    ov::Shape add_shape{1, 1, 1, 1, 1};
+    if (p.fused == spatial_rotate_fused::add_full)
+        add_shape = out_shape;
+    else if (p.fused == spatial_rotate_fused::add_per_channel)
+        add_shape[1] = out_shape[1];
+    auto addend = rg.generate_random_1d<float>(ov::shape_size(add_shape), -4.f, 4.f);
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), p.in_fmt, p.dt));
+    topo.add(permute("perm", input_info("to_fmt"), p.order));
+    std::string last = "perm";
+    if (p.fused == spatial_rotate_fused::sigmoid) {
+        topo.add(activation("act", input_info("perm"), activation_func::logistic));
+        last = "act";
+    } else if (is_add) {
+        auto add_mem = engine.allocate_memory({ov::PartialShape(add_shape), p.dt, format::bfzyx});
+        if (p.dt == data_types::f16) {
+            std::vector<ov::float16> h(addend.begin(), addend.end());
+            set_values(add_mem, h);
+            for (size_t i = 0; i < addend.size(); ++i)
+                addend[i] = static_cast<float>(h[i]);
+        } else {
+            set_values(add_mem, addend);
+        }
+        topo.add(data("addend", add_mem));
+        topo.add(eltwise("add", {input_info("perm"), input_info("addend")}, eltwise_mode::sum));
+        last = "add";
+    }
+    topo.add(reorder("out", input_info(last), format::bfzyx, data_types::f32));
+
+    // permute_spatial_rotate rejects broadcast fused Adds and planar output, so only the other cases force it.
+    // The output format is always forced so a fallback cannot come from a layout change.
+    const bool expect_rotate = p.out_fmt == format::bzyxf && p.fused != spatial_rotate_fused::add_scalar &&
+                               p.fused != spatial_rotate_fused::add_per_channel;
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"perm", {p.out_fmt, expect_rotate ? "permute_spatial_rotate" : "", impl_types::ocl}}}));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+    // A redundant output reorder may be removed and "perm" renamed, so look the permute up by kernel or fused id.
+    bool rotate_used = false;
+    bool add_fused = false;
+    size_t permutes = 0;
+    for (const auto& info : net.get_primitives_info()) {
+        const bool is_rotate = info.kernel_id.find("permute_spatial_rotate") != std::string::npos;
+        rotate_used |= is_rotate;
+        if (info.type_id == "permute") {
+            ++permutes;
+            ASSERT_EQ(info.output_layout.format, p.out_fmt) << "kernel: " << info.kernel_id;
+        }
+        if (std::find(info.c_fused_ids.begin(), info.c_fused_ids.end(), "add") != info.c_fused_ids.end())
+            add_fused = info.type_id == "permute";
+    }
+    ASSERT_EQ(permutes, 1u);
+    ASSERT_EQ(rotate_used, expect_rotate);
+    if (is_add) {
+        ASSERT_TRUE(add_fused);
+    }
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const auto in_strides = ov::row_major_strides(p.shape);
+    const auto out_strides = ov::row_major_strides(out_shape);
+    const float tol = p.dt == data_types::f16 ? (is_add ? 1e-2f : 2e-3f) : 1e-5f;
+
+    for (size_t o = 0; o < ov::shape_size(out_shape); ++o) {
+        size_t in_idx = 0;
+        for (size_t k = 0; k < 5; ++k)
+            in_idx += ((o / out_strides[k]) % out_shape[k]) * in_strides[p.order[k]];
+        float ref = src[in_idx];
+        if (p.fused == spatial_rotate_fused::sigmoid)
+            ref = 1.f / (1.f + std::exp(-ref));
+        else if (p.fused == spatial_rotate_fused::add_full)
+            ref += addend[o];
+        else if (p.fused == spatial_rotate_fused::add_scalar)
+            ref += addend[0];
+        else if (p.fused == spatial_rotate_fused::add_per_channel)
+            ref += addend[(o / out_strides[1]) % out_shape[1]];
+        ASSERT_NEAR(out[o], ref, tol) << "output index " << o;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_test,
+    ::testing::Values(
+        // planar input -> channels-last output, as for the model-input Transpose
+        permute_spatial_rotate_params{data_types::f32, format::bfzyx, format::bzyxf, {0, 1, 4, 2, 3}, {1, 2, 37, 21, 45}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f16, format::bfzyx, format::bzyxf, {0, 1, 3, 4, 2}, {2, 3, 17, 33, 9}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 1, 40, 32, 64}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {1, 2, 64, 40, 35}, spatial_rotate_fused::sigmoid},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 5, 7, 3}, spatial_rotate_fused::sigmoid},
+        // small spatial, many channels: features are split across work-groups (uneven tail for F=97)
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 512, 3, 5, 7}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f32, format::bfzyx, format::bzyxf, {0, 1, 3, 4, 2}, {2, 97, 3, 5, 7}, spatial_rotate_fused::sigmoid},
+        // full-sized fused Add (planar addend) stays on permute_spatial_rotate for both rotations
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_full},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 9, 35, 17}, spatial_rotate_fused::add_full},
+        // broadcast fused Adds fall back from permute_spatial_rotate
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_scalar},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 3, 9, 35, 17}, spatial_rotate_fused::add_per_channel},
+        // planar output stays on the existing permute kernels
+        permute_spatial_rotate_params{data_types::f16, format::bfzyx, format::bfzyx, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::none}));
+
+// Static empty tensors must not be offered to permute_spatial_rotate (its dispatch divides by the tile count).
+class permute_spatial_rotate_empty_test : public ::testing::TestWithParam<ov::Shape> {};
+
+TEST_P(permute_spatial_rotate_empty_test, falls_back) {
+    const auto shape = GetParam();
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape(shape), data_types::f16, format::bfzyx};
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), format::bzyxf, data_types::f16));
+    topo.add(permute("perm", input_info("to_fmt"), {0, 1, 4, 2, 3}));
+    topo.add(reorder("out", input_info("perm"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"perm", {format::bzyxf, "", impl_types::ocl}}}));
+    network net(engine, topo, config);
+    net.set_input_data("input", engine.allocate_memory(in_l));
+    for (const auto& info : net.get_primitives_info())
+        ASSERT_EQ(info.kernel_id.find("permute_spatial_rotate"), std::string::npos);
+
+    auto output = net.execute().at("out").get_memory();
+    ASSERT_EQ(output->get_layout().count(), 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_empty_test,
+    ::testing::Values(ov::Shape{1, 2, 0, 3, 4}, ov::Shape{1, 0, 3, 4, 5}));
