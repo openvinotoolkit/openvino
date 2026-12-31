@@ -136,6 +136,18 @@ TEST(VirtualMachineParseTest, RejectsDuplicateTypeSections) {
     }
 }
 
+TEST(VirtualMachineParseTest, RejectsBufferTypeRankWithoutEnoughShapeAndStrideData) {
+    std::vector<uint8_t> typeEntry;
+    appendValueTo(typeEntry, uint64_t{0});
+    appendValueTo(typeEntry, BufferType::RankType{BufferType::MAX_RANK});
+    Span<uint8_t> typeData{typeEntry.data(), typeEntry.size()};
+    BufferType bufferType{};
+
+    EXPECT_FALSE(bufferType.parseFrom(typeData));
+    EXPECT_TRUE(bufferType.shape.empty());
+    EXPECT_TRUE(bufferType.strides.empty());
+}
+
 TEST(VirtualMachineParseTest, MetadataPreservesI4Precision) {
     checkMetadataPrecision(IntegerType{4, true}, ov::element::i4);
 }

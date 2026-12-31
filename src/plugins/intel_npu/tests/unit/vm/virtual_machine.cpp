@@ -247,6 +247,24 @@ TEST_F(VirtualMachineApiTest, CallExecutesFunctionWithoutResults) {
     EXPECT_EQ(npu_vm_call(engine, ENTRY_FUNC_NAME, 0, nullptr), NPU_VM_SUCCESS);
 }
 
+TEST_F(VirtualMachineApiTest, RejectsOutOfRangeCommandListIndexInBytecode) {
+    const auto bytecode = BytecodeBuilder{}
+                                  .addFunction(BytecodeBuilder::FunctionBuilder(ENTRY_FUNC_NAME,
+                                                                                /*numGeneralRegisters=*/2,
+                                                                                /*paramTypes=*/{},
+                                                                                /*resultTypes=*/{},
+                                                                                /*isEntrypoint=*/true)
+                                                       .setImm(/*dst=*/0, /*imm=*/1)
+                                                       .instruction(OpCode::CMD_LIST_CLOSE, {0})
+                                                       .ret())
+                                  .build();
+    ASSERT_EQ(npu_vm_parse_module(bytecode.data(), static_cast<uint32_t>(bytecode.size()), &module), NPU_VM_SUCCESS);
+    ASSERT_EQ(npu_vm_new_engine(&engine), NPU_VM_SUCCESS);
+    ASSERT_EQ(npu_vm_load_module(engine, /*moduleParams*/ nullptr, module), NPU_VM_SUCCESS);
+
+    EXPECT_NE(npu_vm_call(engine, ENTRY_FUNC_NAME, 0, nullptr), NPU_VM_SUCCESS);
+}
+
 TEST_F(VirtualMachineApiTest, CallWithResultsReturnsInvalidNullPointerForNullEngineOrName) {
     const std::array<npu_vm_value, 2> args = {intel_npu::vm::makeI64(1), intel_npu::vm::makeI64(2)};
     npu_vm_value result = intel_npu::vm::makeI64(0);

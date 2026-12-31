@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,8 @@ constexpr uint32_t MAX_EVENT_POOL_SIZE = 1000;
 constexpr uint32_t EVENT_GROUP_SIZE = 100;
 constexpr uint32_t MAX_CMDLIST_POOL_SIZE = 1000;
 constexpr uint32_t CMDLIST_GROUP_SIZE = 100;
+// Used when the execution context selects a command list internally.
+constexpr uint32_t CMD_LIST_INDEX_UNSPECIFIED = std::numeric_limits<uint32_t>::max();
 
 // Opaque handle representing the execution context for a function call, can be extended in the future to hold more
 // information if needed
@@ -455,7 +458,26 @@ public:
 
     // Returns the next command list handle from the array of command lists in the execution parameters,
     // and increments the command list index.
-    result_t createCmdList(ze_command_list_handle_t& cmdListHandle);
+    result_t createCmdList(uint32_t& cmdListIndex);
+
+    bool resolveCmdListIndex(int64_t cmdListIndexValue, ze_command_list_handle_t& cmdListHandle) {
+        if (cmdListIndexValue < 0 ||
+            static_cast<uint64_t>(cmdListIndexValue) > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+
+        const auto cmdListIndex = static_cast<uint32_t>(cmdListIndexValue);
+        if (cmdListIndex == CMD_LIST_INDEX_UNSPECIFIED) {
+            cmdListHandle = nullptr;
+            return true;
+        }
+        if (cmdListIndex >= _cmdListPool.size()) {
+            return false;
+        }
+
+        cmdListHandle = _cmdListPool.getCmdList(cmdListIndex);
+        return cmdListHandle != nullptr;
+    }
 
     // Closes a command list after recording graph execution commands
     result_t closeCmdList(ze_command_list_handle_t) {
