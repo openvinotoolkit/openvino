@@ -129,8 +129,11 @@ jobs:
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy
-      build-target: openvino_intel_cpu_plugin
+      # The runtime extension is analyzed too: its sources belong to its own target, so both targets are built (the
+      # CPU plugin alone would leave every src/extension source unanalyzed in this configuration).
+      build-target: openvino_intel_cpu_plugin openvino_runtime_extension
       compile-commands-artifact: compile_commands_clang_tidy_x86_64
+      cmake-extra-args: '-DENABLE_OV_RUNTIME_EXTENSION=ON'
       build-extra-args: '--quiet -k 0'
 
   Build-aarch64:

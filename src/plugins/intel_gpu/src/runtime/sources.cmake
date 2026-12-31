@@ -13,6 +13,7 @@ set(GPU_RUNTIME_MAIN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/engine_configuration.cpp
     ${CMAKE_CURRENT_LIST_DIR}/event.cpp
     ${CMAKE_CURRENT_LIST_DIR}/execution_config.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/extension_registry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/file_util.cpp
     ${CMAKE_CURRENT_LIST_DIR}/format.cpp
     ${CMAKE_CURRENT_LIST_DIR}/layout.cpp

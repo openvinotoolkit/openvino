@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -75,7 +75,8 @@ struct condition : public primitive_base<condition> {
                 ib >> output_second;
                 output_map.insert({output_index, output_second});
             }
-            inner_program = std::make_shared<cldnn::program>(ib.get_engine());
+            inner_program = std::make_shared<cldnn::program>(ib.get_engine(),
+                                                             ib.get_program_config() ? *ib.get_program_config() : ExecutionConfig{});
             inner_program->load(ib);
         }
     };

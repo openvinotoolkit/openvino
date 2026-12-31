@@ -38,6 +38,7 @@ set(OV_RUNTIME_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/ivariable_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/make_tensor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/mp/collective_contract.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/dev/op_attributes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/performance_heuristics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/plugin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/plugin_config.cpp

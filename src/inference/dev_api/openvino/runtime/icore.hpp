@@ -11,6 +11,7 @@
 
 #include <memory>
 
+#include "openvino/core/extension.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -281,6 +282,22 @@ public:
 private:
     virtual void set_property(const std::string& device_name, const AnyMap& properties) = 0;
     friend class ov::proxy::Plugin;
+
+public:
+    // The virtual methods below are declared after all the others, so that every virtual method that existed before
+    // keeps its position in the virtual table.
+
+    /**
+     * @brief Returns a copy of all extensions registered in the core and in its plugins. Returned pointers keep the
+     * owning library alive; a plugin selects the extensions it understands by their type.
+     */
+    virtual std::vector<ov::Extension::Ptr> get_extensions_copy() const;
+
+    /**
+     * @brief Returns a monotonically increasing counter that changes whenever extensions are added to the core.
+     * Plugins may use it to refresh cached extension snapshots.
+     */
+    virtual uint64_t get_extensions_epoch() const;
 };
 
 }  // namespace ov

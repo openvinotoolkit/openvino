@@ -160,6 +160,9 @@ private:
     VariablesMap m_variables;
     /// beam_idx inputs that must be the identity (KV caches read without their beam table), checked on enqueue
     std::unordered_set<cldnn::primitive_id> m_identity_beam_idx_inputs;
+    /// network inputs written in place by a runtime extension kernel (INOUT), so they must not be copied.
+    /// Empty for models without such kernels: the hot path then only tests emptiness.
+    std::unordered_set<cldnn::primitive_id> m_inout_inputs;
 
     std::shared_ptr<Graph> m_graph;
     RemoteContextImpl::Ptr m_context = nullptr;

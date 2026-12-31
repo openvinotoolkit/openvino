@@ -79,6 +79,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/fuse_primitives_with_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/graph_initializations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/handle_reshape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/legalize_dense_io.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_nodes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_runtime_skippable_nodes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_shape_of_subgraphs.cpp
@@ -180,6 +181,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/moe_router_fused_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/moe_scatter_reduction_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/msda_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/external_op_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/multiclass_nms_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/multinomial_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/mutable_data_inst.h
@@ -273,6 +275,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe_router_fused.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe_scatter_reduction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/msda.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/external_op.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mutable_data.cpp
@@ -345,6 +348,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/moe_router_fused_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/moe_scatter_reduction_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/msda_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/external_op_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/mvn_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/non_max_suppression_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/pa_kv_reorder_impls.cpp

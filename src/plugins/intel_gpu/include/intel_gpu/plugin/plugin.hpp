@@ -7,7 +7,9 @@
 #include "openvino/runtime/iplugin.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/engine.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include <map>
+#include <mutex>
 #include <string>
 #include <memory>
 
@@ -27,6 +29,19 @@ private:
     mutable std::map<std::string, std::shared_ptr<RemoteContextImpl>> m_default_contexts;
     mutable std::once_flag m_default_contexts_once;
 
+    // Runtime extension registry snapshot, rebuilt when the core extension epoch changes.
+    mutable std::mutex m_extension_registry_mutex;
+    mutable uint64_t m_extension_registry_epoch = 0;
+    mutable std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
+    // Why the last snapshot attempt failed (empty if binding succeeded or nothing is loaded).
+    mutable std::string m_extension_registry_error;
+    // The subset of the error above that makes the registered pass set incomplete (empty if it is complete).
+    mutable std::string m_extension_registry_pass_error;
+    /// @brief Returns the registry snapshot together with the reasons it is incomplete (empty on success); all of them are
+    /// read under the same lock, so they always describe the same binding attempt.
+    ExtensionContext get_extension_context() const;
+    ExecutionConfig get_config_for_device(const std::string& device_id) const;
+
     std::map<std::string, std::shared_ptr<RemoteContextImpl>> get_default_contexts() const;
 
     // Rename our enumerated devices to the ids Core assigned (ov::internal::device_id_map).
@@ -34,8 +49,12 @@ private:
 
     static std::shared_ptr<ov::Model> clone_and_transform_model(const std::shared_ptr<const ov::Model>& model,
                                                                 ExecutionConfig& config,
-                                                                const std::shared_ptr<RemoteContextImpl>& context);
-    static void transform_model(std::shared_ptr<ov::Model>& model, const ExecutionConfig& config, const std::shared_ptr<RemoteContextImpl>& context);
+                                                                const std::shared_ptr<RemoteContextImpl>& context,
+                                                                const ExtensionContext& ext_ctx);
+    static void transform_model(std::shared_ptr<ov::Model>& model,
+                                const ExecutionConfig& config,
+                                const std::shared_ptr<RemoteContextImpl>& context,
+                                const ExtensionContext& ext_ctx);
     static void register_primitives();
     static std::string get_device_id_from_config(const ov::AnyMap& config);
     std::string get_device_id(const ov::AnyMap& config) const;

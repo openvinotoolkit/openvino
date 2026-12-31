@@ -1,0 +1,7 @@
+# Registry of runtime extension operations (source of truth for tools/check_op_completeness.py).
+# Flat format: one "- type:" entry per op, "key: value" pairs, lists as [a, b].
+#
+# PR #30 ships the framework only: the library has no operation of its own, so the list is empty. An operation is added
+# here together with its header, sources, spec and tests (see docs/add_new_op.md); the test-only sample operation used
+# by src/extension/tests/ is not listed, it is not part of the library.
+ops: []

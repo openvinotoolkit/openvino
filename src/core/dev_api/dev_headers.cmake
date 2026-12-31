@@ -6,10 +6,12 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/bound_evaluation_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/constant_fold_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/descriptor_tensor.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/core/extension_abi.h
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/log_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/memory_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/meta_data.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/model_util.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/core/runtime_extension.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/shape_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/so_extension.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/tensor_util.hpp

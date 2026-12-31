@@ -1,0 +1,19 @@
+# Exported symbols of libopenvino_runtime_extension (everything else is hidden):
+#  - the entry points of the two-phase C ABI handshake (ov_query_runtime_extension, ov_create_runtime_extensions);
+#  - the developer API classes ov::op::extension::ve<N>::* with their vtables and RTTI.
+#
+# GNU ld matches quoted patterns literally, so the data symbols (vtable, typeinfo, typeinfo name) are listed with
+# unquoted mangled patterns. The mangled name of the namespace ve<N> is <length>ve<N>.
+{
+    global:
+        ov_query_runtime_extension;
+        ov_create_runtime_extensions;
+        extern "C++" {
+            ov::op::extension::ve[0-9]*::*;
+        };
+        _ZTVN2ov2op9extension[0-9]ve[0-9]*;
+        _ZTSN2ov2op9extension[0-9]ve[0-9]*;
+        _ZTIN2ov2op9extension[0-9]ve[0-9]*;
+    local:
+        *;
+};

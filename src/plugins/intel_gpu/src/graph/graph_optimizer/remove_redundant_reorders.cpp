@@ -42,6 +42,13 @@ bool does_any_user_have_impl_type(program_node& node, impl_types impl) {
     });
 }
 
+bool does_any_user_require_dense_io(program_node& node) {
+    const auto& users = node.get_users();
+    return std::any_of(users.begin(), users.end(), [](const auto& user) {
+        return user->requires_dense_io();
+    });
+}
+
 // Weights reorder for a convolution that replaces a stride-1 deconvolution, which rotates the weights by 180 degrees
 bool rotates_weights(const program_node& reorder_node) {
     const auto& weights_params = reorder_node.as<reorder>().get_primitive()->weights_reorder_params;
@@ -356,11 +363,14 @@ void remove_redundant_reorders::run(program& p) {
 
         // Optimize reorder b_fs_yx_fsv16 -> bfyx when spatials are equal to 1. In this case we can reinterpret buffer,
         // but pads need to be handled correctly.
-        // condition is excluded because it passes the buffer to a branch parameter, which does not accept padding.
+        // condition is excluded because it passes the buffer to a branch parameter, which does not accept padding. A
+        // dense-I/O user (a runtime extension kernel) is excluded for the same reason: the reorder merges the feature
+        // padding below into its output, which a dense reader cannot handle.
         if (i_layout.format == format::b_fs_yx_fsv16 && o_layout.format == format::bfyx && !r_node.is_output() && i_layout.spatial(0) == 1 &&
             i_layout.spatial(1) == 1 && i_layout.data_padding._upper_size[2] == 0 && i_layout.data_padding._lower_size[2] == 0 &&
             i_layout.data_padding._upper_size[3] == 0 && i_layout.data_padding._lower_size[3] == 0 && !o_layout.data_padding &&
-            i_layout.data_type == o_layout.data_type && !does_any_user_have_impl_type(r_node, impl_types::onednn) && !r_node.have_user_with_type<condition>()) {
+            i_layout.data_type == o_layout.data_type && !does_any_user_have_impl_type(r_node, impl_types::onednn) &&
+            !r_node.have_user_with_type<condition>() && !does_any_user_require_dense_io(r_node)) {
             // If the newly aligned pad is merged into output layout during post_optimize_graph phase
             // and then buffer is reinterpreted, user node cannot handle pad properly for kernel execution
             if (!update_implementations || (i_layout.feature() % 16 == 0 && !i_layout.data_padding && !o_layout.data_padding) || i_layout.batch() == 1) {
@@ -557,6 +567,12 @@ void remove_redundant_reorders::run(program& p) {
 
         const auto& usr = node_ptr->get_users().front();
         auto& dep = node_ptr->get_dependency(0);
+
+        // A dense-I/O node writes its outputs as dense arrays: padding merged by the reorder would make its kernel
+        // write past the dense buffer bounds.
+        if (dep.requires_dense_io()) {
+            continue;
+        }
 
         auto quantize_opt = usr->is_type<quantize>() &&
                             (dep.get_output_layout().format == format::b_fs_yx_fsv16 || dep.get_output_layout().format == format::bfyx ||

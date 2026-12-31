@@ -38,8 +38,16 @@ public:
         POSTPROC = 4
     };
 
-    Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id = 0, ov::internal::WeightSharingCtxPtr weight_sharing_ctx = nullptr);
-    Graph(cldnn::BinaryInputBuffer& ib, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id = 0);
+    Graph(std::shared_ptr<ov::Model> model,
+          const RemoteContextImpl::Ptr& context,
+          const ExecutionConfig& config,
+          ExtensionContext ext_ctx,
+          uint16_t stream_id = 0,
+          ov::internal::WeightSharingCtxPtr weight_sharing_ctx = nullptr);
+    Graph(cldnn::BinaryInputBuffer& ib,
+          const RemoteContextImpl::Ptr& context,
+          const ExecutionConfig& config,
+          uint16_t stream_id = 0);
     Graph(std::shared_ptr<Graph> graph, uint16_t stream_id = 0);
     ~Graph();
 
@@ -115,7 +123,6 @@ private:
 
     std::map<cldnn::primitive_id, std::pair<std::string, PerfCounter>> perfMap;
     std::vector<cldnn::primitive_id> profilingIDs;
-
     std::map<size_t, cldnn::layout> m_input_layouts;
     std::optional<size_t> m_paged_attention_block_size;
     std::set<std::shared_ptr<ov::AlignedBuffer>> m_weight_sharing_source_buffers;

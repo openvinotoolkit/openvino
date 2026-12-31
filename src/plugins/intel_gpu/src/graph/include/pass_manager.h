@@ -147,6 +147,14 @@ private:
     static void mark_node(program_node& node);
 };
 
+class legalize_dense_io : public base_pass {
+public:
+    legalize_dense_io() : base_pass("legalize_dense_io") {}
+
+private:
+    void run(program& p) override;
+};
+
 class prepare_buffer_fusing : public base_pass {
 public:
     prepare_buffer_fusing() : base_pass("prepare_buffer_fusing") {}

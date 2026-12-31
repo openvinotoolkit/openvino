@@ -113,6 +113,7 @@
 
 'category: GPU':
 - 'src/plugins/intel_gpu/**/*'
+- 'src/extension/**/*'
 - 'thirdparty/ocl/**/*'
 
 'category: NPU':

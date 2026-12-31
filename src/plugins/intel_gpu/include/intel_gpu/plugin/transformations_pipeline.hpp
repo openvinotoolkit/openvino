@@ -10,6 +10,7 @@
 #include "openvino/core/model.hpp"
 
 #include "intel_gpu/runtime/execution_config.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/device.hpp"
 #include "transformations/convert_precision.hpp"
 
@@ -17,8 +18,13 @@ namespace ov::intel_gpu {
 
 class TransformationsPipeline {
 public:
-    explicit TransformationsPipeline(const ExecutionConfig &conf, const std::shared_ptr<RemoteContextImpl>& context)
-        : config(conf), m_context(context), device_info(context->get_engine().get_device_info()) {}
+    explicit TransformationsPipeline(const ExecutionConfig &conf,
+                                     const std::shared_ptr<RemoteContextImpl>& context,
+                                     ExtensionContext ext_ctx = {})
+        : config(conf),
+          m_context(context),
+          device_info(context->get_engine().get_device_info()),
+          m_ext_ctx(std::move(ext_ctx)) {}
     void apply(std::shared_ptr<ov::Model> func);
 
 private:
@@ -32,6 +38,7 @@ private:
     const ExecutionConfig& config;
     std::shared_ptr<RemoteContextImpl> m_context;
     cldnn::device_info device_info;
+    ExtensionContext m_ext_ctx;
 };
 
 }  // namespace ov::intel_gpu

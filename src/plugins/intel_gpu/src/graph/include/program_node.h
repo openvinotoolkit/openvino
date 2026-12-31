@@ -81,6 +81,12 @@ public:
         return nullptr;
     }
 
+    // The kernel of the node reads its inputs and writes its outputs as dense arrays. The legalize_dense_io pass copies
+    // padded inputs (also in-place crop views) and padded outputs through reorders.
+    virtual bool requires_dense_io() const {
+        return false;
+    }
+
     virtual std::vector<size_t> get_shape_infer_dependencies() const {
         // Default impl will request all deps for shape infer
         // It means that update_shape impl will wait for all memory deps

@@ -308,7 +308,15 @@ static void CreateCommonLoopOp(ProgramBuilder& p, const std::shared_ptr<ov::op::
     config.finalize(p.get_engine());
 
     // get body program from ov::Model
-    ProgramBuilder prog(ov_model, p.get_engine(), config, p.get_task_executor(), p.get_compilation_context(), true);
+    // The Loop body resolves its own providers in the same context: runtime extension operations are allowed inside it.
+    ProgramBuilder prog(ov_model,
+                        p.get_engine(),
+                        config,
+                        p.get_extension_context(),
+                        p.get_task_executor(),
+                        p.get_compilation_context(),
+                        true,
+                        nullptr);
     auto body_program = prog.get_compiled_program();
 
     GPU_DEBUG_LOG << "* trip_count_id                 : " << trip_count_id << std::endl;

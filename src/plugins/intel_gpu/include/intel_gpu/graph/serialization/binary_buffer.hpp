@@ -15,6 +15,11 @@
 #include "buffer.hpp"
 #include "helpers.hpp"
 #include "bind.hpp"
+#include "intel_gpu/runtime/extension_context.hpp"
+
+namespace ov::intel_gpu {
+struct ExecutionConfig;
+}  // namespace ov::intel_gpu
 
 namespace ov {
 class Model;
@@ -73,20 +78,33 @@ private:
 
 class BinaryInputBuffer : public InputBuffer<BinaryInputBuffer> {
 public:
-    BinaryInputBuffer(std::istream& stream, engine& engine, bool encrypted = false)
+    BinaryInputBuffer(std::istream& stream,
+                      engine& engine,
+                      bool encrypted = false,
+                      ov::intel_gpu::ExtensionContext ext_ctx = {},
+                      std::shared_ptr<const ov::intel_gpu::ExecutionConfig> program_config = {})
         : InputBuffer<BinaryInputBuffer>(this, engine),
           _stream(stream),
           _impl_params(nullptr),
           _tensor_base_ptr(nullptr),
           _is_encrypted(encrypted),
-          _offset(0) {}
-    BinaryInputBuffer(std::istream& stream, engine& engine, const size_t* _tensor_bp, bool encrypted = false)
+          _offset(0),
+          _ext_ctx(std::move(ext_ctx)),
+          _program_config(std::move(program_config)) {}
+    BinaryInputBuffer(std::istream& stream,
+                      engine& engine,
+                      const size_t* _tensor_bp,
+                      bool encrypted = false,
+                      ov::intel_gpu::ExtensionContext ext_ctx = {},
+                      std::shared_ptr<const ov::intel_gpu::ExecutionConfig> program_config = {})
         : InputBuffer<BinaryInputBuffer>(this, engine),
           _stream(stream),
           _impl_params(nullptr),
           _tensor_base_ptr(_tensor_bp),
           _is_encrypted(encrypted),
-          _offset(0) {}
+          _offset(0),
+          _ext_ctx(std::move(ext_ctx)),
+          _program_config(std::move(program_config)) {}
 
     virtual ~BinaryInputBuffer() = default;
 
@@ -148,6 +166,16 @@ public:
     void* getKernelImplParams() const {
         return _impl_params;
     }
+    /// Runtime extensions of the program being imported. Programs nested into it (If / Loop bodies) are created with
+    /// the same context, otherwise they would not see the extensions.
+    const ov::intel_gpu::ExtensionContext& get_extension_context() const {
+        return _ext_ctx;
+    }
+    /// Configuration of the program being imported, fixed at construction. Programs nested into it (If / Loop bodies) are
+    /// created with it, so that they are built under the same configuration as the outer program.
+    const std::shared_ptr<const ov::intel_gpu::ExecutionConfig>& get_program_config() const {
+        return _program_config;
+    }
     bool is_encrypted() const {
         return _is_encrypted;
     }
@@ -174,6 +202,8 @@ private:
     const size_t* _tensor_base_ptr;
     bool _is_encrypted;
     size_t _offset;
+    const ov::intel_gpu::ExtensionContext _ext_ctx;
+    const std::shared_ptr<const ov::intel_gpu::ExecutionConfig> _program_config;
     std::function<std::shared_ptr<ov::Model>(const std::string&)> _model_reader;
 };
 
@@ -206,8 +236,12 @@ private:
 
 class EncryptedBinaryInputBuffer : public BinaryInputBuffer {
 public:
-    EncryptedBinaryInputBuffer(std::istream& stream, engine& engine, std::function<std::string(const std::string&)> decrypt)
-        : BinaryInputBuffer(stream, engine, true),
+    EncryptedBinaryInputBuffer(std::istream& stream,
+                               engine& engine,
+                               std::function<std::string(const std::string&)> decrypt,
+                               ov::intel_gpu::ExtensionContext ext_ctx = {},
+                               std::shared_ptr<const ov::intel_gpu::ExecutionConfig> program_config = {})
+        : BinaryInputBuffer(stream, engine, true, std::move(ext_ctx), std::move(program_config)),
           decrypt(decrypt) {
         OPENVINO_ASSERT(decrypt);
 

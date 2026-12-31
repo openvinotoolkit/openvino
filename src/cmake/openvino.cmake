@@ -156,6 +156,8 @@ set(dev_api_headers
     ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/compilation_context.hpp
     ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/device_id_parser.hpp
     ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/exec_model_info.hpp
+    ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp
+    ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/extension/op_attributes.hpp
     ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/hsm_deferred_writer.hpp
     ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/hsm_format.hpp
     ${OpenVINO_SOURCE_DIR}/src/inference/dev_api/openvino/runtime/hsm_model_id_codec.hpp

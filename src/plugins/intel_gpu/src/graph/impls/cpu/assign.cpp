@@ -57,6 +57,12 @@ struct assign_impl : public typed_primitive_impl<assign> {
 
         auto& stream = instance.get_network().get_stream();
 
+        // The producer already computed the value in the memory of the variable (ReadValue -> Op -> Assign): nothing to copy.
+        if (instance.get_network().get_engine().is_the_same_buffer(*variable.get_memory(), instance.input_memory())) {
+            variable.set();
+            return stream.aggregate_events(events, events.size() > 1, instance.is_output());
+        }
+
         // On an in-order queue the copy below is already ordered after the input's kernels,
         // so a host-side wait and a blocking copy only stall the CPU (one stall per state per inference).
         const bool in_order = stream.get_queue_type() == QueueTypes::in_order;

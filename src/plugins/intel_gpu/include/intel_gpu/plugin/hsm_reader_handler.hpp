@@ -11,6 +11,8 @@
 #include <string>
 
 #include "intel_gpu/plugin/hsm_common.hpp"
+#include "intel_gpu/runtime/execution_config.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -26,7 +28,10 @@ namespace ov::intel_gpu::hsm {
 class ReaderHandler final : public runtime::hsm::ISectionReaderHandler {
 public:
     /// Collects and validates the sections, and rejects incompatible runtime requirements before the payload is read.
-    ReaderHandler(const runtime::hsm::Reader& reader, cldnn::engine& engine);
+    ReaderHandler(const runtime::hsm::Reader& reader,
+                  cldnn::engine& engine,
+                  ExtensionContext ext_ctx,
+                  std::shared_ptr<const ExecutionConfig> program_config = {});
     ~ReaderHandler() override;
 
     bool handle_section(const runtime::hsm::ManifestEntry& entry, const runtime::hsm::Section& section) override;
@@ -45,6 +50,8 @@ private:
     bool open_encrypted_model(const ov::EncryptionCallbacks& callbacks);
 
     cldnn::engine& m_engine;
+    ExtensionContext m_ext_ctx;
+    std::shared_ptr<const ExecutionConfig> m_program_config;
     std::optional<PayloadInfo> m_info;
     std::optional<std::string> m_requirements;
     std::optional<ov::CacheMode> m_cache_mode;

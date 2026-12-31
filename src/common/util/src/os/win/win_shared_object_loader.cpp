@@ -3,6 +3,7 @@
 //
 
 #include <sstream>
+#include <stdexcept>
 
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/shared_object.hpp"
@@ -124,5 +125,44 @@ void* get_symbol(const std::shared_ptr<void>& shared_object, const char* symbol_
         throw std::runtime_error(ss.str());
     }
     return proc_addr;
+}
+
+bool is_address_in_shared_object(const std::shared_ptr<void>& shared_object, const void* address) {
+    if (!shared_object || address == nullptr) {
+        return false;
+    }
+    try {
+        // GetModuleHandleEx with the address of a function returns the module that defines it, never a module that
+        // imports it (and never a forwarder, which lives in the module that defines the forwarded function).
+        return get_shared_object_base(address) == shared_object.get();
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+
+const void* get_shared_object_base(const void* address_in_library) {
+    HMODULE mod = nullptr;
+    if (address_in_library == nullptr ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(address_in_library),
+                            &mod)) {
+        std::stringstream ss;
+        ss << "Cannot resolve shared object of an address: " << GetLastError();
+        throw std::runtime_error(ss.str());
+    }
+    return static_cast<const void*>(mod);
+}
+
+const void* pin_shared_object(const void* address_in_library) {
+    HMODULE pinned = nullptr;
+    if (address_in_library == nullptr ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(address_in_library),
+                            &pinned)) {
+        std::stringstream ss;
+        ss << "Cannot pin shared object: " << GetLastError();
+        throw std::runtime_error(ss.str());
+    }
+    return static_cast<const void*>(pinned);
 }
 }  // namespace ov::util

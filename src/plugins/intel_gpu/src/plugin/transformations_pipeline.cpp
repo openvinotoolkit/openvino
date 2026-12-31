@@ -19,6 +19,7 @@
 #include "common_utils/device_queries.hpp"
 #include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
@@ -1095,6 +1096,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
+    validate_extension_registry(config, m_ext_ctx);
+
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
         {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
@@ -1119,6 +1122,36 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
+    // Lazy probe: short-circuits on non-xe2/xe3 models that do not run extension passes (R2: zero effect on models
+    // without extensions), while caching the answer locally so the two sites below share one probe.
+    std::optional<bool> cm_jit_probe;
+    auto probe_cm_jit = [&]() {
+        if (!cm_jit_probe) {
+            cm_jit_probe = check_cm_jit_support(m_context->get_engine(), config);
+        }
+        return *cm_jit_probe;
+    };
+
+    // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
+    // (ov::internal::enable_runtime_extension_passes), so loading an extension does not change other compilations.
+    const auto ext_registry = config.get_enable_runtime_extension_passes() ? m_ext_ctx.registry : nullptr;
+    if (config.get_enable_runtime_extension_passes() && (!ext_registry || !ext_registry->has_passes())) {
+        OPENVINO_WARN("[GPU] ENABLE_RUNTIME_EXTENSION_PASSES is set, but no loaded runtime extension provides transformation "
+                      "passes. The model is compiled as written.");
+    }
+    ext::GpuPassContext ext_pass_ctx;
+    if (ext_registry && ext_registry->has_passes()) {
+        const bool use_cm = config.get_use_cm();
+        ext_pass_ctx.inference_precision = infer_precision;
+        // Share the lazy probe with cm_jit_supported without imposing the xe2/xe3 arch gate: program-time caps
+        // (ops/external_op.cpp) also report CM JIT support without an arch restriction.
+        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && probe_cm_jit());
+        // Extension passes may rely on fused names to copy_runtime_info.
+        ov::pass::InitNodeInfo().run_on_model(func);
+        if (ext_registry->run_passes(ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS, func, ext_pass_ctx)) {
+            is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
+        }
+    }
     // check_cm_jit_support() JIT-builds a probe CM kernel, so query it only when the model has u2 tensors (CM u2 FC candidates).
     const auto has_u2_tensor = [&func]() {
         for (const auto& op : func->get_ops()) {
@@ -1131,7 +1164,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         return false;
     };
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  has_u2_tensor() && check_cm_jit_support(m_context->get_engine(), config);
+                                  has_u2_tensor() && probe_cm_jit();
     {
         using namespace ov::pass::low_precision;
         const auto enableQDQStripping = LowPrecision::isFunctionQuantized(func, std::set<levels>{levels::int16});
@@ -1284,6 +1317,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
         manager.register_pass<ov::pass::GatedDeltaNetFusion>();
+        // Covers the nodes the passes above created without runtime info.
         manager.register_pass<ov::pass::InitNodeInfo>();
         manager.register_pass<EinsumDecomposition>();
 

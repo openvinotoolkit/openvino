@@ -259,6 +259,9 @@ ov_dependent_option(ENABLE_JS "Enables JS API building" ${ENABLE_JS_DEFAULT} "NO
 
 ov_option(ENABLE_OPENVINO_DEBUG "Enable output for OPENVINO_DEBUG statements" OFF)
 
+ov_dependent_option(ENABLE_OV_RUNTIME_EXTENSION "Build the OpenVINO runtime extension library (src/extension)" OFF
+    "BUILD_SHARED_LIBS" OFF)
+
 ov_dependent_option(ENABLE_IO_URING "Enables io_uring feature" OFF "LINUX" OFF)
 
 ov_dependent_option (ENABLE_IPF_CLIENT_API "Enable IPF ClientApi integration for AUTO device telemetry" ON "MSVC;ENABLE_AUTO;NOT AARCH64" OFF)

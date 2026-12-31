@@ -13,6 +13,7 @@
 #include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -64,17 +65,23 @@ std::string layer_type_name_ID(const std::shared_ptr<ov::Node>& op) {
 }
 
 
-ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& engine, const ExecutionConfig& config, ov::internal::WeightSharingCtxPtr weight_sharing_ctx) :
-    ProgramBuilder(model, engine, config, nullptr, nullptr, false, weight_sharing_ctx) {
+ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model,
+                               cldnn::engine& engine,
+                               const ExecutionConfig& config,
+                               ExtensionContext ext_ctx,
+                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx) :
+    ProgramBuilder(model, engine, config, std::move(ext_ctx), nullptr, nullptr, false, weight_sharing_ctx) {
 }
 
 ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& engine, const ExecutionConfig& config,
+                               ExtensionContext ext_ctx,
                                std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                std::shared_ptr<cldnn::ICompilationContext> compilation_context,
                                bool is_inner_program,
                                ov::internal::WeightSharingCtxPtr weight_sharing_ctx)
     : m_model(model)
     , m_config(config)
+    , m_ext_ctx(std::move(ext_ctx))
     , m_engine(engine)
     , queryMode(false)
     , m_task_executor(task_executor)
@@ -132,8 +139,9 @@ ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& 
     m_program = build(ops, is_inner_program);
 }
 
-ProgramBuilder::ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config)
+ProgramBuilder::ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config, ExtensionContext ext_ctx)
         : m_config(config)
+        , m_ext_ctx(std::move(ext_ctx))
         , m_engine(engine)
         , queryMode(false) {
     m_task_executor = cldnn::program::make_task_executor(m_config);
@@ -236,17 +244,33 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     GPU_DEBUG_LOG << "Process " << "op::" << op->get_type_info().version_id << "::" << op->get_type_name() << " operation "
                   << "(friendly_name=" << op->get_friendly_name() << ")" << std::endl;
 
+    const auto customLayer = m_custom_layers.find(op->get_type_name());
+    if (customLayer != m_custom_layers.end()) {
+        CreateCustomOp(*this, op, customLayer->second);
+        return;
+    }
+
+    const auto& ext_registry = m_ext_ctx.registry;
     bool is_created = false;
     const ov::NodeTypeInfo* op_type_info = &op->get_type_info();
     while (op_type_info != nullptr) {
-        auto customLayer = m_custom_layers.find(op->get_type_name());
-        if (customLayer != m_custom_layers.end()) {
-            CreateCustomOp(*this, op, customLayer->second);
-            return;
-        }
-
         auto factory_it = factories_map.find(*op_type_info);
         if (factory_it != factories_map.end()) {
+            // The factory was found only through the parent chain: the operation derives from a built-in operation. If a
+            // runtime extension provides a kernel for the exact type, running the inherited built-in implementation would
+            // silently give the extension operation the semantics of its ancestor.
+            if (op_type_info != &op->get_type_info() && ext_registry && ext_registry->find_provider(op->get_type_info())) {
+                OPENVINO_THROW("Operation: ",
+                               op->get_friendly_name(),
+                               " of type ",
+                               op->get_type_name(),
+                               "(",
+                               op->get_type_info().version_id,
+                               ") derives from built-in operation ",
+                               op_type_info->name,
+                               " and has a runtime extension kernel provider. Extension operations must derive directly from "
+                               "ov::op::Op, otherwise the built-in implementation would be used instead of the provider");
+            }
             factory_it->second(*this, op);
             is_created = true;
             break;
@@ -255,9 +279,28 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     }
 
     if (!is_created) {
-        OPENVINO_THROW("Operation: ", op->get_friendly_name(),
-                       " of type ", op->get_type_name(),
-                       "(", op->get_type_info().version_id, ") is not supported");
+        // Built-in factories take precedence: a runtime extension kernel provider is only used for operations that have no
+        // built-in factory (extension-defined operations). A provider registered for an OpenVINO operation type is never
+        // reached; such an operation has to be rewritten into an extension operation by a plugin pass instead.
+        if (ext_registry) {
+            if (const auto conflict = ext_registry->conflict_error(op->get_type_info()); !conflict.empty()) {
+                OPENVINO_THROW("Operation: ", op->get_friendly_name(), " of type ", op->get_type_name(), ": ", conflict);
+            }
+            if (auto provider = ext_registry->find_provider(op->get_type_info())) {
+                CreateExternalOp(*this, op, provider);
+                return;
+            }
+        }
+        OPENVINO_THROW("Operation: ",
+                       op->get_friendly_name(),
+                       " of type ",
+                       op->get_type_name(),
+                       "(",
+                       op->get_type_info().version_id,
+                       ") is not supported",
+                       (m_ext_ctx.error.empty()
+                            ? std::string{}
+                            : " (runtime extension binding failed: " + m_ext_ctx.error + ")"));
     }
 }
 
@@ -282,6 +325,12 @@ std::vector<cldnn::input_info> ProgramBuilder::GetInputInfo(const std::shared_pt
 
         // Custom op need to maintain output port index for multiple outputs.
         if (m_custom_layers.find(prevOp->get_type_name()) != m_custom_layers.end()) {
+            is_legacy_multiple_outputs = false;
+        }
+
+        // Runtime extension operations always maintain the output port index. query_model finalizes the configuration
+        // before the plugin passes run, so an operation created by an extension pass is not known to it yet.
+        if (m_ext_ctx.registry && m_ext_ctx.registry->find_provider(prevOp->get_type_info())) {
             is_legacy_multiple_outputs = false;
         }
 

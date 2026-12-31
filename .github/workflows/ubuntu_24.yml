@@ -124,6 +124,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             -DCPACK_GENERATOR=TGZ
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+            -DENABLE_OV_RUNTIME_EXTENSION=ON
 
   CXX_Unit_Tests:
     name: C++ unit tests
@@ -135,6 +136,9 @@ jobs:
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       os: 'ubuntu_24_04'
+      # The package of this workflow enables the runtime extension (CMake options of the Build job): its gates are
+      # required to be present and to pass.
+      runtime-extension-enabled: true
 
   Debian_Packages:
     name: Debian Packages

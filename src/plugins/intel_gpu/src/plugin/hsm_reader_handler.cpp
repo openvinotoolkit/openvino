@@ -20,8 +20,15 @@ namespace {
 // CompiledModel reads the requirements descriptor ahead of the payload; serve the one already checked.
 class ModelInputBuffer final : public cldnn::BinaryInputBuffer {
 public:
-    ModelInputBuffer(std::istream& stream, cldnn::engine& engine, const size_t* tensor_base, bool encrypted, size_t model_size, const std::string& requirements)
-        : BinaryInputBuffer(stream, engine, tensor_base, encrypted),
+    ModelInputBuffer(std::istream& stream,
+                     cldnn::engine& engine,
+                     const size_t* tensor_base,
+                     bool encrypted,
+                     size_t model_size,
+                     const std::string& requirements,
+                     ExtensionContext ext_ctx,
+                     std::shared_ptr<const ExecutionConfig> program_config)
+        : BinaryInputBuffer(stream, engine, tensor_base, encrypted, std::move(ext_ctx), std::move(program_config)),
           m_model_size(model_size) {
         cldnn::BinaryOutputBuffer header(m_header);
         header << CompiledModel::runtime_requirements_magic << CompiledModel::runtime_requirements_version << requirements;
@@ -70,7 +77,13 @@ void check_section(bool seen, const SectionId& id, const runtime::hsm::ManifestE
 
 }  // namespace
 
-ReaderHandler::ReaderHandler(const runtime::hsm::Reader& reader, cldnn::engine& engine) : m_engine(engine) {
+ReaderHandler::ReaderHandler(const runtime::hsm::Reader& reader,
+                             cldnn::engine& engine,
+                             ExtensionContext ext_ctx,
+                             std::shared_ptr<const ExecutionConfig> program_config)
+    : m_engine(engine),
+      m_ext_ctx(std::move(ext_ctx)),
+      m_program_config(std::move(program_config)) {
     reader.read_sections({this});
     OPENVINO_ASSERT(m_info && m_requirements && m_cache_mode && m_model, "[GPU] Missing mandatory HSM section");
     const auto& device_info = engine.get_device_info();
@@ -135,7 +148,7 @@ bool ReaderHandler::open_encrypted_model(const ov::EncryptionCallbacks& callback
     }
     m_buffer = std::make_unique<ov::SharedStreamBuffer>(m_plaintext.data(), m_plaintext.size());
     m_stream = std::make_unique<std::istream>(m_buffer.get());
-    m_input = std::make_unique<ModelInputBuffer>(*m_stream, m_engine, nullptr, true, m_plaintext.size(), *m_requirements);
+    m_input = std::make_unique<ModelInputBuffer>(*m_stream, m_engine, nullptr, true, m_plaintext.size(), *m_requirements, m_ext_ctx, m_program_config);
     return true;
 }
 
@@ -147,7 +160,7 @@ cldnn::BinaryInputBuffer& ReaderHandler::open_model(std::istream& source,
         source.clear();
         source.seekg(container_start + static_cast<std::streamoff>(m_model_offset));
         OPENVINO_ASSERT(source.good(), "[GPU] Cannot seek to the HSM model section");
-        m_input = std::make_unique<ModelInputBuffer>(source, m_engine, nullptr, false, m_model->size(), *m_requirements);
+        m_input = std::make_unique<ModelInputBuffer>(source, m_engine, nullptr, false, m_model->size(), *m_requirements, m_ext_ctx, m_program_config);
     }
     return *m_input;
 }
@@ -180,7 +193,7 @@ cldnn::BinaryInputBuffer& ReaderHandler::open_model(const ov::Tensor& blob, cons
                            (m_engine.runtime_type() != cldnn::runtime_types::ze ||
                             fits_host_import(static_cast<size_t>(ov::util::get_system_page_size())));
     const auto* tensor_base = can_alias ? static_cast<const size_t*>(std::as_const(m_model_tensor).data()) : nullptr;
-    m_input = std::make_unique<ModelInputBuffer>(*m_stream, m_engine, tensor_base, false, view.size(), *m_requirements);
+    m_input = std::make_unique<ModelInputBuffer>(*m_stream, m_engine, tensor_base, false, view.size(), *m_requirements, m_ext_ctx, m_program_config);
     return *m_input;
 }
 

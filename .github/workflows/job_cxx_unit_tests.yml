@@ -25,6 +25,11 @@ on:
         type: string
         required: false
         default: 'Release'
+      runtime-extension-enabled:
+        description: 'Whether the package under test was built with ENABLE_OV_RUNTIME_EXTENSION=ON; the step then requires the gates'
+        type: boolean
+        required: false
+        default: false
       timeout-minutes:
         description: 'Timeout in minutes for the job'
         type: number
@@ -292,6 +297,58 @@ jobs:
         run: |
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
           ${{ env.INSTALL_TEST_DIR }}/ov_hetero_func_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-OVHeteroFuncTests.xml --gtest_filter="*smoke*" --gtest_filter=-"nightly*"
+
+      # R30-4: the runtime extension gates of the package. The `tests` component is installed into
+      # <install>/tests (job_build_*.yml, `cmake --install --prefix ${INSTALL_TEST_DIR} --component tests`) and packed by
+      # tar/Expand-Archive from that directory, so the gates land in ${INSTALL_TEST_DIR}/tests: the test binaries, the
+      # mocks they load (OV_EXT_MOCK_DIR and the sample libraries, see the CTestTestfile) and a Testfile that runs the
+      # OV_EXT gates from there against the library of the package
+      # (<install>/runtime/lib/<arch>/libopenvino_runtime_extension.so, located relative to the Testfile); the step needs
+      # neither the build tree nor a source checkout. The checks write their __pycache__ next to themselves, so the run
+      # works in its directory.
+      # The source-level gates (op completeness, purity, public API, version-script link, sources_hash coverage) need the
+      # OpenVINO tree and run in the build job (job_build_linux.yml, label OV_EXT_SOURCE).
+      # One ctest run is the whole extension matrix: every test binary installed next to the gates (functional, unit, prev
+      # SPI, and UT-DEVAPI when a developer API operation header is built) is registered there with the OV_EXT label, so
+      # the JUnit report of the run is the report of all of them: no test binary is run outside ctest.
+      # Every platform that builds the extension runs the gates, so a missing Testfile is a failure, not a skip: the
+      # platforms that leave the option off do not reach this step (runtime-extension-enabled=false, passed by the caller
+      # workflow from the configuration that builds the package). --no-tests=error fails a lost label the same way.
+      - name: Runtime extension tests
+        if: ${{ runner.os != 'Windows' && inputs.runtime-extension-enabled }}
+        run: |
+          gates="${{ env.INSTALL_TEST_DIR }}/tests"
+          if [ ! -f "$gates/CTestTestfile.cmake" ]; then
+            echo "::error::the package carries no runtime extension gates although ENABLE_OV_RUNTIME_EXTENSION is on ($gates/CTestTestfile.cmake is missing)"
+            exit 1
+          fi
+          command -v ctest > /dev/null || { echo "::error::ctest is required to run the runtime extension gates"; exit 1; }
+          ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
+          cd "$gates"
+          export PYTHONDONTWRITEBYTECODE=1
+          ctest -L OV_EXT --no-tests=error --output-on-failure \
+                --output-junit ${{ env.INSTALL_TEST_DIR }}/TEST-OVRuntimeExtension.xml
+
+      # The same gates on Windows: the binaries, the mocks and the CTestTestfile are the same, the environment differs.
+      - name: Runtime extension tests (Windows)
+        if: ${{ runner.os == 'Windows' && inputs.runtime-extension-enabled }}
+        shell: pwsh
+        run: |
+          $gates = "${{ env.INSTALL_TEST_DIR }}/tests"
+          if (-not (Test-Path "$gates/CTestTestfile.cmake")) {
+            Write-Output "::error::the package carries no runtime extension gates although ENABLE_OV_RUNTIME_EXTENSION is on ($gates/CTestTestfile.cmake is missing)"
+            exit 1
+          }
+          if (-not (Get-Command ctest -ErrorAction SilentlyContinue)) {
+            Write-Output "::error::ctest is required to run the runtime extension gates"
+            exit 1
+          }
+          & "${{ env.SETUPVARS }}"
+          Push-Location $gates
+          $env:PYTHONDONTWRITEBYTECODE = 1
+          ctest -L OV_EXT --no-tests=error --output-on-failure `
+                --output-junit "${{ env.INSTALL_TEST_DIR }}/TEST-OVRuntimeExtension.xml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: MP unit tests
         if: fromJSON(inputs.affected-components).MP.test

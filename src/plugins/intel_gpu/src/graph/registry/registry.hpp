@@ -185,6 +185,7 @@ REGISTER_IMPLS(strided_slice);
 REGISTER_IMPLS(tile);
 REGISTER_IMPLS(col2im);
 REGISTER_IMPLS(msda);
+REGISTER_IMPLS(external_op);
 REGISTER_IMPLS(vl_sdpa);
 REGISTER_IMPLS(moe_3gemm_fused_compressed);
 REGISTER_IMPLS(moe_router_fused);

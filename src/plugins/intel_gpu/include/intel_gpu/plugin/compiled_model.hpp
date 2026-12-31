@@ -28,6 +28,7 @@ public:
                   const std::shared_ptr<const ov::IPlugin>& plugin,
                   RemoteContextImpl::Ptr context,
                   const ExecutionConfig& config,
+                  ExtensionContext ext_ctx,
                   ov::internal::WeightSharingCtxPtr weightSharingContext = nullptr);
     CompiledModel(cldnn::BinaryInputBuffer& ib,
                   const std::shared_ptr<const ov::IPlugin>& plugin,
@@ -111,6 +112,7 @@ private:
 
     RemoteContextImpl::Ptr m_context;
     ExecutionConfig m_config;
+    ExtensionContext m_ext_ctx;
     std::shared_ptr<ov::threading::ITaskExecutor> m_wait_executor;
     std::string m_model_name;
     std::vector<ov::Output<const ov::Node>> m_inputs;

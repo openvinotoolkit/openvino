@@ -27,6 +27,11 @@ add_subdirectory(inference)
 include(cmake/openvino.cmake)
 add_subdirectory(bindings)
 
+# The runtime extension only depends on OpenVINO; OpenVINO never depends on it.
+if(ENABLE_OV_RUNTIME_EXTENSION)
+    add_subdirectory(extension)
+endif()
+
 if(ENABLE_TESTS)
     add_subdirectory(core/tests)
     add_subdirectory(tests)

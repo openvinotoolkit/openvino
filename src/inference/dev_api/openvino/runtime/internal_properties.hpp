@@ -115,6 +115,17 @@ static constexpr Property<float, PropertyMutability::RW> query_model_ratio{"QUER
 static constexpr Property<bool, PropertyMutability::RW> enable_lp_transformations{"LP_TRANSFORMS_MODE"};
 
 /**
+ * @brief Allow a plugin to run the transformation passes provided by runtime extensions (default: false).
+ *
+ * Only the plugin passes are gated by this property. Operations and kernel providers of a runtime extension are always
+ * available once the extension is loaded in an ov::Core. Passes rewrite models, so they run only for a compilation
+ * that asks for them with this property. The value is part of the compiled model cache key.
+ * @ingroup ov_dev_api_plugin_api
+ */
+static constexpr Property<bool, PropertyMutability::RW> enable_runtime_extension_passes{
+    "ENABLE_RUNTIME_EXTENSION_PASSES"};
+
+/**
  * @brief Read-only property to get plugin specific needed alignment for cache header
  * @ingroup ov_runtime_cpp_prop_api
  */

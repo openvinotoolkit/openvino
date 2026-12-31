@@ -6,6 +6,7 @@
 
 #include "intel_gpu/graph/fused_primitive_desc.hpp"
 #include "registry/implementation_manager.hpp"
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/weights_prefetch.hpp"
@@ -547,6 +548,9 @@ void program::pre_optimize_graph(bool is_internal) {
     if (optimize_data) {
         apply_opt_pass<prepare_buffer_fusing>();
     }
+
+    // runtime extension kernels read and write dense arrays: copy padded inputs / outputs through reorders
+    apply_opt_pass<legalize_dense_io>();
 
     // check if there exists some layout incompatibilities and add an reorder node if required
     apply_opt_pass<add_required_reorders>();

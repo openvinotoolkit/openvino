@@ -52,6 +52,10 @@ void __register ## _ ## op_name ## _ ## op_version() {                          
 
 namespace ov::intel_gpu {
 
+namespace ext {
+class IGpuKernelProvider;
+}  // namespace ext
+
 template<class T>
 struct is_smart_pointer : std::false_type {};
 template<class T>
@@ -84,12 +88,17 @@ public:
     ProgramBuilder(std::shared_ptr<ov::Model> model,
                    cldnn::engine& engine,
                    const ExecutionConfig& config,
+                   ExtensionContext ext_ctx,
                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor = nullptr,
                    std::shared_ptr<cldnn::ICompilationContext> compilation_context = nullptr,
                    bool is_inner_program = false,
                    ov::internal::WeightSharingCtxPtr weight_sharing_ctx = nullptr);
-    ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& engine, const ExecutionConfig& config, ov::internal::WeightSharingCtxPtr weight_sharing_ctx);
-    ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config);
+    ProgramBuilder(std::shared_ptr<ov::Model> model,
+                   cldnn::engine& engine,
+                   const ExecutionConfig& config,
+                   ExtensionContext ext_ctx,
+                   ov::internal::WeightSharingCtxPtr weight_sharing_ctx);
+    ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config, ExtensionContext ext_ctx);
 
     static const cldnn::primitive_id m_preProcessTag;
     static const cldnn::primitive_id m_preCustomLayerTag;
@@ -113,6 +122,7 @@ public:
     const std::map<size_t, cldnn::layout>& get_input_layouts() const { return inputLayouts; }
     cldnn::engine& get_engine() const { return m_engine; }
     const ExecutionConfig& get_config() const { return m_config; }
+    const ExtensionContext& get_extension_context() const { return m_ext_ctx; }
 
     int64_t get_parameter_index(const std::shared_ptr<ov::op::v0::Parameter>& parameter) const;
     int64_t get_result_index(const ov::Output<ov::Node>& value) const;
@@ -171,6 +181,7 @@ private:
     std::shared_ptr<cldnn::program> m_program;
     std::shared_ptr<ov::Model> m_model;
     ExecutionConfig m_config;
+    ExtensionContext m_ext_ctx;
     cldnn::engine& m_engine;
     static std::mutex m_mutex;
 
@@ -199,6 +210,7 @@ private:
 };
 
 void CreateCustomOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, CustomLayerPtr customLayer);
+void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, const std::shared_ptr<const ext::IGpuKernelProvider>& provider);
 void CreateUnaryEltwiseOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, cldnn::activation_func func, cldnn::activation_additional_params params);
 void CreateElementwiseOp(ProgramBuilder& p,
                          const std::shared_ptr<ov::Node>& op,

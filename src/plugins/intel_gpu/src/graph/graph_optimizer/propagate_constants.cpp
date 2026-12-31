@@ -121,7 +121,14 @@ void propagate_constants::run(program& p) {
         // constant nodes. The custom outputs name nodes of the main program, which this one does not have.
         ExecutionConfig context_config = p.get_config().clone();
         context_config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{}));
-        auto context = program::build_program(p.get_engine(), topology(), context_config, p.get_task_executor(), true);
+        auto context = program::build_program(p.get_engine(),
+                                                 topology(),
+                                                 context_config,
+                                                 p.get_task_executor(),
+                                                 {},
+                                                 true,
+                                                 false,
+                                                 false);
         build_kernels(subgraphs, context->get_kernels_cache());
         auto net = network::allocate_network(p.get_engine(), context, true, true);
 

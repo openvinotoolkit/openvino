@@ -67,6 +67,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_row_lut.hpp
     ${CMAKE_CURRENT_LIST_DIR}/msda_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/msda_opt.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/external_op.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/external_op.hpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder.hpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_opt.cpp
