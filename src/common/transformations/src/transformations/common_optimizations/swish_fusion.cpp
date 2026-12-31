@@ -4,6 +4,7 @@
 
 #include "transformations/common_optimizations/swish_fusion.hpp"
 
+#include <algorithm>
 #include <memory>
 
 #include "itt.hpp"
@@ -42,6 +43,26 @@ bool check_beta_value(const std::shared_ptr<v0::Constant>& constant) {
         }
     } else {
         return false;
+    }
+    return true;
+}
+
+// Swish has the shape of its first input, while the matched sub-graph broadcasts that input against the operands
+// (beta, the constant 1). An operand can change the shape, e.g. x [64,2,16] * beta [1,1,1,1] is [1,64,2,16], or
+// x [1,16] * beta [8,1] is [8,16]. The check compares several matched nodes, so it is done in the callbacks.
+bool keeps_input_shape(const ov::Output<ov::Node>& input,
+                       const ov::Output<ov::Node>& root,
+                       const ov::OutputVector& operands) {
+    const auto& input_shape = input.get_partial_shape();
+    if (input_shape != root.get_partial_shape()) {
+        return false;
+    }
+    // Two dynamic ranks compare equal, but an operand that is not a scalar can still add dimensions at runtime.
+    if (input_shape.rank().is_dynamic()) {
+        return std::all_of(operands.begin(), operands.end(), [](const ov::Output<ov::Node>& operand) {
+            const auto rank = operand.get_partial_shape().rank();
+            return rank.is_static() && rank.get_length() == 0;
+        });
     }
     return true;
 }
@@ -86,6 +107,9 @@ ov::pass::SwishFusionWithSigmoidWithBeta::SwishFusionWithSigmoidWithBeta() {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto exp_input = pattern_to_output.at(input);
         auto beta_input = pattern_to_output.at(beta);
+        if (!keeps_input_shape(exp_input, m.get_match_value(), {beta_input})) {
+            return false;
+        }
 
         auto beta_constant = ov::as_type_ptr<v0::Constant>(beta_input.get_node_shared_ptr());
         Output<Node> new_beta;
@@ -139,6 +163,11 @@ ov::pass::SwishFusionWithBeta::SwishFusionWithBeta() {
         if (!op_util::has_constant_value<float>(constant, 1.0f)) {
             return false;
         }
+        if (!keeps_input_shape(exp_input,
+                               m.get_match_value(),
+                               {pattern_to_output.at(beta), pattern_to_output.at(add_constant)})) {
+            return false;
+        }
 
         auto swish = std::make_shared<v4::Swish>(exp_input, pattern_to_output.at(beta));
 
@@ -175,6 +204,9 @@ ov::pass::SwishFusionWithoutBeta::SwishFusionWithoutBeta() {
 
         auto constant = ov::as_type_ptr<v0::Constant>(pattern_to_output.at(add_constant).get_node_shared_ptr());
         if (!op_util::has_constant_value<float>(constant, 1.0f)) {
+            return false;
+        }
+        if (!keeps_input_shape(exp_input, m.get_match_value(), {pattern_to_output.at(add_constant)})) {
             return false;
         }
 
