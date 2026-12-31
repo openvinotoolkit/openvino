@@ -21,7 +21,7 @@ Here is the simplest example of PyTorch model conversion using a model from ``to
    import openvino as ov
 
    model = torchvision.models.resnet50(weights='DEFAULT')
-   ov_model = ov.convert_model(model)
+   ov_model = ov.convert_model(model, example_input=torch.randn(1, 3, 224, 224))
 
 ``openvino.convert_model`` function supports the following PyTorch model object types:
 
@@ -31,8 +31,9 @@ Here is the simplest example of PyTorch model conversion using a model from ``to
 * ``torch.export.ExportedProgram``
 
 When using ``torch.nn.Module`` as an input model, ``openvino.convert_model`` often requires the
-``example_input`` parameter to be specified. Internally, it triggers the model tracing during
-the model conversion process, using the capabilities  of the ``torch.jit.trace`` function.
+``example_input`` parameter to be specified. Internally, ``example_input`` is passed to the
+selected capture backend: ``torch.export`` (the default on PyTorch >= 2.16, or when ``dynamo=True``
+is set on PyTorch >= 2.6) or ``torch.jit.trace`` for TorchScript tracing on PyTorch < 2.16.
 
 The use of ``example_input`` can lead to a better quality OpenVINO model in terms of correctness
 and performance compared to converting the same original model without specifying
@@ -303,6 +304,12 @@ Here is an example of how to convert it:
 
 ScriptModule Format
 +++++++++++++++++++
+
+.. note::
+
+   Loading serialized ``ScriptModule`` files requires PyTorch < 2.16, as PyTorch 2.16 removed
+   ``torch.jit.load()``. With PyTorch >= 2.16, use the ``ExportedProgram`` format
+   (``torch.export.save()``) instead.
 
 `torch.jit.save() <https://pytorch.org/docs/stable/generated/torch.jit.save.html>`__ serializes
 the ``ScriptModule`` object on a drive. To convert the serialized ``ScriptModule`` format, run
