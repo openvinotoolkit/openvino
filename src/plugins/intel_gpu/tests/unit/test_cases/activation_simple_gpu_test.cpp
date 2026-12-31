@@ -407,7 +407,7 @@ static float ref_erfinv(float x) {
     r = -0.00367342844f + r * s;
     r = 0.00573950773f + r * s;
     r = -0.0076224613f + r * s;
-    r = -0.00943887047f + r * s;
+    r = 0.00943887047f + r * s;
     r = 1.00167406f + r * s;
     r = 2.83297682f + r * s;
   }
@@ -486,6 +486,39 @@ static void verify_erfinv_basic(data_types precision, float tolerance) {
   }
 }
 
+// |x| >= 0.9966 takes the w >= 5 branch. Expected values are erfinv of the input
+// as stored at the tested precision, computed independently of the kernel polynomial.
+static void verify_erfinv_tail(data_types precision, float input, float expected, float tolerance) {
+  const auto outputs = run_erfinv_gpu({input, -input}, precision, {1, 1, 1, 2});
+  ASSERT_EQ(outputs.size(), size_t(2));
+  EXPECT_NEAR(expected, outputs[0], tolerance);
+  EXPECT_NEAR(-expected, outputs[1], tolerance);
+}
+
+// ErfInv fused into a preceding eltwise goes through the fused_ops jitter.
+static void verify_erfinv_fused_tail(float input, float expected, float tolerance) {
+  auto& engine = get_test_engine();
+  layout in_layout{data_types::f32, format::bfyx, {1, 1, 1, 2}};
+  auto data_memory = engine.allocate_memory(in_layout);
+  auto zero_memory = engine.allocate_memory(in_layout);
+  set_values<float>(data_memory, {input, -input});
+  set_values<float>(zero_memory, {0.0f, 0.0f});
+
+  topology topology(
+      input_layout("input", data_memory->get_layout()),
+      data("zero", zero_memory),
+      eltwise("sum", {input_info("input"), input_info("zero")}, eltwise_mode::sum),
+      activation("erfinv", input_info("sum"), activation_func::erfinv));
+  network network(engine, topology, get_test_default_config(engine));
+  network.set_input_data("input", data_memory);
+  auto outputs = network.execute();
+
+  auto output_memory = outputs.at("erfinv").get_memory();
+  cldnn::mem_lock<float> output_ptr(output_memory, get_test_stream());
+  EXPECT_NEAR(expected, output_ptr[0], tolerance);
+  EXPECT_NEAR(-expected, output_ptr[1], tolerance);
+}
+
 static void verify_erfinv_special_values(data_types precision) {
   const std::vector<float> erfinv_special_inputs = {0.0f, 1.0f, -1.0f, 1.5f};
 
@@ -503,12 +536,24 @@ TEST(activation_f32_fw_gpu, erfinv_basic_bfyx) {
     helpers::verify_erfinv_basic(data_types::f32, 1e-5f);
 }
 
+TEST(activation_f32_fw_gpu, erfinv_tail) {
+    helpers::verify_erfinv_tail(data_types::f32, 0.999f, 2.32675624f, 1e-4f);
+}
+
+TEST(activation_f32_fw_gpu, erfinv_fused_tail) {
+    helpers::verify_erfinv_fused_tail(0.999f, 2.32675624f, 1e-4f);
+}
+
 TEST(activation_f32_fw_gpu, erfinv_special_values) {
     helpers::verify_erfinv_special_values(data_types::f32);
 }
 
 TEST(activation_f16_fw_gpu, erfinv_basic_bfyx) {
     helpers::verify_erfinv_basic(data_types::f16, 1e-3f);
+}
+
+TEST(activation_f16_fw_gpu, erfinv_tail) {
+    helpers::verify_erfinv_tail(data_types::f16, 0.999f, 2.33203125f, 2e-3f);
 }
 
 TEST(activation_f16_fw_gpu, erfinv_special_values) {
