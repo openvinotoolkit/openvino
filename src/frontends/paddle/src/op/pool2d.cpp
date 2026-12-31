@@ -79,7 +79,7 @@ NamedOutputs pool2d(const NodeContext& node) {
     ov::Shape pad_begin, pad_end;
     get_paddings(node, pad_begin, pad_end, auto_pad);
 
-    if (global_pooling || (adaptive && std::any_of(kernel_shape.begin(), kernel_shape.end(), [](int32_t i) {
+    if (global_pooling || (adaptive && std::all_of(kernel_shape.begin(), kernel_shape.end(), [](int32_t i) {
                                return i == 1;
                            }))) {
         if (pooling_type == "max") {

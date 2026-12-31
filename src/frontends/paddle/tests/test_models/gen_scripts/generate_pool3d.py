@@ -318,6 +318,12 @@ def main():
             "return_mask": True,
         }
         adaptive_pool3d(pooling_type + "AdaptivePool3D_test4", data_NCDHW, paddle_attrs)
+        paddle_attrs = {
+            "pool_size": [1, 2, 2],  # one output dim is 1: not global pooling (#41224)
+            "pool_type": pooling_type,
+            "return_mask": False,
+        }
+        adaptive_pool3d(pooling_type + "AdaptivePool3D_test5", data_NCDHW, paddle_attrs)
 
 
 if __name__ == "__main__":
