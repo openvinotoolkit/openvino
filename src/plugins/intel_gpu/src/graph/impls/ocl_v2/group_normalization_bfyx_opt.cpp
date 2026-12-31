@@ -123,31 +123,36 @@ protected:
             wgs.local[1] = y;
             wgs.local[2] = z;
 
-            auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
+            const auto& info = params.get_program().get_engine().get_device_info();
+            auto max_wgs = info.max_work_group_size;
+            // Each dimension also has its own limit (CUDA allows at most 64 along z), capped by max_wgs.
+            const size_t max_x = info.get_max_work_item_size(0);
+            const size_t max_y = info.get_max_work_item_size(1);
+            const size_t max_z = info.get_max_work_item_size(2);
 
-            if ((x * y * z) > max_wgs) {
-                if (z > max_wgs) {
+            if ((x * y * z) > max_wgs || x > max_x || y > max_y || z > max_z) {
+                if (z > max_z) {
                     wgs.local[0] = 1;
                     wgs.local[1] = 1;
                     for (size_t lws = 2; lws <= z; ++lws) {
-                        if (z % lws == 0 && (z / lws) <= max_wgs) {
+                        if (z % lws == 0 && (z / lws) <= max_z) {
                             wgs.local[2] = z / lws;
                             wgs.global[2] = wgs.local[2] * f * b;
                             break;
                         }
                     }
                 } else {
-                    if ((y * z) > max_wgs) {
+                    if ((y * z) > max_wgs || y > max_y) {
                         wgs.local[0] = 1;
                         for (size_t lws = 2; lws <= y; ++lws) {
-                            if (y % lws == 0 && (y / lws * z) <= max_wgs) {
+                            if (y % lws == 0 && (y / lws * z) <= max_wgs && (y / lws) <= max_y) {
                                 wgs.local[1] = y / lws;
                                 break;
                             }
                         }
                     } else {
                         for (size_t lws = 2; lws <= x; ++lws) {
-                            if (x % lws == 0 && (x / lws * y * z) <= max_wgs) {
+                            if (x % lws == 0 && (x / lws * y * z) <= max_wgs && (x / lws) <= max_x) {
                                 wgs.local[0] = x / lws;
                                 break;
                             }

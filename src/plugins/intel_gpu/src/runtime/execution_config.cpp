@@ -15,6 +15,7 @@
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/stream.hpp"
+#include "mp/communicator.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
@@ -283,12 +284,14 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
             m_max_kernels_per_batch = 4;
         }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
         // Allow using onednn for models with LSTMSequence op as it's much more performant than existing ocl impl
         // Onednn only support on Gen12 (XeLP) and later architectures
         if ((ov::is_type<ov::op::v5::LSTMSequence>(op) || ov::is_type<ov::op::v5::GRUSequence>(op)) &&
             info.arch >= cldnn::gpu_arch::xe_lp) {
             m_use_onednn = true;
         }
+#endif
 
         if (auto multi_subgraph_op = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
             for (const auto& sub_graph : multi_subgraph_op->get_functions()) {
@@ -435,6 +438,13 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
+    const auto& communicator = dynamic_cast<const RemoteContextImpl*>(context)->get_mp_communicator();
+    if (communicator && communicator->requires_in_order_queue()) {
+        OPENVINO_ASSERT(!is_set_by_user(ov::intel_gpu::queue_type) || get_queue_type() == QueueTypes::in_order,
+                        "[GPU][MP] communication backend ", communicator->backend(), " needs an in-order queue, ",
+                        ov::intel_gpu::queue_type.name(), "=", get_queue_type(), " was requested");
+        m_queue_type = QueueTypes::in_order;
+    }
 
     // Enable dynamic quantization by default, unless accuracy is prioritized.
     // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).

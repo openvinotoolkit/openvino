@@ -231,7 +231,7 @@ bool layout_optimizer::can_fuse_reorder(program_node& prev, program_node& next, 
         for (auto& fused_op : next.get_fused_primitives()) {
             if (fused_op.is_type<eltwise>()) {
                 auto out_layout = next.get_output_layout();
-                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(next, fused_op);
+                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(next, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                 if (add_type == add_fusing_type::sum && prev.get_output_layout().format != out_layout.format) {
                     return false;
                 }
@@ -654,8 +654,8 @@ bool should_use_winograd_2x3_s1(const convolution_node& node,
         && weights_layout.batch() % 64 == 0  // current algorithm is effective for ofm to be multiply of 64
         && !any_not_one(prim->stride)               // stride has to be 1x1 by definition
         && !any_not_one(prim->dilation)             // no support for dilation
-        && all_zeroes(prim->padding_begin)        // no padding supported. padding could makes higher accuracy loss.
-        && all_zeroes(prim->padding_end)          // no padding supported. padding could makes higher accuracy loss.
+        && prim->padding_begin == prim->padding_end  // symmetric padding only: the kernel derives the output size from padding_begin
+        && std::all_of(prim->padding_begin.begin(), prim->padding_begin.end(), [](auto pad) { return pad >= 0; })  // non-negative: kernel pads are unsigned
         && !output_size_handling_enabled            // This condition is weird. Need to revise it and replace with something meaningful
         && (input_layout.count() <= 3000000)        // limit max input size as winograd consumes more memory
         && (input_layout.count() >= 50000)          // limit min input size as winograd is not effective for small input
@@ -1725,7 +1725,7 @@ format layout_optimizer::get_preferred_format(program_node& node) {
                 }
             }
         } else { // gemm
-            if (!use_onednn_impls && !allow_new_shape_infer) {
+            if (!allow_new_shape_infer && node.get_preferred_output_fmt() == format::any) {
                 // Plain input format is enforced because gemm opt kernels allow only plain formats.
                 expected = format::get_default_format(node.get_output_layout(false).get_rank());
                 node.set_preferred_input_fmt(0, expected);

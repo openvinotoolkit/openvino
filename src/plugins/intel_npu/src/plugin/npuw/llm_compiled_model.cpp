@@ -396,6 +396,38 @@ bool vocab_is_closure(const ov::AnyMap& stage_config) {
            stage_cfg.get<::intel_npu::NPUW_HOST_GATHER>();
 }
 
+// Without an NPU descriptor, the default stays.
+bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
+                               const std::optional<NPUDesc>& npudesc,
+                               const ov::AnyMap& lm_head_config) {
+    if (!npudesc.has_value()) {
+        return true;
+    }
+    if (!platform_supports_shared_vocab(npudesc->arch)) {
+        LOG_INFO("LM head weights-as-inputs is off: not supported on NPU37XX.");
+        return false;
+    }
+    const auto compiler_ver = query_compiler_version(plugin, lm_head_config);
+    if (!compiler_supports_dynamic_zp_decomposition(compiler_ver)) {
+        LOG_INFO("LM head weights-as-inputs is off: it needs NPU compiler 8.5 or newer, the compiler is "
+                 << ONEAPI_VERSION_MAJOR(compiler_ver) << "." << ONEAPI_VERSION_MINOR(compiler_ver) << ".");
+        return false;
+    }
+    return true;
+}
+
+// The LM head reading its vocabulary as inputs computes the rows with an f16-subnormal scale as zero when the
+// compiler dynamic quantization is off (e.g. Mistral-7B v0.2, gpt-oss-20b).
+bool lm_head_has_f16_subnormal_scale(const std::shared_ptr<ov::Model>& lm_head_model) {
+    for (const auto& node : lm_head_model->get_ordered_ops()) {
+        if (ov::npuw::util::has_f16_subnormal(ov::as_type_ptr<ov::op::v0::Constant>(node))) {
+            LOG_INFO("LM head weights-as-inputs is off: the LM head has f16-subnormal constants.");
+            return true;
+        }
+    }
+    return false;
+}
+
 // Detect Gemma-4 E2B/E4B by a consumed "per_layer_inputs" input with nonzero PLE dim.
 // Gemma4 26B A4B (MoE) also has this input, but dangling (proj_dim==0, unconsumed).
 bool has_per_layer_inputs(const std::shared_ptr<ov::Model>& model) {
@@ -828,6 +860,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         OPENVINO_ASSERT(m_prefill_chunk_size != 1 || other_dynamic_outputs.empty(),
                         "NPUW_LLM_PREFILL_CHUNK_SIZE=1 is not supported together with non-logits outputs. "
                         "Please use a larger chunk size.");
+        if (m_enable_prefix_caching && !other_dynamic_outputs.empty()) {
+            // A restored prefix is not recomputed, so its rows of these outputs would be stale.
+            LOG_WARN("NPUW_LLM_ENABLE_PREFIX_CACHING is ignored: the model has per-token outputs besides logits, "
+                     "which cannot be restored from the cache.");
+            m_enable_prefix_caching = false;
+        }
     }
 
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
@@ -835,9 +873,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     // Sharing is detected on the whole model, before the LM head is cut off. The Sub128 shifts are
     // inserted later, when the stage configs are known.
-    bool shared_vocab = false;
+    bool embedding_shares_lm_head_vocab = false;
     if (m_cfg.get<::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED>()) {
-        ov::npuw::DetectVocabSharing(shared_vocab).run_on_model(kvcache_model);
+        ov::npuw::DetectVocabSharing(embedding_shares_lm_head_vocab).run_on_model(kvcache_model);
     }
 
     auto use_text_embed_key = pop_option(other_props, std::string("NPUW_TEXT_EMBED"));
@@ -932,6 +970,19 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             prefill_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID) {
             LOG_WARN("A DYNAMIC attention hint of one stage keeps the dense QSA SDPA of the prefill model "
                      "non-isolated, so its HFA/PYRAMID attention may not match it.");
+        }
+    }
+
+    // Whole prefill never restores a prefix, so only chunked prefill can hit the stale state.
+    if (m_enable_prefix_caching && m_use_chunk_prefill) {
+        for (const auto& input : kvcache_model->inputs()) {
+            for (const auto& name : input.get_names()) {
+                if (ov::npuw::util::starts_with_past_lincache(name)) {
+                    OPENVINO_THROW_NOT_IMPLEMENTED(
+                        "NPUW_LLM_ENABLE_PREFIX_CACHING does not support models with recurrent (conv/ssm) state "
+                        "yet: a restored prefix would leave that state zeroed.");
+                }
+            }
         }
     }
 
@@ -1465,10 +1516,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             OPENVINO_THROW_NOT_IMPLEMENTED("4D float attention_mask mode does not support "
                                            "NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE yet.");
         }
-        OPENVINO_ASSERT(!m_enable_prefix_caching,
-                        "NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE and NPUW_LLM_ENABLE_PREFIX_CACHING "
-                        "cannot be enabled simultaneously — this combination is not yet supported. "
-                        "Please disable one of the two options.");
         if (m_use_chunk_prefill && !m_is_embedding && (prefill_attn_hfa || prefill_attn_pyramid)) {
             const uint32_t block_size = static_cast<uint32_t>(m_prefill_chunk_size);
 
@@ -1502,6 +1549,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                "Ensure the model uses HFA or Pyramid attention pattern.");
             }
             m_is_block_kv_cache = true;
+            if (m_enable_prefix_caching && m_prefix_caching_block_size != m_prefill_chunk_size) {
+                // One cached block must map to exactly one KV pool block.
+                LOG_INFO("Prefix caching block size is adjusted to " << m_prefill_chunk_size
+                                                                     << " to match the KV cache block size");
+                m_prefix_caching_block_size = m_prefill_chunk_size;
+            }
         } else {
             LOG_WARN("NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE=YES was requested but could not be applied. "
                      "Block-based KV cache requires: chunk prefill enabled, "
@@ -1544,55 +1597,31 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         merge_config_with(lm_head_config, lm_head_config_addition_value);
     }
 
-    if (shared_vocab) {
-        // The shared vocabulary makes the LM head dequantize the weights with the zero point and the scale as
-        // inputs. Without the compiler zero point decomposition for this case the LM head becomes several times
-        // slower, so the default is turned off. The compiler is the one selected by the final LM head config,
-        // which can differ from the top-level one. An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES is kept.
-        const bool set_by_user = npuw_llm_props.count(std::string(::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED::key())) > 0;
-        const auto head_compiler_ver = lm_head_model && npudesc.has_value() && !set_by_user
-                                           ? query_compiler_version(plugin, lm_head_config)
-                                           : int64_t{0};
-        const bool compiler_supports =
-            !npudesc.has_value() || set_by_user || compiler_supports_dynamic_zp_decomposition(head_compiler_ver);
-        const bool platform_supports =
-            !npudesc.has_value() || set_by_user || platform_supports_shared_vocab(npudesc->arch);
-        const bool vocab_is_closure_in_all_stages = vocab_is_closure(prefill_config) &&
-                                                    vocab_is_closure(generate_config) &&
-                                                    (lm_head_model && vocab_is_closure(lm_head_config));
-        if (!lm_head_model) {
-            // Without a separate LM head model the embedding and the LM head are in one model. If the embedding
-            // matches the quantized host gather (hidden size 2048 or more), the partitioner uses it for the whole
-            // model and does not run ConvertDQVocab, so the Sub128 shifts of the LM head reach the compiler.
-            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPUW_LLM_SHARED_HEAD.");
-            m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
-        } else if (!platform_supports) {
-            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: the NPU37XX compiler keeps the LM head dequantization "
-                     "on SHAVE.");
-            m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
-        } else if (!compiler_supports) {
-            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPU compiler 8.5 or newer for the LM head, "
-                     "the compiler is "
-                     << ONEAPI_VERSION_MAJOR(head_compiler_ver) << "." << ONEAPI_VERSION_MINOR(head_compiler_ver)
-                     << ".");
-            m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
-        } else if (!vocab_is_closure_in_all_stages) {
-            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and "
-                     "NPUW_HOST_GATHER in every stage.");
-            m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
+    // Check if we can apply u8->i8 conversion on LMHead and configure it if that's the case
+    const bool lm_head_wai = lm_head_model && vocab_is_closure(lm_head_config) &&
+                             lm_head_supports_asym_wai(plugin, npudesc, lm_head_config) &&
+                             !lm_head_has_f16_subnormal_scale(lm_head_model);
+    // The embedding Gather in the prefill and generate models is shifted only if it reads the LM head vocabulary.
+    const bool shift_embeddings = lm_head_wai && embedding_shares_lm_head_vocab && vocab_is_closure(prefill_config) &&
+                                  vocab_is_closure(generate_config);
+    if (embedding_shares_lm_head_vocab && !shift_embeddings) {
+        LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs the LM head weights-as-inputs, and NPUW_FOLD, "
+                 "NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in every stage.");
+        m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
+    }
+    if (lm_head_wai) {
+        std::vector<ov::npuw::Vocab> lm_head_vocabs;
+        if (ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model)) {
+            LOG_INFO("LM head u8 asymmetric vocabulary is shifted by 128 and becomes weights-as-inputs.");
         } else {
-            std::vector<ov::npuw::Vocab> lm_head_vocabs;
-            if (!ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model)) {
-                // Sharing was detected, but the shared vocabulary is not u8 asymmetric (e.g. f16 or i4).
-                LOG_INFO("Shared vocabulary is not asymmetric u8 - graph Sub128 insertion is skipped.");
-            } else {
-                // The LM head model has its own copy of the dequantization nodes, so the embedding Gather in the
-                // other models is shifted separately: both readers must use the same i8 table to share it.
-                for (const auto& embedding_model : generate_model_variants) {
-                    ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(embedding_model);
-                }
-                ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(prefill_model);
+            LOG_INFO("LM head has no u8 asymmetric vocabulary - Sub128 insertion is skipped.");
+        }
+        if (shift_embeddings && !lm_head_vocabs.empty()) {
+            // InsertEmbeddingSub128 shifts only a Gather that reads one of the shifted LM head vocabularies.
+            for (const auto& embedding_model : generate_model_variants) {
+                ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(embedding_model);
             }
+            ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(prefill_model);
         }
     }
 
@@ -1724,6 +1753,18 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
         it != m_non_llm_props.end() && it->second.as<CacheMode>() == CacheMode::OPTIMIZE_SPEED) {
         LOG_INFO("Serialization will be done via flow with weights.");
         is_weightless = false;
+    }
+
+    // The shared weights bank is written below by this wrapper, not by the stages. Let the stages report first: weights
+    // that were banked for an NPU without a device cannot be imported once a stage has failed over to another device.
+    if (!is_weightless) {
+        for (const auto& compiled_variant : m_generate_compiled_variants) {
+            compiled_variant->warn_offline_weights_unimportable();
+        }
+        m_prefill_compiled->warn_offline_weights_unimportable();
+        if (m_lm_head_compiled) {
+            m_lm_head_compiled->warn_offline_weights_unimportable();
+        }
     }
 
     auto write_model_meta = [&](std::ostream& model_stream) {

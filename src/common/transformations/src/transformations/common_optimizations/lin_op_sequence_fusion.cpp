@@ -130,6 +130,10 @@ MultiplyMultiplyFusion::MultiplyMultiplyFusion() {
         Output<Node> input = label_to_output[m_data];
         Output<Node> mul1_const = label_to_output[m_mul1_constant];
         Output<Node> mul2_const = label_to_output[m_mul2_constant];
+        // e.g. a type-relaxed dequantization Multiply with an f32 constant followed by an f16 one
+        if (mul1_const.get_element_type() != mul2_const.get_element_type()) {
+            return false;
+        }
 
         // Replace Multiply->Multiply with single Multiply
         // Multiply operation will be added to the list of ops requested for pattern matching

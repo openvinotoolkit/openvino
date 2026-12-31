@@ -4,6 +4,7 @@
 
 #include "search_sorted.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <oneapi/dnnl/dnnl_common.hpp>
@@ -84,6 +85,16 @@ bool SearchSorted::created() const {
     return getType() == Type::SearchSorted;
 }
 
+// An empty sorted sequence still gives a non-empty output (every value goes to index 0), so the node must not be
+// skipped just because an input is empty: decide on the output instead, for static and dynamic shapes alike.
+bool SearchSorted::neverExecute() const {
+    return getSelectedPrimitiveDescriptor()->hasZeroOutputDimsAtPort(0);
+}
+
+bool SearchSorted::isExecutable() const {
+    return !isOutputTensorAtPortEmpty(0);
+}
+
 bool SearchSorted::needPrepareParams() const {
     return false;
 }
@@ -94,6 +105,13 @@ void SearchSorted::executeDynamicImpl(const dnnl::stream& strm) {
 
 template <typename INPUT_TYPE, typename OUTPUT_TYPE>
 void SearchSorted::executeImpl() {
+    // Every value goes to index 0. Return early so the reference does no pointer arithmetic on the empty buffer.
+    if (getSrcMemoryAtPort(0)->getStaticDims().back() == 0) {
+        std::fill_n(getDstDataAtPortAs<OUTPUT_TYPE>(0),
+                    getDstMemoryAtPort(0)->getShape().getElementsCount(),
+                    OUTPUT_TYPE{0});
+        return;
+    }
     ov::reference::search_sorted<INPUT_TYPE, OUTPUT_TYPE>(getSrcDataAtPortAs<const INPUT_TYPE>(0),
                                                           getSrcDataAtPortAs<const INPUT_TYPE>(1),
                                                           getDstDataAtPortAs<OUTPUT_TYPE>(0),
