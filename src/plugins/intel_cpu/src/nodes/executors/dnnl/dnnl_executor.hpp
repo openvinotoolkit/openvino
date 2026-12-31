@@ -67,12 +67,11 @@ public:
     }
 
     [[nodiscard]] impl_desc_type implType() const override {
-        // to satisfy functional tests logic, implementation type should be shape agnostic
-        if (m_shapeAgnosticData->m_implType != impl_desc_type::undef) {
-            return m_shapeAgnosticData->m_implType;
+        if (m_primitive) {
+            return m_primitive->implType();
         }
 
-        return m_primitive ? m_primitive->implType() : impl_desc_type::undef;
+        return m_shapeAgnosticData->m_implType;
     }
 
     void moveMemToNumaNode(int numaNodeID) override {
