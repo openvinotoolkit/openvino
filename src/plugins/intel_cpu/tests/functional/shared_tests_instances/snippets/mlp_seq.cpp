@@ -4,6 +4,7 @@
 
 #include "snippets/mlp_seq.hpp"
 
+#include "openvino/runtime/system_conf.hpp"
 #include "utils.hpp"
 
 namespace ov {
@@ -22,6 +23,11 @@ std::vector<std::vector<InputShape>> inputShape_2D() {
 //   - The first element is the number of hidden layers in the MLP
 //   - The second element is a pair: {expected number of subgraphs, expected number of nodes}
 std::vector<std::pair<size_t, std::pair<size_t, size_t>>> numHiddenLayersWithExpectations() {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        return {{1, {0, 4}}, {3, {0, 6}}, {5, {0, 8}}};
+    }
+#endif
 #if defined(OPENVINO_ARCH_ARM64)
     return {
         {1, {1, 1}},

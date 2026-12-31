@@ -309,6 +309,8 @@ inline constexpr DeviceCompatibilityScore PROBE_SCORE_SERVABLE = 1;
 inline constexpr DeviceCompatibilityScore PROBE_SCORE_CAPABLE = 50;
 /// Ideal runtime for this device.
 inline constexpr DeviceCompatibilityScore PROBE_SCORE_PREFERRED = 100;
+/// Definitive winner for this device in the bundled GPU group; does not certify group inventory.
+inline constexpr DeviceCompatibilityScore PROBE_SCORE_ULTIMATE = 255;
 
 /**
  * @brief One physical device a plugin library reports it can serve, during

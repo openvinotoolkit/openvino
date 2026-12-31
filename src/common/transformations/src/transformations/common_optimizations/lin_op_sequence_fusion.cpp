@@ -40,7 +40,7 @@ AddMultiplyFusion::AddMultiplyFusion() {
     auto m_mul_constant = pattern::wrap_type<v0::Constant>();
     auto m_mul = pattern::wrap_type<v1::Multiply>({m_add, m_mul_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) -> bool {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) -> bool {
         auto& label_to_output = m.get_pattern_value_map();
 
         auto mul = label_to_output[m_mul].get_node_shared_ptr();
@@ -87,7 +87,7 @@ AddAddFusion::AddAddFusion() {
     auto m_add2_constant = pattern::wrap_type<v0::Constant>();
     auto m_add2 = pattern::wrap_type<v1::Add>({m_add1, m_add2_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) -> bool {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) -> bool {
         auto& label_to_output = m.get_pattern_value_map();
 
         auto add1 = label_to_output[m_add1].get_node_shared_ptr();
@@ -121,7 +121,7 @@ MultiplyMultiplyFusion::MultiplyMultiplyFusion() {
     auto m_mul2_constant = pattern::wrap_type<v0::Constant>();
     auto m_mul2 = pattern::wrap_type<v1::Multiply>({m_mul1, m_mul2_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) -> bool {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) -> bool {
         auto& label_to_output = m.get_pattern_value_map();
 
         auto mul1 = label_to_output[m_mul1].get_node_shared_ptr();
@@ -130,6 +130,10 @@ MultiplyMultiplyFusion::MultiplyMultiplyFusion() {
         Output<Node> input = label_to_output[m_data];
         Output<Node> mul1_const = label_to_output[m_mul1_constant];
         Output<Node> mul2_const = label_to_output[m_mul2_constant];
+        // e.g. a type-relaxed dequantization Multiply with an f32 constant followed by an f16 one
+        if (mul1_const.get_element_type() != mul2_const.get_element_type()) {
+            return false;
+        }
 
         // Replace Multiply->Multiply with single Multiply
         // Multiply operation will be added to the list of ops requested for pattern matching
