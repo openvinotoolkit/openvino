@@ -22,6 +22,7 @@ ov_add_test_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/hsm_section_io_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/rank_workers_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/verifier_test.cpp
         ${MP_PLUGIN_SOURCES}
     INCLUDES

@@ -74,7 +74,9 @@ HETERO:
 
 MP:
   revalidate: []
-  build: []
+  build:
+    - TEMPLATE
+    - IR_FE
 
 AUTO_BATCH:
   revalidate:
@@ -90,6 +92,7 @@ TEMPLATE:
     - CPU
     - GPU
     - HETERO
+    - MP
     - AUTO_BATCH
     - AUTO
     - C_API

@@ -205,7 +205,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_MP,
 TEST(GPUMPSupportTest, ExplainsThatItsRuntimeHasNoCollectives) {
     ov::Core core;
     const std::string gpu = ov::test::utils::DEVICE_GPU;
-    const ov::AnyMap group{{ov::mp::internal::device_group.name(), std::vector<std::string>{gpu + ".0", gpu + ".1"}}};
+    // A device of the group that does not exist is reported before the runtime.
+    const auto ids = core.get_property(gpu, ov::available_devices);
+    if (ids.size() < 2)
+        GTEST_SKIP() << "a device group needs two GPUs, found " << ids.size();
+    const ov::AnyMap group{{ov::mp::internal::device_group.name(), std::vector<std::string>{gpu + "." + ids[0], gpu + "." + ids[1]}}};
     EXPECT_TRUE(core.get_property(gpu, ov::mp::internal::communication_backends.name(), group).as<std::vector<std::string>>().empty());
     EXPECT_THAT(core.get_property(gpu, ov::mp::internal::communication_support.name(), group).as<std::string>(),
                 HasSubstr("communication backend L0_P2P needs the Level Zero runtime"));

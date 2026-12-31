@@ -3,7 +3,7 @@
 //
 // Synthetic transformer blocks shared by the unit and functional suites, so
 // that what the analysis is checked against structurally is the same thing the
-// accuracy tests run on hardware.
+// accuracy tests run.
 //
 // Every builder takes a RankView: by default the whole block, or what the rank
 // passes leave one rank of it, cut weights and collectives included -- the
@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -522,7 +523,7 @@ inline std::shared_ptr<ov::Model> make_block_with_lm_head(const BlockConfig& con
 ///   * the operands are flattened with a fully relative `[0, -1]` and the
 ///     result is restored with `[0, 1, -1, ShapeOf(key)[-1]]`, so no head count
 ///     is written in the graph;
-///   * the head counts live in the op's rt_info instead, and the GPU plugin
+///   * the head counts live in the op's rt_info instead, and the device plugin
 ///     reads them from there.
 ///
 /// The cache parameters are left open in shape and precision, as the converted
@@ -536,7 +537,7 @@ inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& 
     // Tokens come first and the batch axis sits second, which is the layout a
     // converted model carries: continuous batching flattens every sequence of
     // a step into one token run. It also makes the `[0, -1]` flattening below
-    // produce a static head dimension, which is what the GPU plugin reads the
+    // produce a static head dimension, which is where a device plugin reads the
     // query head count from.
     auto data = std::make_shared<ov::op::v0::Parameter>(
         ov::element::f32,
@@ -703,6 +704,17 @@ inline ov::Tensor make_block_input(const BlockConfig& config, size_t tokens, int
 /// `tokens` positions for make_paged_attention_block(): [tokens, 1, hidden].
 inline ov::Tensor make_paged_block_input(const BlockConfig& config, size_t tokens, int32_t seed = 7) {
     return make_block_input(ov::Shape{tokens, 1, config.hidden}, seed);
+}
+
+/// The bytes of the model's constants, a floating-point element at `real_bytes` when given.
+inline size_t constant_bytes(const ov::Model& model, std::optional<size_t> real_bytes = std::nullopt) {
+    size_t bytes = 0;
+    for (const auto& node : model.get_ops()) {
+        if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node))
+            bytes += real_bytes && c->get_element_type().is_real() ? ov::shape_size(c->get_shape()) * *real_bytes
+                                                                   : c->get_byte_size();
+    }
+    return bytes;
 }
 
 }  // namespace ov::mp::tp::tests

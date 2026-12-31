@@ -187,6 +187,12 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
         if (pred.first->get_users().size() > 2) {
             return false;
         }
+        // The collectives read their input as a dense array, so it cannot become a padded view of the concat.
+        for (const auto& user : pred.first->get_users()) {
+            if (user->is_type<tp_allreduce>() || user->is_type<tp_gather>()) {
+                return false;
+            }
+        }
 
        // Check that input isn't optimized out concatenation along different axis.
         if (pred.first->is_type<concatenation>() && pred.first->can_be_optimized()) {

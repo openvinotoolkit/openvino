@@ -87,6 +87,7 @@ set(REFERENCE_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/ceiling.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/clamp.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/col2im.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/collective_all_reduce.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/concat.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/constant.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/convert.hpp

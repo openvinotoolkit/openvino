@@ -1,72 +1,42 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// The devices the MP functional tests put their ranks on. The tests check the MP
-// plugin; the rank devices only run the rank models, so their type is a parameter:
-// OV_MP_TEST_DEVICE, GPU by default.
+// The devices the MP functional tests put their ranks on: the mock rank devices
+// (../mock_device), which run on the host. The tests check the MP plugin; that the
+// mock meets the collective contract like a device plugin is checked by
+// mock_device_contract_test.cpp.
 
 #pragma once
 
 #include <cstdlib>
-#include <map>
+#include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
+#include "mock_device.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/mp/properties.hpp"
 
 namespace ov::mp::tp::tests {
 
-/// Type of the rank devices, e.g. "GPU".
+/// A Core in which the mock rank devices are registered.
+class TestCore : public ov::Core {
+public:
+    TestCore() {
+        ov::test::mp_mock::register_devices(*this);
+    }
+};
+
+/// Type of the rank devices.
 inline const std::string& rank_device_type() {
-    static const std::string type = [] {
-        const char* value = std::getenv("OV_MP_TEST_DEVICE");
-        return std::string(value != nullptr && *value != '\0' ? value : "GPU");
-    }();
+    static const std::string type = ov::test::mp_mock::device_type;
     return type;
 }
 
-/// "<type>.<id>" of every available device of the type, in the order the device plugin lists them.
-inline const std::vector<std::string>& rank_devices() {
-    static const std::vector<std::string> devices = [] {
-        std::vector<std::string> names;
-        try {
-            for (const auto& id : ov::Core{}.get_property(rank_device_type(), ov::available_devices))
-                names.push_back(rank_device_type() + "." + id);
-        } catch (const std::exception&) {
-        }
-        return names;
-    }();
-    return devices;
-}
-
-inline const std::string& rank_device(size_t rank) {
-    return rank_devices().at(rank);
-}
-
-/// Why `count` ranks cannot run here; empty if they can.
-inline std::string missing_rank_devices(size_t count) {
-    if (rank_devices().size() < count)
-        return "need " + std::to_string(count) + " " + rank_device_type() + " devices, found " +
-               std::to_string(rank_devices().size());
-    // The device plugin may have no collectives at all, e.g. GPU on the OpenCL runtime.
-    static std::map<size_t, std::string> unserved;
-    const auto [it, inserted] = unserved.try_emplace(count);
-    if (inserted) {
-        const std::vector<std::string> group(rank_devices().begin(), rank_devices().begin() + count);
-        try {
-            it->second = ov::Core{}
-                             .get_property(rank_device_type(),
-                                           ov::mp::internal::communication_support.name(),
-                                           {{ov::mp::internal::device_group.name(), group}})
-                             .as<std::string>();
-        } catch (const std::exception& e) {
-            it->second = e.what();
-        }
-    }
-    return it->second;
+/// "<type>.<rank>": the devices of the ranks, in rank order.
+inline std::string rank_device(size_t rank) {
+    return rank_device_type() + "." + std::to_string(rank);
 }
 
 /// The MP device name for `world_size` ranks on the first rank devices.
@@ -81,5 +51,40 @@ inline std::string mp_device(size_t world_size) {
 inline std::pair<std::string, ov::Any> tensor_parallel() {
     return ov::mp::parallelism(ov::mp::Parallelism::TENSOR);
 }
+
+/// Sets an environment variable for the lifetime of the object, then restores what it was.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : m_name(name) {
+        if (const char* previous = std::getenv(name))
+            m_previous = previous;
+        set(value.c_str());
+    }
+    ~ScopedEnv() {
+        if (m_previous) {
+            set(m_previous->c_str());
+        } else {
+#ifdef _WIN32
+            _putenv_s(m_name, "");
+#else
+            unsetenv(m_name);
+#endif
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    void set(const char* value) const {
+#ifdef _WIN32
+        _putenv_s(m_name, value);
+#else
+        setenv(m_name, value, 1);
+#endif
+    }
+
+    const char* m_name;
+    std::optional<std::string> m_previous;
+};
 
 }  // namespace ov::mp::tp::tests

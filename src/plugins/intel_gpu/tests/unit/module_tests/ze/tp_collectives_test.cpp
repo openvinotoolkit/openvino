@@ -1,21 +1,15 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Tests for the TP collectives: cldnn::ze::mp::GroupState and the recorders of
-// the tp_allreduce and tp_gather impls (impls/ocl_v2/tp/).
+// Tests for the TP collectives: cldnn::ze::mp::GroupState, the recorders of
+// the tp_allreduce and tp_gather impls (impls/ocl_v2/tp/) and the two
+// primitives in a cldnn graph.
 //
-// Goal: validate the L0 device-side AllReduce in isolation -- without the
-// graph rewriter, the GPU graph, or the MP plugin's
-// rendezvous of compile_model().  Catches problems with:
-//   * cross-device USM visibility in a shared multi-device L0 context
-//   * native-binary load into a different L0 context on the same device
-//   * event signal/wait across devices
-//   * rendezvous protocol reset between iterations
-//   * plan rebuild on (ptr, n, dtype) change
-//   * teardown order / leaks
-//
-// These need two discrete Intel GPUs under one L0 driver; without them the
-// whole suite skips.
+// The recorders run without the MP plugin, on 2 to 4 discrete Intel GPUs under
+// one L0 driver: results and rounding, staging and chunking, the ring and
+// halving schedules, splicing into the queue, and timeouts, aborts and the
+// watchdog. A case that needs more GPUs than there are skips; TPPrimitivesTest
+// needs one GPU.
 
 #ifdef OV_GPU_WITH_ZE_RT
 
@@ -33,12 +27,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <ostream>
 #include <random>
 #include <regex>
 #include <set>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -48,12 +45,14 @@
 #include "impls/ocl_v2/utils/kernels_db.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 #include "intel_gpu/primitives/tp_gather.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "primitive_inst.h"
 #include "test_utils.h"
 #include "ze/ze_device.hpp"
 
@@ -493,14 +492,16 @@ void run_collective(Collectives& coord,
                     ov::element::Type dtype,
                     const std::vector<ze_command_list_handle_t>& queues = {}) {
     const auto ranks = static_cast<uint32_t>(ins.size());
+    // Built before the threads: a build under the kernel cache's lock would delay the later ranks' arrival.
+    std::vector<ze_kernel_handle_t> kernels;
+    for (uint32_t r = 0; r < ranks; ++r)
+        kernels.push_back(reduce_kernel(coord, r, dtype));
     std::vector<std::thread> threads;
     threads.reserve(ranks);
     for (uint32_t r = 0; r < ranks; ++r) {
         threads.emplace_back([&, r] {
             auto* queue = queues.empty() ? nullptr : queues[r];
-            EXPECT_NO_THROW(coord.allreduce(collective, r, ins[r], outs[r], n, dtype,
-                                            reduce_kernel(coord, r, dtype), queue))
-                << "rank " << r;
+            EXPECT_NO_THROW(coord.allreduce(collective, r, ins[r], outs[r], n, dtype, kernels[r], queue)) << "rank " << r;
         });
     }
     for (auto& t : threads)
@@ -738,68 +739,6 @@ TEST_F(TPCollectivesTest, GatherToRootPlacesEveryRankSlice) {
                          << " elements";
 }
 
-TEST_F(TPCollectivesTest, AllReduceF16) {
-    Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1);
-    CollectiveBuffers buffers(shared, 2, elements * sizeof(ov::float16));
-    expect_allreduce_sum<ov::float16>(*coord, buffers, 0, elements, ov::element::f16, f16_tolerance);
-}
-
-TEST_F(TPCollectivesTest, AllReduceF32) {
-    Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1);
-
-    const size_t bytes = elements * sizeof(float);
-    CollectiveBuffers buffers(shared, 2, bytes);
-    auto& rs = buffers.rs;
-
-    std::vector<float> h0(elements, 1.5f), h1(elements, 2.25f);
-    rs[0].copy_from_host(buffers.ins[0], h0.data(), bytes);
-    rs[1].copy_from_host(buffers.ins[1], h1.data(), bytes);
-
-    run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f32);
-
-    std::vector<float> r0(elements), r1(elements);
-    rs[0].copy_to_host(r0.data(), buffers.outs[0], bytes);
-    rs[1].copy_to_host(r1.data(), buffers.outs[1], bytes);
-
-    EXPECT_EQ(count_mismatches(r0, 3.75f, f32_tolerance), 0u) << "rank 0";
-    EXPECT_EQ(count_mismatches(r1, 3.75f, f32_tolerance), 0u) << "rank 1";
-}
-
-// Pointers stay stable across iterations, so the plan is built once and reused.
-// A stale plan or a rendezvous that does not reset would surface as the
-// previous iteration's values.
-//   iteration k:  rank0 = k+1, rank1 = k+2  ->  expected = 2k+3
-TEST_F(TPCollectivesTest, ReusesPlanAcrossIterations) {
-    Watchdog watchdog(60);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1);
-
-    const size_t bytes = elements * sizeof(ov::float16);
-    CollectiveBuffers buffers(shared, 2, bytes);
-    auto& rs = buffers.rs;
-
-    std::vector<ov::float16> h0(elements), h1(elements), r0(elements), r1(elements);
-    for (int k = 0; k < 5; ++k) {
-        std::fill(h0.begin(), h0.end(), ov::float16(static_cast<float>(k + 1)));
-        std::fill(h1.begin(), h1.end(), ov::float16(static_cast<float>(k + 2)));
-        rs[0].copy_from_host(buffers.ins[0], h0.data(), bytes);
-        rs[1].copy_from_host(buffers.ins[1], h1.data(), bytes);
-
-        run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f16);
-
-        rs[0].copy_to_host(r0.data(), buffers.outs[0], bytes);
-        rs[1].copy_to_host(r1.data(), buffers.outs[1], bytes);
-
-        const float expected = static_cast<float>(2 * k + 3);
-        EXPECT_EQ(count_mismatches(r0, expected, f16_tolerance), 0u) << "iteration " << k << " rank 0";
-        EXPECT_EQ(count_mismatches(r1, expected, f16_tolerance), 0u) << "iteration " << k << " rank 1";
-    }
-}
-
 // The staging grows to the largest payload seen and never shrinks, so the
 // trailing smaller size must not trigger a fourth reallocation.
 TEST_F(TPCollectivesTest, GrowsStagingOnSizeChange) {
@@ -906,8 +845,7 @@ TEST_F(TPCollectivesTest, SupportsInPlaceAllReduce) {
     EXPECT_EQ(count_mismatches(r1, 3.0f, f16_tolerance), 0u) << "rank 1";
 }
 
-// Every other case runs two ranks.  The reduction tree and the rendezvous both
-// depend on the world size, so exercise wider worlds as well.
+// The reduction tree and the rendezvous both depend on the world size.
 TEST_P(TPCollectivesWorldTest, AllReduceRepeatsOnOneSlot) {
     Watchdog watchdog(120);
     const uint32_t ranks = GetParam();
@@ -945,79 +883,105 @@ TEST_P(TPCollectivesWorldTest, AllReduceRepeatsOnOneSlot) {
     }
 }
 
-// A collective only completes if every rank shows up.  These two cases cover
+// A collective only completes if every rank shows up.  These cases cover
 // what happens when that does not hold: the group must fail loudly instead of
 // parking the calling threads forever.
 
-TEST_F(TPCollectivesTest, MissingRankTimesOut) {
+/// The failure cases: a pair and four ranks, since nothing of the failure handling depends on a power of two.
+class TPCollectivesFailureTest : public TPCollectivesWorldTest {};
+
+INSTANTIATE_TEST_SUITE_P(TP, TPCollectivesFailureTest, ::testing::Values(2u, 4u), [](const ::testing::TestParamInfo<uint32_t>& info) {
+    return "world" + std::to_string(info.param);
+});
+
+TEST_P(TPCollectivesFailureTest, MissingRankTimesOut) {
     Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{300});
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{300});
 
-    // Only rank 0 calls, so the enter barrier can never be satisfied.  The
+    // The last rank never calls, so the enter barrier can never be satisfied.  The
     // buffers are real but never read: execution is not reached.
-    CollectiveBuffers rank0(shared, 1, elements * sizeof(float));
-    void* in = rank0.ins[0];
-    void* out = rank0.outs[0];
-    auto kernel = reduce_kernel(*coord, 0, ov::element::f32);
+    CollectiveBuffers buffers(shared, ranks, elements * sizeof(float));
+    std::vector<ze_kernel_handle_t> kernels;
+    for (uint32_t r = 0; r < ranks; ++r)
+        kernels.push_back(reduce_kernel(*coord, r, ov::element::f32));
 
-    EXPECT_THROW(coord->allreduce(0, 0, in, out, elements, ov::element::f32, kernel), ov::Exception);
+    std::vector<std::thread> threads;
+    for (uint32_t r = 0; r + 1 < ranks; ++r) {
+        threads.emplace_back([&, r] {
+            EXPECT_THROW(coord->allreduce(0, r, buffers.ins[r], buffers.outs[r], elements, ov::element::f32, kernels[r]), ov::Exception) << "rank " << r;
+        });
+    }
+    for (auto& t : threads)
+        t.join();
     EXPECT_TRUE(coord->is_aborted());
 
     // The device queues are left in an unknown state, so the group stays
     // failed and rejects further work immediately rather than after a timeout.
     const auto before = std::chrono::steady_clock::now();
-    EXPECT_THROW(coord->allreduce(0, 0, in, out, elements, ov::element::f32, kernel), ov::Exception);
+    EXPECT_THROW(coord->allreduce(0, 0, buffers.ins[0], buffers.outs[0], elements, ov::element::f32, kernels[0]), ov::Exception);
     EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::milliseconds{300});
 }
 
-TEST_F(TPCollectivesTest, AbortReleasesWaitingRank) {
+TEST_P(TPCollectivesFailureTest, AbortReleasesWaitingRank) {
     Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    // No timeout: the only thing that can release the waiter is the abort.
-    auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{0});
-    // A valid call: invalid arguments fail before the rendezvous.
-    CollectiveBuffers buffers(shared, 2, elements * sizeof(float));
-    auto kernel = reduce_kernel(*coord, 1, ov::element::f32);
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
+    // No timeout: the only thing that can release the waiters is the abort.
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{0});
+    // Valid calls: invalid arguments fail before the rendezvous.
+    CollectiveBuffers buffers(shared, ranks, elements * sizeof(float));
+    std::vector<ze_kernel_handle_t> kernels;
+    for (uint32_t r = 0; r < ranks; ++r)
+        kernels.push_back(reduce_kernel(*coord, r, ov::element::f32));
 
-    std::atomic<bool> returned{false};
-    std::string error;
-    std::thread waiter([&] {
-        try {
-            coord->allreduce(0, 1, buffers.ins[1], buffers.outs[1], elements, ov::element::f32, kernel);
-        } catch (const ov::Exception& e) {
-            error = e.what();
-        }
-        returned = true;
-    });
+    std::atomic<uint32_t> returned{0};
+    std::vector<std::string> errors(ranks);
+    std::vector<std::thread> waiters;
+    for (uint32_t r = 1; r < ranks; ++r) {
+        waiters.emplace_back([&, r] {
+            try {
+                coord->allreduce(0, r, buffers.ins[r], buffers.outs[r], elements, ov::element::f32, kernels[r]);
+            } catch (const ov::Exception& e) {
+                errors[r] = e.what();
+            }
+            ++returned;
+        });
+    }
 
-    // Rank 0 never calls, so the waiter parks at the call rendezvous.
+    // Rank 0 never calls, so the waiters park at the call rendezvous.
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
-    EXPECT_FALSE(returned) << "the waiter left before the abort: " << error;
+    EXPECT_EQ(returned.load(), 0u) << "a waiter left before the abort";
     coord->abort_all("test-initiated abort");
 
-    waiter.join();
-    EXPECT_NE(error.find("test-initiated abort"), std::string::npos) << error;
+    for (auto& t : waiters)
+        t.join();
+    for (uint32_t r = 1; r < ranks; ++r)
+        EXPECT_NE(errors[r].find("test-initiated abort"), std::string::npos) << "rank " << r << ": " << errors[r];
     EXPECT_TRUE(coord->is_aborted());
 }
 
 // Ranks that reach different collectives at the same call must fail it rather
 // than reduce unrelated tensors together.
-TEST_F(TPCollectivesTest, RanksAtDifferentCollectivesFailTheCall) {
+TEST_P(TPCollectivesFailureTest, RanksAtDifferentCollectivesFailTheCall) {
     Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 2);
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
+    auto coord = std::make_shared<Collectives>(shared, ranks, 2);
 
-    CollectiveBuffers buffers(shared, 2, elements * sizeof(ov::float16));
+    CollectiveBuffers buffers(shared, ranks, elements * sizeof(ov::float16));
+    std::vector<ze_kernel_handle_t> kernels;
+    for (uint32_t r = 0; r < ranks; ++r)
+        kernels.push_back(reduce_kernel(*coord, r, ov::element::f16));
 
-    // Same size and type, so only the collective's id tells the calls apart.
-    std::vector<std::string> errors(2);
+    // Same size and type, so only the collective's id tells the calls apart; rank 0 alone is at the other one.
+    std::vector<std::string> errors(ranks);
     std::vector<std::thread> threads;
-    for (uint32_t r = 0; r < 2; ++r) {
+    for (uint32_t r = 0; r < ranks; ++r) {
         threads.emplace_back([&, r] {
             try {
-                coord->allreduce(/*collective=*/r, r, buffers.ins[r], buffers.outs[r], elements, ov::element::f16,
-                                 reduce_kernel(*coord, r, ov::element::f16));
+                coord->allreduce(/*collective=*/r == 0 ? 1 : 0, r, buffers.ins[r], buffers.outs[r], elements, ov::element::f16, kernels[r]);
             } catch (const ov::Exception& e) {
                 errors[r] = e.what();
             }
@@ -1027,7 +991,7 @@ TEST_F(TPCollectivesTest, RanksAtDifferentCollectivesFailTheCall) {
         t.join();
 
     EXPECT_TRUE(coord->is_aborted());
-    for (uint32_t r = 0; r < 2; ++r)
+    for (uint32_t r = 0; r < ranks; ++r)
         EXPECT_NE(errors[r].find("ranks disagree on call"), std::string::npos) << "rank " << r << ": " << errors[r];
 }
 
@@ -1038,35 +1002,136 @@ TEST_F(TPCollectivesTest, RanksAtDifferentCollectivesFailTheCall) {
 // a group that has died -- a 32k prefill hands over every collective of a pass
 // before a single one is accounted for.
 
-TEST_F(TPCollectivesTest, WatchdogLeavesAGroupWithNothingOutstandingAlone) {
+TEST_P(TPCollectivesFailureTest, WatchdogLeavesAGroupWithNothingOutstandingAlone) {
     Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{200});
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{200});
 
     // Collectives handed over and none of them reported back, for several
     // times the deadline.  Nothing was actually spliced, so nothing is
     // outstanding on any device and the group is idle, not stuck.
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds{800};
     while (std::chrono::steady_clock::now() < until) {
-        coord->note_collective_started(0);
-        coord->note_collective_started(1);
+        for (uint32_t r = 0; r < ranks; ++r)
+            coord->note_collective_started(r);
         std::this_thread::sleep_for(std::chrono::milliseconds{30});
     }
     EXPECT_FALSE(coord->is_aborted());
 }
 
-TEST_F(TPCollectivesTest, WatchdogLeavesARunningGroupAlone) {
-    Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{200});
+/// How the ranks exchange their data: the AllReduce as a pair, on the ring or by halving, or the Gather.
+struct Exchange {
+    std::string name;
+    uint32_t world;
+    bool gather;
+    bool enable_halving;
+};
 
-    CollectiveBuffers buffers(shared, 2, elements * sizeof(ov::float16));
+void PrintTo(const Exchange& exchange, std::ostream* os) {
+    *os << exchange.name;
+}
+
+/// The cases where what a peer waits for on its device depends on the exchange.
+class TPCollectivesExchangeTest : public TPCollectivesTest, public ::testing::WithParamInterface<Exchange> {
+protected:
+    static constexpr size_t gather_rows = 4;
+    static constexpr size_t gather_slice = 1024;
+    // Under the default halving ceiling, so four ranks take halving unless it is disabled.
+    static constexpr size_t exchange_elements = gather_rows * gather_slice;
+
+    void SetUp() override {
+        TPCollectivesTest::SetUp();
+        if (!IsSkipped() && available_gpus < GetParam().world)
+            GTEST_SKIP() << "needs " << GetParam().world << " GPUs, found " << available_gpus;
+    }
+
+    std::shared_ptr<Collectives> make_collectives(const MPL0SharedContextPtr& shared, size_t calls, std::chrono::milliseconds timeout) const {
+        CollectiveOptions options;
+        options.enable_halving = GetParam().enable_halving;
+        auto coord = std::make_shared<Collectives>(shared, GetParam().world, calls, timeout, options);
+        // Built now, so that no rank builds its kernel within the short timeouts of these cases.
+        for (uint32_t r = 0; r < GetParam().world && !GetParam().gather; ++r)
+            reduce_kernel(*coord, r, ov::element::f16);
+        return coord;
+    }
+
+    /// One rank's input, and room for every rank's slice on the root.
+    CollectiveBuffers make_buffers(const MPL0SharedContextPtr& shared) const {
+        const size_t bytes = exchange_elements * sizeof(ov::float16);
+        return CollectiveBuffers(shared, GetParam().world, bytes, bytes * GetParam().world);
+    }
+
+    void run(Collectives& coord, size_t collective, CollectiveBuffers& buffers, const std::vector<ze_command_list_handle_t>& queues = {}) const {
+        if (GetParam().gather)
+            run_gather(coord, collective, buffers.ins, buffers.outs, gather_rows, gather_slice, ov::element::f16, queues);
+        else
+            run_collective(coord, collective, buffers.ins, buffers.outs, exchange_elements, ov::element::f16, queues);
+    }
+
+    /// Rank `rank`'s part of collective 0 alone.
+    void call(Collectives& coord, uint32_t rank, CollectiveBuffers& buffers) const {
+        if (GetParam().gather)
+            coord.gather_to_root(0, rank, buffers.ins[rank], buffers.outs[rank], gather_rows, gather_slice, ov::element::f16);
+        else
+            coord.allreduce(0, rank, buffers.ins[rank], buffers.outs[rank], exchange_elements, ov::element::f16, reduce_kernel(coord, rank, ov::element::f16));
+    }
+
+    /// One call with rank r giving r + 1: the sum on every rank, or every rank's band on the root.
+    void expect_call(Collectives& coord, CollectiveBuffers& buffers, bool spliced) const {
+        const uint32_t ranks = GetParam().world;
+        const size_t bytes = exchange_elements * sizeof(ov::float16);
+        std::vector<ze_command_list_handle_t> queues;
+        for (uint32_t r = 0; r < ranks; ++r) {
+            std::vector<ov::float16> host(exchange_elements, ov::float16(static_cast<float>(r + 1)));
+            buffers.rs[r].copy_from_host(buffers.ins[r], host.data(), bytes);
+            if (spliced)
+                queues.push_back(buffers.rs[r].model_queue());
+        }
+        run(coord, 0, buffers, queues);
+        for (uint32_t r = 0; r < ranks; ++r)
+            buffers.rs[r].wait_for_model_queue();
+
+        if (GetParam().gather) {
+            std::vector<ov::float16> root(exchange_elements * ranks);
+            buffers.rs[0].copy_to_host(root.data(), buffers.outs[0], root.size() * sizeof(ov::float16));
+            size_t wrong = 0;
+            for (size_t i = 0; i < root.size(); ++i)
+                wrong += static_cast<float>(root[i]) != static_cast<float>(i % (gather_slice * ranks) / gather_slice + 1);
+            EXPECT_EQ(wrong, 0u) << "on the root";
+            return;
+        }
+        const auto expected = static_cast<float>(ranks * (ranks + 1) / 2);
+        for (uint32_t r = 0; r < ranks; ++r) {
+            std::vector<ov::float16> host(exchange_elements);
+            buffers.rs[r].copy_to_host(host.data(), buffers.outs[r], bytes);
+            EXPECT_EQ(count_mismatches(host, expected, f16_tolerance), 0u) << "rank " << r;
+        }
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(TP,
+                         TPCollectivesExchangeTest,
+                         ::testing::Values(Exchange{"world2_pair", 2, false, true},
+                                           Exchange{"world4_halving", 4, false, true},
+                                           Exchange{"world4_ring", 4, false, false},
+                                           Exchange{"world2_gather", 2, true, true},
+                                           Exchange{"world4_gather", 4, true, true}),
+                         [](const ::testing::TestParamInfo<Exchange>& info) {
+                             return info.param.name;
+                         });
+
+TEST_P(TPCollectivesExchangeTest, WatchdogLeavesARunningGroupAlone) {
+    Watchdog watchdog(30);
+    auto shared = make_shared_ctx(GetParam().world);
+    auto coord = make_collectives(shared, 1, std::chrono::milliseconds{200});
+    auto buffers = make_buffers(shared);
 
     // Real collectives, run for several times the deadline.  The watchdog
     // polls the devices while this happens and must find them progressing.
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds{800};
     while (std::chrono::steady_clock::now() < until) {
-        run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f16);
+        run(*coord, 0, buffers);
     }
     EXPECT_FALSE(coord->is_aborted());
 }
@@ -1074,51 +1139,83 @@ TEST_F(TPCollectivesTest, WatchdogLeavesARunningGroupAlone) {
 // ---------------------------------------------------------------------------
 // Payload shapes.
 //
-// Every case above reduces 64K elements, which is a whole number of the
-// 128-element alignment unit the schedules split by.  The branches that handle
-// what is left over -- a chunk that comes out empty, a range shorter than one
-// unit -- are never reached by that size, and they are exactly the ones a
-// misplaced offset hides in.
+// Every case above reduces a whole number of the 128-element alignment unit
+// the schedules split by.  The branches that handle what is left over -- a
+// chunk that comes out empty, a range shorter than one unit -- are never
+// reached by such sizes, and they are exactly the ones a misplaced offset
+// hides in.
 // ---------------------------------------------------------------------------
 
 // A payload shorter than the alignment unit leaves every chunk but the first
 // empty, and one shorter than the world size leaves whole ranks with nothing to
 // send.  Both have to signal their step anyway or a peer waits forever.
-TEST_F(TPCollectivesTest, AllReduceHandlesPayloadsBelowTheAlignmentUnit) {
+class TPCollectivesPayloadTest : public TPCollectivesTest, public ::testing::WithParamInterface<size_t> {};
+
+TEST_P(TPCollectivesPayloadTest, AllReduceHandlesPayloadsBelowTheAlignmentUnit) {
     Watchdog watchdog(120);
     const uint32_t ranks = std::min(available_gpus, 4u);
+    const size_t n = GetParam();
     auto shared = make_shared_ctx(ranks);
-
-    for (size_t n : {size_t{1}, size_t{2}, size_t{63}, size_t{127}, size_t{128}, size_t{129}}) {
-        SCOPED_TRACE("n=" + std::to_string(n));
-        auto coord = std::make_shared<Collectives>(shared, ranks, 1);
-        CollectiveBuffers buffers(shared, ranks, n * sizeof(ov::float16));
-        expect_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
-        EXPECT_FALSE(coord->is_aborted());
-    }
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1);
+    CollectiveBuffers buffers(shared, ranks, n * sizeof(ov::float16));
+    expect_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+    EXPECT_FALSE(coord->is_aborted());
 }
+
+INSTANTIATE_TEST_SUITE_P(TP,
+                         TPCollectivesPayloadTest,
+                         ::testing::Values(size_t{1}, size_t{2}, size_t{63}, size_t{127}, size_t{128}, size_t{129}),
+                         [](const ::testing::TestParamInfo<size_t>& info) {
+                             return "n" + std::to_string(info.param);
+                         });
+
+/// The number of ranks and whether halving is allowed.
+using WorldSchedule = std::tuple<uint32_t, bool>;
+
+/// The schedules the recorder picks: a pair on two ranks, the ring on three, the ring or halving on four.
+const std::vector<WorldSchedule> schedules{{2u, false}, {3u, false}, {4u, false}, {4u, true}};
+
+std::string schedule_name(uint32_t world, bool halving) {
+    return "world" + std::to_string(world) + (halving ? "_halving" : world == 2 ? "_pair" : "_ring");
+}
+
+/// The number of ranks, whether halving is allowed and the payload in elements.
+using WorldPayload = std::tuple<uint32_t, bool, size_t>;
+
+std::vector<WorldPayload> schedules_and_payloads() {
+    std::vector<WorldPayload> cases;
+    for (const auto& [world, halving] : schedules) {
+        for (const size_t n : {size_t{1021}, size_t{4099}})
+            cases.emplace_back(world, halving, n);
+    }
+    return cases;
+}
+
+class TPCollectivesWorldPayloadTest : public TPCollectivesTest, public ::testing::WithParamInterface<WorldPayload> {};
 
 // Sizes chosen so that neither the world size nor the alignment divides them:
 // the last populated chunk is clipped to the payload and the tail must not run
 // past it.
-TEST_P(TPCollectivesWorldTest, AllReduceHandlesPayloadsThatDoNotDivide) {
+TEST_P(TPCollectivesWorldPayloadTest, AllReduceHandlesPayloadsThatDoNotDivide) {
     Watchdog watchdog(120);
-    const uint32_t ranks = GetParam();
+    const auto [ranks, halving, n] = GetParam();
+    if (available_gpus < ranks)
+        GTEST_SKIP() << "needs " << ranks << " GPUs, found " << available_gpus;
     auto shared = make_shared_ctx(ranks);
-
-    for (bool halving : {true, false}) {
-        SCOPED_TRACE(halving ? "halving allowed" : "ring only");
-        for (size_t n : {size_t{1021}, size_t{4099}}) {
-            SCOPED_TRACE("n=" + std::to_string(n));
-            CollectiveOptions config;
-            config.enable_halving = halving;
-            auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
-            CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
-            expect_allreduce_sum<float>(*coord, buffers, 0, n, ov::element::f32, f32_tolerance);
-            EXPECT_FALSE(coord->is_aborted());
-        }
-    }
+    CollectiveOptions config;
+    config.enable_halving = halving;
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
+    CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
+    expect_allreduce_sum<float>(*coord, buffers, 0, n, ov::element::f32, f32_tolerance);
+    EXPECT_FALSE(coord->is_aborted());
 }
+
+INSTANTIATE_TEST_SUITE_P(TP,
+                         TPCollectivesWorldPayloadTest,
+                         ::testing::ValuesIn(schedules_and_payloads()),
+                         [](const ::testing::TestParamInfo<WorldPayload>& info) {
+                             return schedule_name(std::get<0>(info.param), std::get<1>(info.param)) + "_n" + std::to_string(std::get<2>(info.param));
+                         });
 
 // ---------------------------------------------------------------------------
 // Schedule selection.
@@ -1128,28 +1225,27 @@ TEST_P(TPCollectivesWorldTest, AllReduceHandlesPayloadsThatDoNotDivide) {
 // numbers, and the existing cases only ever take one of them for a given world.
 // ---------------------------------------------------------------------------
 
-TEST_F(TPCollectivesTest, RingAndHalvingAgree) {
+// The parameter allows halving or leaves the ring only.
+class TPCollectivesScheduleTest : public TPCollectivesTest, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(TPCollectivesScheduleTest, RingAndHalvingAgree) {
     Watchdog watchdog(120);
     if (available_gpus < 4)
         GTEST_SKIP() << no_halving;
 
     auto shared = make_shared_ctx(4);
     constexpr size_t n = 8 * 1024;
-
-    for (bool halving : {true, false}) {
-        SCOPED_TRACE(halving ? "halving" : "ring");
-        CollectiveOptions config;
-        config.enable_halving = halving;
-        auto coord = std::make_shared<Collectives>(shared,
-                                                           4,
-                                                           1,
-                                                           std::chrono::milliseconds{5000},
-                                                           config);
-        CollectiveBuffers buffers(shared, 4, n * sizeof(float));
-        expect_allreduce_sum<float>(*coord, buffers, 0, n, ov::element::f32, f32_tolerance);
-        EXPECT_FALSE(coord->is_aborted());
-    }
+    CollectiveOptions config;
+    config.enable_halving = GetParam();
+    auto coord = std::make_shared<Collectives>(shared, 4, 1, std::chrono::milliseconds{5000}, config);
+    CollectiveBuffers buffers(shared, 4, n * sizeof(float));
+    expect_allreduce_sum<float>(*coord, buffers, 0, n, ov::element::f32, f32_tolerance);
+    EXPECT_FALSE(coord->is_aborted());
 }
+
+INSTANTIATE_TEST_SUITE_P(TP, TPCollectivesScheduleTest, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+    return info.param ? "halving" : "ring";
+});
 
 // The ceiling is a per-collective decision, so one recorder can record
 // halving for a small payload and the ring for a large one.  Lowering the
@@ -1326,24 +1422,28 @@ void expect_ranks_agree(Collectives& coord, CollectiveBuffers& buffers, size_t n
     }
 }
 
-TEST_P(TPCollectivesWorldTest, RanksAgreeBitwise) {
-    Watchdog watchdog(180);
-    const uint32_t ranks = GetParam();
-    auto shared = make_shared_ctx(ranks);
+class TPCollectivesWorldScheduleTest : public TPCollectivesTest, public ::testing::WithParamInterface<WorldSchedule> {};
 
-    for (bool halving : {true, false}) {
-        SCOPED_TRACE(halving ? "halving allowed" : "ring only");
-        CollectiveOptions config;
-        config.enable_halving = halving;
-        auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
-        constexpr size_t n = 8 * 1024 + 5;
-        CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
-        expect_ranks_agree<ov::float16>(*coord, buffers, n, ov::element::f16);
-        expect_ranks_agree<ov::bfloat16>(*coord, buffers, n, ov::element::bf16);
-        expect_ranks_agree<float>(*coord, buffers, n, ov::element::f32);
-        EXPECT_FALSE(coord->is_aborted());
-    }
+TEST_P(TPCollectivesWorldScheduleTest, RanksAgreeBitwise) {
+    Watchdog watchdog(180);
+    const auto [ranks, halving] = GetParam();
+    if (available_gpus < ranks)
+        GTEST_SKIP() << "needs " << ranks << " GPUs, found " << available_gpus;
+    auto shared = make_shared_ctx(ranks);
+    CollectiveOptions config;
+    config.enable_halving = halving;
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
+    constexpr size_t n = 8 * 1024 + 5;
+    CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
+    expect_ranks_agree<ov::float16>(*coord, buffers, n, ov::element::f16);
+    expect_ranks_agree<ov::bfloat16>(*coord, buffers, n, ov::element::bf16);
+    expect_ranks_agree<float>(*coord, buffers, n, ov::element::f32);
+    EXPECT_FALSE(coord->is_aborted());
 }
+
+INSTANTIATE_TEST_SUITE_P(TP, TPCollectivesWorldScheduleTest, ::testing::ValuesIn(schedules), [](const ::testing::TestParamInfo<WorldSchedule>& info) {
+    return schedule_name(std::get<0>(info.param), std::get<1>(info.param));
+});
 
 // ---------------------------------------------------------------------------
 // Stale recordings.
@@ -1789,17 +1889,15 @@ TEST_F(TPCollectivesTest, RejectsAFixedStagingTooSmallForAChunk) {
 
 // A group that fails while work is still outstanding on the devices must still
 // surface as an exception on every later call rather than as a hang.
-TEST_F(TPCollectivesTest, AbortAfterSplicingFailsSubsequentCalls) {
+TEST_P(TPCollectivesExchangeTest, AbortAfterSplicingFailsSubsequentCalls) {
     Watchdog watchdog(60);
-    const uint32_t ranks = 2;
-    auto shared = make_shared_ctx(ranks);
-    auto coord = std::make_shared<Collectives>(shared, ranks, 1);
+    auto shared = make_shared_ctx(GetParam().world);
+    auto coord = make_collectives(shared, 1, std::chrono::milliseconds{5000});
     if (!coord->run_spliced())
         GTEST_SKIP() << no_splicing;
 
-    constexpr size_t n = 4096;
-    CollectiveBuffers buffers(shared, ranks, n * sizeof(ov::float16));
-    expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+    auto buffers = make_buffers(shared);
+    expect_call(*coord, buffers, true);
 
     coord->abort_all("test-initiated abort after a splice");
     EXPECT_TRUE(coord->is_aborted());
@@ -1807,93 +1905,98 @@ TEST_F(TPCollectivesTest, AbortAfterSplicingFailsSubsequentCalls) {
     // Immediately, not after the timeout: the group is single-use once
     // it has failed.
     const auto before = std::chrono::steady_clock::now();
-    EXPECT_THROW(coord->allreduce(0, 0, buffers.ins[0], buffers.outs[0], n, ov::element::f16,
-                                  reduce_kernel(*coord, 0, ov::element::f16)),
-                 ov::Exception);
+    EXPECT_THROW(call(*coord, 0, buffers), ov::Exception);
     EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds{1});
 }
 
-// A rank whose device never reaches its part of a collective leaves the peer's
-// device waiting with no deadline of its own. The watchdog has to turn that
-// into an aborted group and release the waiting queue, so the hosts get an
-// error instead of a hang.
-TEST_F(TPCollectivesTest, WatchdogReleasesAPeerThatNeverSignals) {
+// A rank whose device never reaches its part of a collective leaves the peers'
+// devices waiting with no deadline of their own. The watchdog has to turn that
+// into an aborted group and release the waiting queues, so the hosts get an
+// error instead of a hang. Rank 0 stalls: every peer of the Gather waits for the root.
+TEST_P(TPCollectivesExchangeTest, WatchdogReleasesAPeerThatNeverSignals) {
     Watchdog watchdog(60);
-    auto shared = make_shared_ctx(2);
+    const uint32_t ranks = GetParam().world;
+    auto shared = make_shared_ctx(ranks);
     constexpr auto timeout = std::chrono::milliseconds{300};
-    auto coord = std::make_shared<Collectives>(shared, 2, 1, timeout);
+    auto coord = make_collectives(shared, 1, timeout);
     if (!coord->run_spliced())
         GTEST_SKIP() << no_splicing;
 
-    constexpr size_t n = 4096;
-    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
-    std::vector<ze_command_list_handle_t> queues{buffers.rs[0].model_queue(), buffers.rs[1].model_queue()};
+    auto buffers = make_buffers(shared);
+    std::vector<ze_command_list_handle_t> queues;
+    for (uint32_t r = 0; r < ranks; ++r)
+        queues.push_back(buffers.rs[r].model_queue());
 
-    // Rank 1's queue stalls in front of the collective until the test lets it go.
+    // Rank 0's queue stalls in front of the collective until the test lets it go.
     ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
     ze_event_pool_handle_t pool = nullptr;
-    ze_device_handle_t dev1 = shared->devices[1];
-    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev1, &pool));
+    ze_device_handle_t dev0 = shared->devices[0];
+    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev0, &pool));
     ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
     ze_event_handle_t blocker = nullptr;
     ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventCreate(pool, &ed, &blocker));
-    EXPECT_ZE(ov::zeCommandListAppendWaitOnEvents(queues[1], 1, &blocker));
+    EXPECT_ZE(ov::zeCommandListAppendWaitOnEvents(queues[0], 1, &blocker));
 
-    run_collective(*coord, 0, buffers.ins, buffers.outs, n, ov::element::f16, queues);
+    run(*coord, 0, buffers, queues);
 
     const auto start = std::chrono::steady_clock::now();
     while (!coord->is_aborted() && std::chrono::steady_clock::now() - start < 10 * timeout)
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     EXPECT_TRUE(coord->is_aborted()) << "the watchdog did not notice a device that never progressed";
 
-    // Rank 0 was only waiting on its peer, which the abort released.
+    // The peers were only waiting on rank 0, directly or through each other, which the abort released.
+    for (uint32_t r = 1; r < ranks; ++r)
+        EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[r], 5'000'000'000ull)) << "rank " << r;
+
+    // Let rank 0 run through as well before anything is torn down.
+    EXPECT_ZE(ov::zeEventHostSignal(blocker));
     EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[0], 5'000'000'000ull));
 
-    // Let rank 1 run through as well before anything is torn down.
-    EXPECT_ZE(ov::zeEventHostSignal(blocker));
-    EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[1], 5'000'000'000ull));
-
-    EXPECT_THROW(coord->allreduce(0, 0, buffers.ins[0], buffers.outs[0], n, ov::element::f16,
-                                  reduce_kernel(*coord, 0, ov::element::f16)),
-                 ov::Exception);
+    EXPECT_THROW(call(*coord, 0, buffers), ov::Exception);
 
     coord.reset();
     ov::zeEventDestroy(blocker);
     ov::zeEventPoolDestroy(pool);
 }
 
-// An abort releases a peer's queue waiting for a part that never comes, also with no deadline.
-TEST_F(TPCollectivesTest, AbortReleasesAPeerWaitingOnTheDevice) {
+// An abort releases the peers' queues waiting for a part that never comes, also with no deadline.
+TEST_P(TPCollectivesExchangeTest, AbortReleasesAPeerWaitingOnTheDevice) {
     Watchdog watchdog(60);
+    const uint32_t ranks = GetParam().world;
     constexpr size_t calls = 3;  // the third reuses the events the first one resets
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, calls, std::chrono::milliseconds{0});
+    auto shared = make_shared_ctx(ranks);
+    auto coord = make_collectives(shared, calls, std::chrono::milliseconds{0});
     if (!coord->run_spliced())
         GTEST_SKIP() << no_splicing;
 
-    constexpr size_t n = 4096;
-    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
-    std::vector<ze_command_list_handle_t> queues{buffers.rs[0].model_queue(), buffers.rs[1].model_queue()};
+    auto buffers = make_buffers(shared);
+    std::vector<ze_command_list_handle_t> queues;
+    for (uint32_t r = 0; r < ranks; ++r)
+        queues.push_back(buffers.rs[r].model_queue());
 
-    // Rank 1's part never runs until the test lets it.
+    // Rank 0's part never runs until the test lets it.
     ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
     ze_event_pool_handle_t pool = nullptr;
-    ze_device_handle_t dev1 = shared->devices[1];
-    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev1, &pool));
+    ze_device_handle_t dev0 = shared->devices[0];
+    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev0, &pool));
     ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
     ze_event_handle_t blocker = nullptr;
     ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventCreate(pool, &ed, &blocker));
-    EXPECT_ZE(ov::zeCommandListAppendWaitOnEvents(queues[1], 1, &blocker));
+    EXPECT_ZE(ov::zeCommandListAppendWaitOnEvents(queues[0], 1, &blocker));
 
     for (size_t collective = 0; collective < calls; ++collective)
-        run_collective(*coord, collective, buffers.ins, buffers.outs, n, ov::element::f16, queues);
+        run(*coord, collective, buffers, queues);
 
-    coord->abort_all("test: rank 1 failed after the call rendezvous");
-    EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[0], 5'000'000'000ull));
+    // The peers do wait for rank 0, or there would be nothing for the abort to release.
+    for (uint32_t r = 1; r < ranks; ++r)
+        EXPECT_EQ(ov::zeCommandListHostSynchronize(queues[r], 200'000'000ull), ZE_RESULT_NOT_READY) << "rank " << r;
+    coord->abort_all("test: rank 0 failed after the call rendezvous");
+    for (uint32_t r = 1; r < ranks; ++r)
+        EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[r], 5'000'000'000ull)) << "rank " << r;
 
-    // Let rank 1 run through as well before anything is torn down.
+    // Let rank 0 run through as well before anything is torn down.
     EXPECT_ZE(ov::zeEventHostSignal(blocker));
-    EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[1], 5'000'000'000ull));
+    EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[0], 5'000'000'000ull));
 
     coord.reset();
     ov::zeEventDestroy(blocker);
@@ -1937,34 +2040,32 @@ TEST_F(TPCollectivesTest, AbortEndsASpliceWaitWithoutFinishingTheSplice) {
 
 // A host timeout does not stop the device: a synchronous collective that timed out may still be queued. Its
 // recording must not destroy its lists under the queue, and the group keeps the events and staging they use.
-TEST_F(TPCollectivesTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueStillRuns) {
+TEST_P(TPCollectivesFailureTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueStillRuns) {
     Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto group = std::make_shared<GroupState>(shared, 2, 1, std::chrono::milliseconds{300});
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
+    auto group = std::make_shared<GroupState>(shared, ranks, 1, std::chrono::milliseconds{300});
 
     constexpr size_t n = 1024;
-    CollectiveBuffers buffers(shared, 2, n * sizeof(float));
+    CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
     ze_event_pool_handle_t pool = nullptr;
     ze_event_handle_t blocker = nullptr;
     ze_command_list_handle_t stall = nullptr;
-    std::vector<std::string> errors(2);
+    std::vector<std::string> errors(ranks);
     {
-        const Channel channels[2] = {Channel(group, 0), Channel(group, 1)};
-        TPAllReduceRecorder recorders[2];
+        std::vector<std::unique_ptr<Channel>> channels;
+        for (uint32_t r = 0; r < ranks; ++r)
+            channels.push_back(std::make_unique<Channel>(group, r));
+        std::vector<TPAllReduceRecorder> recorders(ranks);
+        std::vector<ze_kernel_handle_t> kernels;
+        for (uint32_t r = 0; r < ranks; ++r)
+            kernels.push_back(ReduceKernels::get(shared, r, ov::element::f32));
         auto call = [&] {
             std::vector<std::thread> threads;
-            for (uint32_t r = 0; r < 2; ++r) {
+            for (uint32_t r = 0; r < ranks; ++r) {
                 threads.emplace_back([&, r] {
                     try {
-                        recorders[r].run(channels[r],
-                                         7,
-                                         "collective",
-                                         buffers.ins[r],
-                                         buffers.outs[r],
-                                         n,
-                                         ov::element::f32,
-                                         ReduceKernels::get(shared, r, ov::element::f32),
-                                         nullptr);
+                        recorders[r].run(*channels[r], 7, "collective", buffers.ins[r], buffers.outs[r], n, ov::element::f32, kernels[r], nullptr);
                     } catch (const ov::Exception& e) {
                         errors[r] = e.what();
                     }
@@ -1976,7 +2077,8 @@ TEST_F(TPCollectivesTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueStillRun
         // Both parities recorded and the staging sized: neither drains the queue again.
         call();
         call();
-        ASSERT_TRUE(errors[0].empty() && errors[1].empty()) << errors[0] << "\n" << errors[1];
+        for (uint32_t r = 0; r < ranks; ++r)
+            ASSERT_TRUE(errors[r].empty()) << "rank " << r << ": " << errors[r];
 
         // Rank 0's own queue stalls in front of the collective until the test lets it go.
         ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
@@ -1993,7 +2095,8 @@ TEST_F(TPCollectivesTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueStillRun
 
         call();
         EXPECT_NE(errors[0].find("did not complete within"), std::string::npos) << errors[0];
-        EXPECT_FALSE(errors[1].empty());
+        for (uint32_t r = 1; r < ranks; ++r)
+            EXPECT_FALSE(errors[r].empty()) << "rank " << r;
         EXPECT_TRUE(group->is_aborted());
     }  // the recordings go while rank 0's list is still queued
     EXPECT_TRUE(group->keeps_device_state());
@@ -2011,45 +2114,48 @@ TEST_F(TPCollectivesTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueStillRun
 // A finished collective stays handed over until its recording runs again, so a
 // group idling between inferences has splices out that are all done. That is
 // an idle group, not a stuck one.
-TEST_F(TPCollectivesTest, WatchdogLeavesAnIdleGroupAlone) {
+TEST_P(TPCollectivesExchangeTest, WatchdogLeavesAnIdleGroupAlone) {
     Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{200});
+    auto shared = make_shared_ctx(GetParam().world);
+    auto coord = make_collectives(shared, 1, std::chrono::milliseconds{200});
     if (!coord->run_spliced())
         GTEST_SKIP() << no_splicing;
 
-    constexpr size_t n = 4096;
-    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
-    expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+    auto buffers = make_buffers(shared);
+    expect_call(*coord, buffers, true);
 
     std::this_thread::sleep_for(std::chrono::milliseconds{1000});
     EXPECT_FALSE(coord->is_aborted());
-    expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+    expect_call(*coord, buffers, true);
 }
 
-// A rank that fails on its way to the call rendezvous -- here it was never
-// given its fixed staging -- must not leave its peer waiting there until the
+// A rank that fails on its way to the call rendezvous -- here the last one was never
+// given its fixed staging -- must not leave its peers waiting there until the
 // timeout.
-TEST_F(TPCollectivesTest, RankFailingBeforeTheRendezvousReleasesItsPeer) {
+TEST_P(TPCollectivesFailureTest, RankFailingBeforeTheRendezvousReleasesItsPeer) {
     Watchdog watchdog(60);
-    auto shared = make_shared_ctx(2);
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
     constexpr size_t staging = 64 * 1024;
     constexpr auto timeout = std::chrono::milliseconds{30000};
-    auto group = std::make_shared<GroupState>(shared, 2, 1, timeout, CollectiveOptions{}, staging);
-    group->adopt_staging(0, GroupState::allocate_staging(shared, 0, staging));
+    auto group = std::make_shared<GroupState>(shared, ranks, 1, timeout, CollectiveOptions{}, staging);
+    for (uint32_t r = 0; r + 1 < ranks; ++r)
+        group->adopt_staging(r, GroupState::allocate_staging(shared, r, staging));
 
     constexpr size_t n = 1024;
-    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
-    std::vector<std::string> errors(2);
+    CollectiveBuffers buffers(shared, ranks, n * sizeof(ov::float16));
+    std::vector<std::string> errors(ranks);
     {
-        const Channel channels[2] = {Channel(group, 0), Channel(group, 1)};
-        TPAllReduceRecorder recorders[2];
+        std::vector<std::unique_ptr<Channel>> channels;
+        for (uint32_t r = 0; r < ranks; ++r)
+            channels.push_back(std::make_unique<Channel>(group, r));
+        std::vector<TPAllReduceRecorder> recorders(ranks);
         const auto start = std::chrono::steady_clock::now();
         std::vector<std::thread> threads;
-        for (uint32_t r = 0; r < 2; ++r) {
+        for (uint32_t r = 0; r < ranks; ++r) {
             threads.emplace_back([&, r] {
                 try {
-                    recorders[r].run(channels[r],
+                    recorders[r].run(*channels[r],
                                      7,
                                      "collective",
                                      buffers.ins[r],
@@ -2067,8 +2173,9 @@ TEST_F(TPCollectivesTest, RankFailingBeforeTheRendezvousReleasesItsPeer) {
             t.join();
         EXPECT_LT(std::chrono::steady_clock::now() - start, timeout / 3);
     }
-    EXPECT_NE(errors[1].find("has not been given its fixed staging"), std::string::npos) << errors[1];
-    EXPECT_NE(errors[0].find("no longer usable"), std::string::npos) << errors[0];
+    EXPECT_NE(errors[ranks - 1].find("has not been given its fixed staging"), std::string::npos) << errors[ranks - 1];
+    for (uint32_t r = 0; r + 1 < ranks; ++r)
+        EXPECT_NE(errors[r].find("no longer usable"), std::string::npos) << "rank " << r << ": " << errors[r];
     EXPECT_TRUE(group->is_aborted());
 }
 
@@ -2145,8 +2252,20 @@ TEST_F(TPCollectivesTest, CPUConsumerReadsTheReducedOutput) {
     }
 }
 
+/// A collective primitive reading "relu".
+struct CollectivePrimitive {
+    std::string name;
+    std::function<std::shared_ptr<cldnn::primitive>()> make;
+};
+
+void PrintTo(const CollectivePrimitive& collective, std::ostream* os) {
+    *os << collective.name;
+}
+
+class TPPrimitivesTest : public ::testing::TestWithParam<CollectivePrimitive> {};
+
 // The host side of every call is what makes a collective work, and a replay would skip it.
-TEST(TPPrimitivesTest, RuleOutRecordAndReplay) {
+TEST_P(TPPrimitivesTest, RuleOutRecordAndReplay) {
     auto& engine = tests::get_test_engine();
     if (engine.type() != cldnn::engine_types::ze)
         GTEST_SKIP() << "record and replay requires a Level Zero engine";
@@ -2158,18 +2277,54 @@ TEST(TPPrimitivesTest, RuleOutRecordAndReplay) {
     const cldnn::topology without(cldnn::input_layout("input", layout), cldnn::activation("relu", cldnn::input_info("input"), cldnn::activation_func::relu));
     OV_ASSERT_NO_THROW(cldnn::network::build_network(engine, without, config));
 
-    const std::vector<std::shared_ptr<cldnn::primitive>> collectives = {
-        std::make_shared<cldnn::tp_allreduce>("collective", cldnn::input_info("relu"), 7, 0, 2),
-        std::make_shared<cldnn::tp_gather>("collective", cldnn::input_info("relu"), 7, 0, 2, 1)};
-    for (const auto& collective : collectives) {
-        SCOPED_TRACE(collective->type_string());
-        auto with = without;
-        with.add_primitive(collective);
-        OV_EXPECT_THROW(cldnn::network::build_network(engine, with, config),
-                        ov::Exception,
-                        ::testing::HasSubstr("Record and replay is not supported on the provided model"));
-    }
+    auto with = without;
+    with.add_primitive(GetParam().make());
+    OV_EXPECT_THROW(cldnn::network::build_network(engine, with, config),
+                    ov::Exception,
+                    ::testing::HasSubstr("Record and replay is not supported on the provided model"));
 }
+
+// A Concat that takes the collective's input as well must not make that input a padded view of its own output.
+TEST_P(TPPrimitivesTest, ReadAnInputThatAConcatTakesAsWell) {
+    auto& engine = tests::get_test_engine();
+    if (engine.type() != cldnn::engine_types::ze)
+        GTEST_SKIP() << "the collectives require a Level Zero engine";
+
+    auto config = tests::get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    const cldnn::layout layout{ov::PartialShape{1, 64}, cldnn::data_types::f16, cldnn::format::bfyx};
+    const auto build = [&](bool with_collective) {
+        cldnn::topology topology(cldnn::input_layout("input", layout),
+                                 cldnn::activation("relu", cldnn::input_info("input"), cldnn::activation_func::relu),
+                                 cldnn::activation("abs", cldnn::input_info("input"), cldnn::activation_func::abs),
+                                 cldnn::concatenation("concat", {cldnn::input_info("relu"), cldnn::input_info("abs")}, 1),
+                                 cldnn::activation("output", cldnn::input_info("concat"), cldnn::activation_func::negative));
+        if (with_collective)
+            topology.add_primitive(GetParam().make());
+        return cldnn::network::build_network(engine, topology, config);
+    };
+    // Without the collective the concat takes "relu" in place, padding its output: the case the collective must prevent.
+    ASSERT_TRUE(static_cast<bool>(build(false)->get_primitive("relu")->get_output_layout().data_padding));
+
+    cldnn::network::ptr network;
+    OV_ASSERT_NO_THROW(network = build(true));
+    EXPECT_FALSE(static_cast<bool>(network->get_primitive("relu")->get_output_layout().data_padding));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TP,
+    TPPrimitivesTest,
+    ::testing::Values(CollectivePrimitive{"tp_allreduce",
+                                          [] {
+                                              return std::make_shared<cldnn::tp_allreduce>("collective", cldnn::input_info("relu"), 7, 0, 2);
+                                          }},
+                      CollectivePrimitive{"tp_gather",
+                                          [] {
+                                              return std::make_shared<cldnn::tp_gather>("collective", cldnn::input_info("relu"), 7, 0, 2, 1);
+                                          }}),
+    [](const ::testing::TestParamInfo<CollectivePrimitive>& info) {
+        return info.param.name;
+    });
 
 }  // namespace
 

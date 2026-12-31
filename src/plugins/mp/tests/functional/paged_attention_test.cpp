@@ -10,8 +10,6 @@
 // down both halves of that contract: what the facade reports and does, and
 // that a model running on the resulting cache computes what a single rank
 // device computes.
-//
-// Needs two or more rank devices (rank_devices.hpp); the suite skips otherwise.
 
 #include <gtest/gtest.h>
 
@@ -54,15 +52,13 @@ std::vector<int32_t> block_range(size_t first, size_t count) {
     return indices;
 }
 
+// Both sides cache the same f16 values and compute in f32: they differ by the order of the AllReduce summation only.
+constexpr double tolerance = 1e-5;
+
 class TPPagedAttentionTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        if (const auto missing = missing_rank_devices(world_size); !missing.empty())
-            GTEST_SKIP() << missing;
-    }
-
-    /// The cache precision is pinned to f16 rather than left to the plugin,
-    /// which would compress it to int8. Quantization is a step function, so the
+    /// The cache precision is pinned to f16 rather than left to the rank device,
+    /// which may compress it to int8. Quantization is a step function, so the
     /// last-bit difference between a sharded and an unsharded reduction lands
     /// on a different level and the two runs diverge for a reason that has
     /// nothing to do with sharding.
@@ -172,7 +168,7 @@ protected:
         request.infer();
     }
 
-    ov::Core core;
+    TestCore core;
 };
 
 /// A paged-attention block the ranks split one way or another.
@@ -281,7 +277,7 @@ TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
 TEST_F(TPPagedAttentionTest, TheCacheOutlivesItsCompiledModelAndCore) {
     ov::AttentionCache cache;
     {
-        ov::Core local;
+        TestCore local;
         auto compiled =
             local.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
         cache = cache_of(compiled);
@@ -337,8 +333,8 @@ TEST_F(TPPagedAttentionTest, FailedReallocationKeepsTheCache) {
     // The prefill's keys and values are still there.
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
                              decode(parallel, config, block_range(0, blocks)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 }
 
 TEST_F(TPPagedAttentionTest, RejectsTensorsOnCachePorts) {
@@ -400,12 +396,10 @@ TEST_F(TPPagedAttentionTest, MatchesSingleDeviceOnAPrefill) {
     reference.infer();
     parallel.infer();
 
-    // Splitting a reduction across devices reorders the additions, so the two
-    // results differ in the last bits; f16 activations set the floor.
     ov::test::utils::compare(to_host(reference.get_output_tensor(0)),
                              to_host(parallel.get_output_tensor(0)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 }
 
 TEST_P(TPPagedAttentionBlockTest, MatchesSingleDeviceAcrossTwoSteps) {
@@ -437,8 +431,8 @@ TEST_P(TPPagedAttentionBlockTest, MatchesSingleDeviceAcrossTwoSteps) {
 
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
                              decode(parallel, config, block_range(0, blocks)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 }
 
 INSTANTIATE_TEST_SUITE_P(TP,
@@ -472,13 +466,15 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
 
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
                              decode(parallel, config, block_range(blocks + 1, blocks)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 
     EXPECT_THROW(cache.copy_blocks(kv_group, {{2 * blocks + 1, 0}}), ov::Exception);
     EXPECT_THROW(cache.copy_blocks(kv_group, {{0, 2 * blocks + 1}}), ov::Exception);
 }
 
+// Blocks zeroed apart from each other, named out of order and twice, read like a zero-initialized cache, and the
+// blocks between them keep what they held.
 TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
     BlockConfig config;
     auto compiled = core.compile_model(make_paged_attention_block(config), mp_device(world_size), tp_config());
@@ -489,18 +485,31 @@ TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
     const auto used = block_range(0, blocks);
 
     // A decode over a zero-initialized cache, as if the prefill had written zeros.
-    cache.allocate(kv_group, blocks, true);
+    cache.allocate(kv_group, 3 * blocks, true);
     const auto over_zeros = decode(request, config, used);
 
     prefill(request, config, block_size);
     const auto over_prefill = decode(request, config, used);
-    // The cache matters, or the comparison below proves nothing.
+    // The cache matters, or the comparisons below prove nothing.
     EXPECT_GT(max_abs_diff(over_zeros, over_prefill), 1e-2f);
 
-    cache.zero_blocks(kv_group, {used.begin(), used.end()});
-    EXPECT_EQ(max_abs_diff(over_zeros, decode(request, config, used)), 0.0f);
+    // Two interleaved copies of the prefill: one is zeroed, a block at a time, and the other is kept.
+    std::vector<int32_t> zeroed, kept;
+    std::vector<std::pair<size_t, size_t>> copies;
+    for (size_t block = 0; block < blocks; ++block) {
+        zeroed.push_back(static_cast<int32_t>(blocks + 2 * block));
+        kept.push_back(static_cast<int32_t>(blocks + 2 * block + 1));
+        copies.emplace_back(block, zeroed.back());
+        copies.emplace_back(block, kept.back());
+    }
+    cache.copy_blocks(kv_group, copies);
+    std::vector<size_t> to_zero(zeroed.rbegin(), zeroed.rend());
+    to_zero.push_back(to_zero.front());
+    cache.zero_blocks(kv_group, to_zero);
+    EXPECT_EQ(max_abs_diff(over_zeros, decode(request, config, zeroed)), 0.0f);
+    EXPECT_EQ(max_abs_diff(over_prefill, decode(request, config, kept)), 0.0f);
 
-    EXPECT_THROW(cache.zero_blocks(kv_group, {blocks}), ov::Exception);
+    EXPECT_THROW(cache.zero_blocks(kv_group, {3 * blocks}), ov::Exception);
 }
 
 }  // namespace

@@ -44,9 +44,9 @@ ov::SoPtr<ov::ICompiledModel> rank_model(const std::vector<Group>& groups) {
     return {compiled, nullptr};
 }
 
-/// The controller of two ranks on GPU.0 and GPU.1 reporting `first` and `second`.
+/// The controller of two ranks on DEV.0 and DEV.1 reporting `first` and `second`.
 std::shared_ptr<CacheController> create(const std::vector<Group>& first, const std::vector<Group>& second) {
-    return CacheController::create({rank_model(first), rank_model(second)}, {"GPU.0", "GPU.1"}, nullptr, 1);
+    return CacheController::create({rank_model(first), rank_model(second)}, {"DEV.0", "DEV.1"}, nullptr, 1);
 }
 
 // What the rank devices report has to be one KV cache they lay out alike, its blocks of a known size and its
@@ -55,14 +55,14 @@ TEST(MPCacheControllerTest, RejectsCachesItCannotSplitAcrossTheRanks) {
     const ov::PartialShape shape{-1, 4, 16, 64};
     auto state = key_value(shape);
     state.kind = Group::Kind::LINEAR_ATTENTION_STATE;
-    OV_EXPECT_THROW(create({state}, {state}), ov::Exception, HasSubstr("GPU.0 reports other caches"));
+    OV_EXPECT_THROW(create({state}, {state}), ov::Exception, HasSubstr("DEV.0 reports other caches"));
     OV_EXPECT_THROW(create({key_value(shape)}, {key_value(shape, 32)}),
                     ov::Exception,
                     HasSubstr("The rank devices lay out the paged-attention cache differently"));
     const ov::PartialShape unsized{-1, 4, -1, 64};
     OV_EXPECT_THROW(create({key_value(unsized)}, {key_value(unsized)}),
                     ov::Exception,
-                    HasSubstr("GPU.0 reports the cache tensor 'key_cache.0' without the size of a block"));
+                    HasSubstr("DEV.0 reports the cache tensor 'key_cache.0' without the size of a block"));
     OV_EXPECT_THROW(create({key_value(shape, 16, "value_cache.0")}, {key_value(shape, 16, "value_cache.0")}),
                     ov::Exception,
                     HasSubstr("reports the cache tensor 'value_cache.0', which is none of its inputs"));
