@@ -5810,6 +5810,29 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_mvn_v6) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_mvn_opset29_epsilon) {
+    auto model = convert_model("mvn_opset29_epsilon.onnx");
+
+    // epsilon = 0.5 is added to the standard deviation of each channel
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.f, 2.f, 3.f, 4.f, 10.f, 20.f, 30.f, 40.f});
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 2, 2},
+        {-0.92705098f, -0.30901699f, 0.30901699f, 0.92705098f, -1.28420920f, -0.42806973f, 0.42806973f, 1.28420920f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_mvn_opset29_default_epsilon) {
+    auto model = convert_model("mvn_opset29_default_epsilon.onnx");
+
+    // The standard deviation of the first channel is 1e-8, so the default epsilon of 1e-9 affects the result
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({-1e-8f, 1e-8f, -1e-8f, 1e-8f, -1.f, 1.f, -1.f, 1.f});
+    test_case.add_expected_output<float>(Shape{1, 2, 2, 2},
+                                         {-0.90909091f, 0.90909091f, -0.90909091f, 0.90909091f, -1.f, 1.f, -1.f, 1.f});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_dropout1_no_training_no_return_mask) {
     auto model = convert_model("dropout1_no_training_no_return_mask.onnx");
 
