@@ -365,9 +365,13 @@ struct data : public primitive_base<data> {
     }
 
     /// @brief Whether the memory is shared with other compiled models (weight-sharing context), so the program must not
-    /// write it.
-    bool is_shared_between_programs() const { return _shared_between_programs; }
-    void mark_shared_between_programs() { _shared_between_programs = true; }
+    /// write it. Not serialized: a program imported from the cache gets its own memory.
+    bool is_shared_between_programs() const {
+        return _shared_between_programs;
+    }
+    void mark_shared_between_programs() {
+        _shared_between_programs = true;
+    }
 
 private:
     bool _skip_device_transfer = false;
@@ -384,7 +388,6 @@ public:
 
     void save(BinaryOutputBuffer& ob) const override {
         primitive_base<data>::save(ob);
-        ob << _shared_between_programs;
 
         ob << mem->get_layout();
 
@@ -418,7 +421,6 @@ public:
 
     void load(BinaryInputBuffer& ib) override {
         primitive_base<data>::load(ib);
-        ib >> _shared_between_programs;
     }
 
     void load_weights(BinaryInputBuffer& ib, std::shared_ptr<WeightsMemory> weights_memory, memory_ptr host_buffer_base_ptr) {
