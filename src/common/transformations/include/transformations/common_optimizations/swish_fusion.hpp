@@ -65,6 +65,9 @@ public:
 /**
  * @ingroup ov_transformation_common_api
  * @brief SwishFusion transformation replaces various sub-graphs with a Swish op.
+ *
+ * Swish keeps the shape of x, so a sub-graph is not fused when beta or the constant 1 broadcasts x to a different
+ * shape (a higher rank, or a larger dimension).
  */
 class ov::pass::SwishFusion : public ov::pass::GraphRewrite {
 public:
