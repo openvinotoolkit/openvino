@@ -404,6 +404,16 @@ struct PagedAttentionManager {
         }
     }
 
+    // The kernels store each scale and zp in the type of the key input (QKV): a pair is 2 elements of it.
+    int get_scale_zp_bytes() const {
+        return static_cast<int>(qkv_precision.size() * 2);
+    }
+
+    // The helpers below that fill a compressed cache with past tokens write the scale / zp as f16.
+    void assert_f16_scale_zp_writer() const {
+        OPENVINO_ASSERT(qkv_precision == ov::element::f16, "A compressed cache with past tokens is filled with f16 scale / zp only, QKV is ", qkv_precision);
+    }
+
     bool is_int4_kv_cache() const {
         return kv_cache_precision == ov::element::u4 || kv_cache_precision == ov::element::i4;
     }
@@ -418,13 +428,14 @@ struct PagedAttentionManager {
             OPENVINO_ASSERT(!is_int4_kv_cache() || key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL,
                             "a 4-bit K cache is BY_CHANNEL only");
             key_cache_dt = is_int4_kv_cache() ? cldnn::data_types::u8 : cldnn::data_types::i8;
-            const int scale_zp_bytes = 4;  // 2 fp16 values (scale + zp) = 4 bytes
+            const int scale_zp_bytes = get_scale_zp_bytes();
             if (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) {
-                // [num_blocks, kv_heads, block_size + 4, k_head_size] (u4: block_size / 2 + 4): the data rows, then one
-                // (inv_scale, zp) pair per channel.
+                // [num_blocks, kv_heads, block_size + scale_zp_bytes, k_head_size] (u4: block_size / 2 + scale_zp_bytes): the data
+                // rows, then one (inv_scale, zp) pair per channel. A pair is 2 elements of the QKV type: 4 bytes for f16, 8 for f32.
                 adjusted_block_size = (is_int4_kv_cache() ? block_size / 2 : block_size) + scale_zp_bytes;
             } else {
-                // [num_blocks, kv_heads, block_size, k_head_size + 4]: the data rows, then the per-token scale and zp arrays.
+                // [num_blocks, kv_heads, block_size, k_head_size + scale_zp_bytes]: the data rows, then the per-token scale and zp
+                // arrays (a pair is 4 bytes for f16 QKV, 8 for f32).
                 adjusted_head_size += scale_zp_bytes;
             }
         }
@@ -436,6 +447,9 @@ struct PagedAttentionManager {
         for (int i = 0; i < static_cast<int>(subsequence_descs.size()); i++) {
             int past_len = subsequence_descs[i].past_len;
             if (past_len != 0) {
+                if (kv_cache_compression) {
+                    assert_f16_scale_zp_writer();
+                }
                 int blocks_num = cldnn::ceil_div(past_len + 1, block_size);
                 int start_block_idx = block_indices[block_indices_begins[i]];
                 for (int block_idx = 0; block_idx < blocks_num; block_idx++) {
@@ -562,11 +576,11 @@ struct PagedAttentionManager {
         int scale_zp_bytes = 0;
         if (kv_cache_compression) {
             value_cache_dt = is_int4_kv_cache() ? cldnn::data_types::u8 : cldnn::data_types::i8;
-            scale_zp_bytes = 4;  // 2 fp16 values (scale + zp) = 4 bytes
+            scale_zp_bytes = get_scale_zp_bytes();
         }
 
         // For u4 (INT4), values are packed 2 per byte; the physical head size is halved.
-        // PACKED_ADJUSTED_V_HEAD_SIZE = v_head_size/2 + scales_zp_size = 32 + 4 = 36.
+        // PACKED_ADJUSTED_V_HEAD_SIZE = v_head_size/2 + scales_zp_size = 32 + 4 = 36 for f16 QKV (a pair is 8 bytes for f32).
         const int adjusted_head_size = is_int4_kv_cache() ? (head_size / 2 + scale_zp_bytes) : (head_size + scale_zp_bytes);
 
         const auto num_blocks = block_indices.back() + 1;
@@ -581,6 +595,9 @@ struct PagedAttentionManager {
             const int past_len = subsequence_descs[i].past_len;
             if (past_len == 0)
                 continue;
+            if (kv_cache_compression) {
+                assert_f16_scale_zp_writer();
+            }
 
             const int blocks_num = cldnn::ceil_div(past_len + 1, block_size);
             const int start_block_idx = block_indices[block_indices_begins[i]];

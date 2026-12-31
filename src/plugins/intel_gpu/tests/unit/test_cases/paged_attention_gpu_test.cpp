@@ -1333,6 +1333,22 @@ INSTANTIATE_TEST_SUITE_P(regression_paged_attention_mixed_precision,
                                            make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::f32, ov::element::f16),    // 2nd token
                                            make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::f16, ov::element::f32)));  // 2nd token
 
+// f32 QKV with an i8 compressed KV cache: the kernels store each scale / zp in the key type (f32), so the K block of a BY_CHANNEL
+// page grows by 8 bytes per 16 tokens and the V head by 8 bytes, not by 4. First token only: the harness fills the past tokens of a
+// compressed cache with f16 scale / zp.
+static paged_attention_test_params make_f32_compressed_cache_params(ov::internal::CacheQuantMode key_cache_quant_mode) {
+    paged_attention_test_params
+        p{{{40, 0}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, key_cache_quant_mode, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2};
+    p.qkv_precision = ov::element::f32;
+    p.kv_cache_precision = ov::element::i8;
+    return p;
+}
+
+INSTANTIATE_TEST_SUITE_P(regression_paged_attention_f32_compressed_cache,
+                         paged_attention_test,
+                         ::testing::Values(make_f32_compressed_cache_params(ov::internal::CacheQuantMode::BY_CHANNEL),
+                                           make_f32_compressed_cache_params(ov::internal::CacheQuantMode::BY_TOKEN)));
+
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention, paged_attention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     /* with scores output, use SnapKV */
     paged_attention_test_params{ {{10, 0}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES_SNAPKV, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false }, // 1st token
