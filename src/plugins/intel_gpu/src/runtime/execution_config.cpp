@@ -383,6 +383,16 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
             << "Switching to BY_TOKEN mode." << std::endl;
         m_value_cache_quant_mode = ov::internal::CacheQuantMode::BY_TOKEN;
     }
+    // fp8 KV cache with PA: e4m3 only, on devices with native fp8 DPAS. Its K scale is per token, so both caches are BY_TOKEN.
+    if (is_paged_attention_model && get_kv_cache_precision() == ov::element::f8e5m2) {
+        OPENVINO_THROW("[GPU] f8e5m2 KV cache precision is not supported with PagedAttention. Use f8e4m3, i8 or u4.");
+    }
+    if (is_paged_attention_model && get_kv_cache_precision() == ov::element::f8e4m3) {
+        OPENVINO_ASSERT(cldnn::paged_attention::fp8_kv_cache_supported(info),
+                        "[GPU] f8e4m3 KV cache precision with PagedAttention is not supported on this device. Use i8 or u4.");
+        m_key_cache_quant_mode = ov::internal::CacheQuantMode::BY_TOKEN;
+        m_value_cache_quant_mode = ov::internal::CacheQuantMode::BY_TOKEN;
+    }
     // 4-bit KV cache with PA backend does not support BY_TOKEN quantization mode.
     if (is_paged_attention_model && ov::element::Type(get_kv_cache_precision()).bitwidth() == 4) {
         OPENVINO_ASSERT(get_key_cache_quant_mode() != ov::internal::CacheQuantMode::BY_TOKEN,

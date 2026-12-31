@@ -34,7 +34,8 @@ size_t decode_subgroup_size(const RuntimeParams& params) {
 struct decode_config {
     size_t sg = 16;           // subgroup size (DPAS N): 8 on xe_hpg
     bool kv_u4 = false;       // from the config precision: a u4 cache is a u8 tensor
-    bool compressed = false;  // i8 or u4
+    bool compressed = false;  // i8, u4 or e4m3 (the e4m3 page has the compressed BY_TOKEN geometry)
+    bool fp8 = false;         // e4m3 cache (docs/sdpa_ocl.md, "FP8 KV cache")
     bool by_channel = false;  // compressed with a BY_CHANNEL K
     size_t k_row_bytes = 0;   // page data-row pitch in bytes, also the u4 K_ROW_ELEMS / V_ROW_ELEMS
     size_t v_row_bytes = 0;
@@ -54,7 +55,8 @@ decode_config make_decode_config(const RuntimeParams& params) {
     decode_config c;
     c.sg = decode_subgroup_size(params);
     c.kv_u4 = pa_kv_cache_precision(params) == ov::element::u4;
-    c.compressed = c.kv_u4 || key_cache.data_type == ov::element::i8;
+    c.fp8 = key_cache.data_type == ov::element::f8e4m3;
+    c.compressed = c.kv_u4 || key_cache.data_type == ov::element::i8 || c.fp8;
     c.by_channel = c.compressed && desc->is_key_by_channel;
     c.k_row_bytes = c.kv_u4 ? pa_u4_k_row_bytes(desc->k_head_size) : desc->k_head_size * ov::element::Type(key_cache.data_type).size();
     c.v_row_bytes = c.kv_u4 ? pa_u4_v_row_bytes(desc->v_head_size, pa_u4_v_row_align) : desc->v_head_size * ov::element::Type(value_cache.data_type).size();
@@ -454,7 +456,15 @@ bool SDPAOclDecodeGenerator::supported(const RuntimeParams& params) {
     const bool kv_u4 = pa_kv_cache_precision(params) == ov::element::u4 && key_cache.data_type == value_cache.data_type;
     const bool kv_f16 = key_cache.data_type == ov::element::f16 && value_cache.data_type == ov::element::f16;
     const bool kv_i8 = !kv_u4 && key_cache.data_type == ov::element::i8 && value_cache.data_type == ov::element::i8;
-    if (!kv_f16 && !kv_i8 && !kv_u4) {
+    // e4m3 (docs/sdpa_ocl.md, "FP8 KV cache"): BY_TOKEN K, and only the block-read K/V paths dequantize it.
+    const bool kv_fp8 = key_cache.data_type == ov::element::f8e4m3 && value_cache.data_type == ov::element::f8e4m3;
+    if (kv_fp8) {
+        const auto c = make_decode_config(params);
+        if (!paged_attention::fp8_kv_cache_supported(device_info) || desc->is_key_by_channel || c.k_2d == 0 || c.v_2d == 0) {
+            return false;
+        }
+    }
+    if (!kv_f16 && !kv_i8 && !kv_u4 && !kv_fp8) {
         return false;
     }
     // A u4 K cache is always BY_CHANNEL (4-bit BY_TOKEN keys are rejected by the execution config).
@@ -504,7 +514,7 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     // The low-register layout and the two S*V savings that ride with it, each where it applies.
     jit.make("Q_IN_SLM", q.low_reg ? 1 : 0);
     jit.make("K_COMP_PER_READ", (q.low_reg && c.by_channel) ? 1 : 0);
-    jit.make("V_COMP_IN_SLM", (q.low_reg && c.compressed) ? 1 : 0);
+    jit.make("V_COMP_IN_SLM", (q.low_reg && c.compressed && !c.fp8) ? 1 : 0);
     jit.make("V_TWIN_PAIR", (q.low_reg && v_twin_pair_legal(params, c, sg_per_wg)) ? 1 : 0);
 
     // V prefetch distance in loop iterations, 0 = off ("sdpa_ocl_decode" in the docs); a 2D block prefetch, so not on
@@ -522,6 +532,8 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("V_HEAD_SIZE", desc->v_head_size);
 
     jit.make("IS_KV_COMPRESSED", c.compressed ? 1 : 0);
+    jit.make("IS_KV_FP8", c.fp8 ? 1 : 0);
+    jit.make("PA_DEVICE_META", c.fp8 ? 1 : 0);
     jit.make("IS_KV_U4", c.kv_u4 ? 1 : 0);
     jit.make("IS_KEY_BY_CHANNEL", c.by_channel ? 1 : 0);
     // Two values of the KEY input's precision, as paged_attention_opt.cpp derives it.
@@ -578,9 +590,13 @@ Arguments SDPAOclDecodeGenerator::get_arguments_desc(const RuntimeParams& params
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::QUERY});
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY_CACHE});
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE_CACHE});
-    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});
-    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});
-    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});
+    if (params.input_layouts[PagedAttentionInputIdx::KEY_CACHE].data_type == ov::element::f8e4m3) {
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, pa_fp8_meta_buffer});  // device metadata (PA_DEVICE_META)
+    } else {
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});
+    }
     if (!desc->scale_val.has_value()) {
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});
     }

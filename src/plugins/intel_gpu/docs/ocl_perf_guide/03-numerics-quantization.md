@@ -27,6 +27,7 @@ Related chapters: DPAS operand roles / tiling → `01-dpas-and-tiling.md`, 2D bl
 | The f16 integer widen (`0x6480` / `0x6400`) is exact; folding its bias into zp is exact only for an integer zp (ulp = 1 in [1024, 2048)) | §4.5, §4.8 |
 | Never-written memory (padding, unused rows, their scale / zp) may hold NaN: `NaN + -inf = NaN`, `0 * NaN = NaN`. Neither an added `-inf` nor a zero weight erases it: assign, clamp the read, or force scale = zp = 0 at load | §0.1, §5.2 |
 | bf16 has no widen trick; keep bf16 as `ushort` bits and convert with the bf16 helpers | §8 |
+| e4m3 (Xe3p): e4m3 → f16 is exact; f16 → e4m3 turns overflow and Inf into NaN (the clamp form saturates); f32 reaches e4m3 only through f16; a NaN byte in a DPAS operand makes the whole output row NaN | chapter 10 §10.2-§10.3 |
 | Do not judge kernel correctness by an end-to-end metric (WWB). Compare the first layer with identical inputs, against the output dtype ULP | §9.2 |
 | Classify a toggle before believing its result: bit-preserving ("no change" is not evidence) vs order-changing (a moved metric is a re-roll) | §9.3 |
 
@@ -370,3 +371,6 @@ score" is not the signature of a defect but the signature of a correct kernel. C
 | 13 | quantized-row tolerance (25e-3 / u4 75e-3) | an unrelated bug PASSes | unquantized rows + negative control | §9.1 |
 | 14 | `ok ? exp2(..) : 0` per block | IGC goto/join per block, no interleave | exp2 then `select()` (bit-identical) | §0.1 |
 | 15 | dynamic dim guessed on the host | OOB read: `CL_OUT_OF_RESOURCES` or NaN | bound reads by the runtime dims | §5.2 |
+| 16 | never-written e4m3 bytes (page tail) left in a DPAS operand | NaN row in the output despite a zero weight | clear the bytes in the operand before the DPAS, branch-free | chapter 10 §10.3, §10.6 |
+| 17 | test emulation rounds f32 → e4m3 once | kernel and reference differ by one rounding; the tolerance gets loosened and hides layout bugs | emulate f32 → f16 → e4m3, the kernel's scale formula and order | chapter 10 §10.8 |
+| 18 | per-tensor or static e4m3 scales "to save work" | larger error per quantized source than per-row scales | per-row multiplier from the exact row max | chapter 10 §10.4 |

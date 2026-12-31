@@ -83,6 +83,68 @@ struct QueryToQueryAttentionDescriptor {
     std::vector<int> qq_bias_begins;
 };
 
+// e4m3 KV cache helpers (docs/sdpa_ocl.md, "FP8 KV cache"): OCP e4m3fn with round-to-nearest-even, as the device converts
+// from half. Page = 16 tokens x head_size bytes (K token-major, V VNNI-blocked), then one f32 dequant scale per token.
+namespace pa_fp8 {
+inline double e4m3_val(uint8_t c) {  // finite codes
+    const int e = (c >> 3) & 0xf, m = c & 7;
+    const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+    return (c & 0x80) ? -v : v;
+}
+inline bool e4m3_is_nan(uint8_t c) {
+    return (c & 0x7f) == 0x7f;
+}
+// sat: overflow -> +-448 (the saturating convert); otherwise NaN (the plain convert).
+inline uint8_t e4m3_enc(double x, bool sat) {
+    if (std::isnan(x))
+        return 0x7f;
+    const uint8_t s = std::signbit(x) ? 0x80 : 0;
+    const double a = std::fabs(x);
+    if (std::isinf(a) || a > 464.0)
+        return sat ? static_cast<uint8_t>(s | 0x7e) : 0x7f;
+    if (a >= 448.0)
+        return s | 0x7e;
+    int lo = 0, hi = 126;  // largest code with value <= a
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (e4m3_val(static_cast<uint8_t>(mid)) <= a)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    if (e4m3_val(static_cast<uint8_t>(lo)) == a)
+        return static_cast<uint8_t>(s | lo);
+    const double dl = a - e4m3_val(static_cast<uint8_t>(lo)), dh = e4m3_val(static_cast<uint8_t>(lo + 1)) - a;
+    const int c = dl < dh ? lo : dh < dl ? lo + 1 : ((lo & 1) ? lo + 1 : lo);
+    return static_cast<uint8_t>(s | c);
+}
+inline float f16r(float x) {
+    return static_cast<float>(ov::float16(x));
+}
+// The writer's per-token multiplier m = f16(min(448 / amax, 65504)) (1 for an all-zero row) of a K row.
+inline float key_multiplier(const ov::float16* row, int n) {
+    float amax = 0.f;
+    for (int i = 0; i < n; ++i)
+        amax = std::max(amax, std::fabs(static_cast<float>(row[i])));
+    return amax > 0.f ? f16r(std::fmin(448.f / amax, 65504.f)) : 1.f;
+}
+// Byte of head dim d of token t (t < 16) in a page: K rows are token-major; a V page is VNNI-blocked, column block d / 16
+// taking 256 bytes with tokens 4u .. 4u + 3 of a column in one dword (pa_kv_cache_update_ref.cl).
+inline size_t page_byte(bool is_value, int t, int d, int head_size) {
+    return is_value ? static_cast<size_t>(d / 16) * 256 + (t / 4) * 64 + (d % 16) * 4 + t % 4 : static_cast<size_t>(t) * head_size + d;
+}
+// Codes of one row: K = e4m3(f16(x * m)), V = saturating e4m3(f16(x)).
+inline void encode_row(const ov::float16* row, int n, bool is_value, uint8_t* codes, float& dequant) {
+    const float m = is_value ? 1.f : key_multiplier(row, n);
+    bool zero = true;
+    for (int i = 0; i < n; ++i) {
+        codes[i] = e4m3_enc(f16r(static_cast<float>(row[i]) * m), is_value);
+        zero = zero && static_cast<float>(row[i]) == 0.f;
+    }
+    dequant = is_value ? 1.f : (zero ? 0.f : 1.f / m);
+}
+}  // namespace pa_fp8
+
 struct PagedAttentionManager {
     int num_heads;
     int num_kv_heads;
@@ -139,6 +201,9 @@ struct PagedAttentionManager {
     bool has_qq_bias = false;
     std::vector<std::vector<uint8_t>> qq_bias;
     std::vector<int> qq_bias_begins;
+
+    // The e4m3 cache holds the new tokens too, as another layer's kv_cache_update left it (a write_kv_cache false reader).
+    bool fp8_cache_holds_new_tokens = false;
 
     // Build the network through program save/load (tests::get_network's caching path), which rebuilds every
     // impl from its default ctor plus the saved stage order.
@@ -410,7 +475,37 @@ struct PagedAttentionManager {
 
     // Token-major K cache ([.., block_size, k_head_size], paged_attention.hpp). A compressed page keeps scale / zp after the
     // data: per-token arrays (BY_TOKEN, i8 only) or one (inv_scale, zp) pair per channel (BY_CHANNEL; u4: 2 channels/byte).
+    // e4m3 cache: the past tokens (and the new ones with fp8_cache_holds_new_tokens) as kv_cache_update writes them; every other
+    // slot holds NaN (0x7f bytes, NaN scales) so that a kernel reading a slot it must not read fails.
+    cldnn::memory::ptr get_fp8_cache_memory(const std::vector<std::vector<ov::float16>>& data, int head_size, bool is_value) {
+        const int row = head_size + 4;
+        const int num_blocks = block_indices.back() + 1;
+        auto layout = cldnn::layout{ov::PartialShape{num_blocks, num_kv_heads, block_size, row}, cldnn::data_types::f8e4m3, cldnn::format::bfyx};
+        auto memory = test_engine.allocate_memory(layout);
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> bytes(memory, test_stream);
+        std::fill(bytes.data(), bytes.data() + bytes.size(), static_cast<uint8_t>(0x7f));
+        for (int i = 0; i < static_cast<int>(subsequence_descs.size()); i++) {
+            const int tokens = subsequence_descs[i].past_len + (fp8_cache_holds_new_tokens ? subsequence_descs[i].num_tokens : 0);
+            for (int t = 0; t < tokens; t++) {
+                const int blk = block_indices[block_indices_begins[i] + t / block_size];
+                for (int h = 0; h < num_kv_heads; h++) {
+                    uint8_t* page = bytes.data() + (static_cast<size_t>(blk) * num_kv_heads + h) * row * block_size;
+                    float dq = 0.f;
+                    std::vector<uint8_t> codes(head_size);
+                    pa_fp8::encode_row(data[i].data() + (static_cast<size_t>(t) * num_kv_heads + h) * head_size, head_size, is_value,
+                                       codes.data(), dq);
+                    for (int d = 0; d < head_size; ++d)
+                        page[pa_fp8::page_byte(is_value, t % block_size, d, head_size)] = codes[d];
+                    std::memcpy(page + static_cast<size_t>(block_size) * head_size + 4 * (t % block_size), &dq, 4);
+                }
+            }
+        }
+        return memory;
+    }
+
     cldnn::memory::ptr get_key_cache_memory() {
+        if (kv_cache_precision == ov::element::f8e4m3)
+            return get_fp8_cache_memory(key_data, k_head_size, false);
         auto key_cache_dt = kv_cache_precision == ov::element::f32 ? cldnn::data_types::f32 : cldnn::data_types::f16;
         auto adjusted_head_size = k_head_size;
         auto adjusted_block_size = block_size;
@@ -557,6 +652,8 @@ struct PagedAttentionManager {
     }
 
     cldnn::memory::ptr get_value_cache_memory() {
+        if (kv_cache_precision == ov::element::f8e4m3)
+            return get_fp8_cache_memory(value_data, v_head_size, true);
         auto value_cache_dt = kv_cache_precision == ov::element::f32 ? cldnn::data_types::f32 : cldnn::data_types::f16;
         const int head_size = v_head_size;
         int scale_zp_bytes = 0;
@@ -2170,6 +2267,14 @@ public:
         auto query_mem = pam.get_query_memory();
         auto key_mem = pam.get_key_memory();
         auto value_mem = pam.get_value_memory();
+        if (p.shared_kv_cache) {
+            OPENVINO_ASSERT(kv_cache_precision == ov::element::f8e4m3, "shared_kv_cache: e4m3 caches only");
+            pam.fp8_cache_holds_new_tokens = true;
+            for (auto& mem : {key_mem, value_mem}) {
+                cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> bytes(mem, tests::get_test_stream());
+                std::fill(bytes.data(), bytes.data() + bytes.size(), static_cast<uint8_t>(0));
+            }
+        }
 
         if (p.has_xattention) {
             result.key_cache_mem = pam.get_key_cache_memory_cm();
@@ -2387,6 +2492,7 @@ public:
         if (p.has_xattention) {
             pa_prim.has_xattention = true;
         }
+        pa_prim.write_kv_cache = !p.shared_kv_cache;
 
         pa_prim.has_qq_bias = p.has_qq_bias;
 
@@ -3343,6 +3449,10 @@ struct paged_attention_test_params {
     // Fails on the SG16 arms for a documented reason ("Known issues" in docs/sdpa_ocl.md), so it is skipped there; xe_hpg
     // still runs it.
     bool sg16_known_issue = false;
+
+    // A layer that reads the cache another layer has written (write_kv_cache false), e4m3 caches only: the cache arrives
+    // holding the new tokens as well, and the K / V inputs are zeros, so that a cache write would show in the rows.
+    bool shared_kv_cache = false;
 };
 
 const auto ENABLE_CACHE_COMPRESSION = true;

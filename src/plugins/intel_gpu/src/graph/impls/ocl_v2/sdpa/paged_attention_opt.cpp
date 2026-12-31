@@ -68,9 +68,15 @@ inline std::optional<GQAMultiTokensKernel> get_forced_gqa_multi_tokens_kernel() 
     return value;
 }
 
+// The e4m3 page (docs/sdpa_ocl.md, "FP8 KV cache") has the compressed BY_TOKEN geometry, so it counts as compressed.
+inline bool get_kv_fp8(const RuntimeParams& params) {
+    return params.input_layouts[PagedAttentionInputIdx::KEY_CACHE].data_type == ov::element::f8e4m3;
+}
+
 inline bool get_kv_compressed(const RuntimeParams& params) {
     auto key_cache_layout = params.input_layouts[PagedAttentionInputIdx::KEY_CACHE];
-    return data_type_traits::is_i8_u8(key_cache_layout.data_type) || data_type_traits::is_i4_u4(key_cache_layout.data_type);
+    return data_type_traits::is_i8_u8(key_cache_layout.data_type) || data_type_traits::is_i4_u4(key_cache_layout.data_type) ||
+           get_kv_fp8(params);
 }
 
 // Whether paged_attention_opt.cl reads the uncompressed K page with a 2D block transpose instead of a per-lane vload16
@@ -804,6 +810,7 @@ public:
         auto jit = PagedAttentionGeneratorBase::get_jit_constants(params);
         jit.make("SDPA_STAGE_1", 1);
         jit.make("HEADS_PER_WI", 1);
+        jit.make("PA_DEVICE_META", get_kv_fp8(params) ? 1 : 0);
 
         const auto& in_offsets_map = params.in_port_to_shape_info_offset;
         const auto& out_offsets_map = params.out_port_to_shape_info_offset;
@@ -818,7 +825,11 @@ public:
         Arguments args;
         const auto desc = params.typed_desc<paged_attention>();
 
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});  // past_lens
+        if (get_kv_fp8(params)) {
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, sdpa_ocl_utils::pa_fp8_meta_buffer});  // PA_DEVICE_META
+        } else {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});  // past_lens
+        }
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
 
         const auto has_scores_output = desc->has_scores_output();
@@ -1332,6 +1343,8 @@ protected:
 
         const bool is_kv_compressed = get_kv_compressed(params);
         jit.make("IS_KV_COMPRESSED", is_kv_compressed ? 1 : 0);
+        jit.make("IS_KV_FP8", get_kv_fp8(params) ? 1 : 0);
+        jit.make("PA_DEVICE_META", get_kv_fp8(params) ? 1 : 0);
         if (is_kv_compressed) {
             auto data_type = params.input_layouts[PagedAttentionInputIdx::KEY].data_type;  // key tensor data size
             auto scales_zp_size = get_element_size(data_type) * 2;                         // scale + zp
@@ -1385,20 +1398,27 @@ protected:
         }
 
         // Inputs
+        const bool device_meta = get_kv_fp8(params);  // PA_DEVICE_META: one device metadata buffer instead
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY});                   // key
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE});                 // value
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});             // past_lens
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});         // block_indices
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});  // block_indices_begins
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});    // subsequence_begins
+        if (device_meta) {
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, sdpa_ocl_utils::pa_fp8_meta_buffer});
+        } else {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});             // past_lens
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});         // block_indices
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});  // block_indices_begins
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});    // subsequence_begins
+        }
 
         // Outputs
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY_CACHE});    // key_cache
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE_CACHE});  // value_cache
 
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
+        if (!device_meta) {
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
+        }
         args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
 
         return args;
@@ -1708,6 +1728,8 @@ public:
     // Indices 13/14.
     Stage::Ptr pa_sdpa_ocl = make_stage<SDPAOclGenerator>(true);
     Stage::Ptr pa_sdpa_ocl_mixed = make_stage<SDPAOclGenerator>(false);
+    // PREFILL and MIXED on an f8e4m3 cache (add_fp8_kv_stages()).
+    Stage::Ptr pa_sdpa_ocl_fp8 = make_stage<SDPAOclFp8Generator>();
 #endif
 
     PagedAttentionOptImpl() : SDPAImplBase(PagedAttentionOpt::get_type_info_static()) {}
@@ -1716,6 +1738,11 @@ public:
         const bool has_scores_output = desc->has_scores_output();
         const bool has_rotated_blocks = desc->has_rotated_blocks;
         const bool has_adaptive_rkv = desc->has_adaptive_rkv;
+
+        if (get_kv_fp8(params)) {
+            add_fp8_kv_stages(params);
+            return;
+        }
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (choose_sdpa_ocl(params)) {
@@ -1757,10 +1784,37 @@ public:
         }
     }
 
+    // f8e4m3 KV cache (docs/sdpa_ocl.md, "FP8 KV cache"): only stages that read e4m3 pages are built, so no other reader can
+    // be dispatched on them. PREFILL and MIXED both run sdpa_ocl_fp8 on the pages kv_cache_update has just written.
+    void add_fp8_kv_stages(const kernel_impl_params& params) {
+        const auto desc = params.typed_desc<paged_attention>();
+        OPENVINO_ASSERT(paged_attention::fp8_kv_cache_supported(params.get_device_info()),
+                        "[GPU] f8e4m3 KV cache is not supported on this device");
+        OPENVINO_ASSERT(params.input_layouts[PagedAttentionInputIdx::VALUE_CACHE].data_type == ov::element::f8e4m3 && !desc->is_key_by_channel,
+                        "[GPU] f8e4m3 KV cache needs e4m3 K and V caches, K BY_TOKEN");
+        OPENVINO_ASSERT(!desc->has_scores_output() && !desc->has_score_aggregation && !desc->has_rotated_blocks && !desc->has_adaptive_rkv &&
+                            !desc->has_xattention && !desc->has_alibi,
+                        "[GPU] f8e4m3 KV cache: PagedAttention with scores output, cache rotation, adaptive R-KV, XAttention or ALiBi is not supported");
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        OPENVINO_ASSERT(params.get_program().get_config().get_enable_sdpa_micro() && SDPAOclFp8Generator::supported(params),
+                        "[GPU] f8e4m3 KV cache: no sdpa_ocl_fp8 kernel for this PagedAttention operation");
+        add_stage(pa_sdpa_ocl_fp8, params);
+#else
+        OPENVINO_THROW("[GPU] f8e4m3 KV cache needs the sdpa_ocl PagedAttention kernel (oneDNN build)");
+#endif
+        add_stage(kv_cache_update, params);
+        OPENVINO_ASSERT(SDPAOclDecodeGenerator::supported(params), "[GPU] f8e4m3 KV cache needs the sdpa_ocl_decode kernel for this operation");
+        add_stage(pa_sdpa_ocl_decode, params);
+        add_stage(pa_single_token_finalization, params);
+    }
+
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     // Whether sdpa_ocl is staged for a PA stage (PREFILL / MIXED; GENERATE never). has_stage() rather than the gate, so a
     // loaded or cloned impl (and one whose add_stage() swallowed a codegen failure) dispatches only what was actually built.
     bool sdpa_ocl_staged(const PagedAttentionStage& stage) const {
+        if (has_stage(pa_sdpa_ocl_fp8)) {
+            return stage == PagedAttentionStage::PREFILL || stage == PagedAttentionStage::MIXED;
+        }
         if (stage == PagedAttentionStage::PREFILL) {
             return has_stage(pa_sdpa_ocl);
         }
@@ -1775,6 +1829,10 @@ public:
     // GENERATE never has a DPAS stage (sdpa_ocl_staged() above) and needs nothing: that stage is defined by one new token
     // per subsequence, so a query's image group is the query itself.
     bool can_use_sdpa_ocl_for(const kernel_impl_params& params, const PagedAttentionStage& stage) const {
+        // An e4m3 cache has no GQA multi-token reader.
+        if (has_stage(pa_sdpa_ocl_fp8)) {
+            return sdpa_ocl_staged(stage);
+        }
         // Speculative decoding MIXED case is faster with the GQA multi-token kernel than with the DPAS kernel
         return sdpa_ocl_staged(stage) && !can_use_gqa_multi_tokens_kernel(params, stage, sdpa_ocl_staged(PagedAttentionStage::MIXED));
     }
@@ -1837,6 +1895,9 @@ public:
 
     size_t get_query_block_size(const kernel_impl_params& params, const PagedAttentionStage& stage, const bool use_sdpa_ocl) const {
         const auto default_block_size = 16;
+        if (use_sdpa_ocl && has_stage(pa_sdpa_ocl_fp8)) {
+            return SDPAOclFp8Generator::query_block_size(params);
+        }
         if (use_sdpa_ocl && sdpa_ocl_staged(stage)) {
             return SDPAOclGenerator::get_query_block_size(params, stage == PagedAttentionStage::PREFILL);
         }
@@ -1945,6 +2006,11 @@ public:
 
         rt_params->query_block_size = get_query_block_size(params, rt_params->stage, rt_params->use_sdpa_ocl);
 
+        if (get_kv_fp8(params)) {
+            OPENVINO_ASSERT(rt_params->stage == PagedAttentionStage::GENERATE || rt_params->use_sdpa_ocl,
+                            "[GPU] f8e4m3 KV cache: PREFILL and MIXED must run sdpa_ocl_fp8");
+        }
+
         // has_stage() rather than supported() alone: the stage is only compiled when the ctor saw
         // the same predicate, and dispatching an unbuilt stage would crash.
         rt_params->use_ocl_decode = rt_params->stage == PagedAttentionStage::GENERATE && has_stage(pa_sdpa_ocl_decode);
@@ -1988,6 +2054,14 @@ public:
         update_rt_params(inst);
     }
 
+    // The fp8 impl's metadata: host staging -> device, before the first kernel of the execution.
+    static event::ptr copy_fp8_meta(primitive_inst& instance) {
+        const auto& im = instance.get_intermediates_memories();
+        auto& stream = instance.get_network().get_stream();
+        const auto& host = im[sdpa_ocl_utils::pa_fp8_meta_host_buffer];
+        return im[sdpa_ocl_utils::pa_fp8_meta_buffer]->copy_from(stream, *host, 0, 0, host->size(), false);
+    }
+
     event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) override {
         const auto& params = *instance.get_impl_params();
         const auto desc = params.typed_desc<paged_attention>();
@@ -1999,8 +2073,12 @@ public:
         kernel_dump_info.clear_entries();
         auto* rt_params = static_cast<PagedAttentionRuntimeParams*>(m_rt_params.get());
         assert(rt_params != nullptr);
-        prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
+        const bool fp8_meta = has_stage(pa_sdpa_ocl_fp8) && rt_params->stage != PagedAttentionStage::UNKNOWN;
+        prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size,
+                                 fp8_meta);
         std::vector<event::ptr> res_event = events;
+        if (fp8_meta)
+            res_event.push_back(copy_fp8_meta(instance));
         if (desc->write_kv_cache) {
             if (has_rotated_blocks) {
                 const auto& rotated_block_indices_input = params.get_input_layout(PagedAttentionInputIdx::ROTATED_BLOCK_INDICES);
@@ -2014,7 +2092,7 @@ public:
         if (rt_params->stage == PagedAttentionStage::PREFILL) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             if (rt_params->use_sdpa_ocl) {
-                res_event = {execute_stage(res_event, instance, pa_sdpa_ocl)};
+                res_event = {execute_stage(res_event, instance, has_stage(pa_sdpa_ocl_fp8) ? pa_sdpa_ocl_fp8 : pa_sdpa_ocl)};
             } else
 #endif
             {
@@ -2034,7 +2112,7 @@ public:
             } else {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
                 if (multi_tokens_mode && rt_params->use_sdpa_ocl) {
-                    res_event = {execute_stage(res_event, instance, pa_sdpa_ocl_mixed)};
+                    res_event = {execute_stage(res_event, instance, has_stage(pa_sdpa_ocl_fp8) ? pa_sdpa_ocl_fp8 : pa_sdpa_ocl_mixed)};
                 } else
 #endif
                 {
@@ -2068,6 +2146,20 @@ public:
         // buffers reallocation even if the input shapes haven't been changed. Therefore, check the current execution
         // mode and update parameters if needed
         return stage == PagedAttentionStage::MIXED;
+    }
+
+    // The fp8 impl's device metadata (PA_DEVICE_META), ints: [9 offsets: subsequence_begins, past_lens, block_indices_begins,
+    // block_indices, sdpa_ocl_fp8 query block pairs, kv_cache_update block starts, ends, subsequences, token_type_ids; then the
+    // token_type_ids count, 0 = none] then those arrays: S + 1, S, S + 1, N, at most pairs_ints, at most kvupd_ints each, and one
+    // token type per query token. GENERATE fills the first four and the token types only.
+    static constexpr size_t fp8_meta_header = 10;
+    static int64_t fp8_meta_ints(const kernel_impl_params& params, int64_t pairs_ints, int64_t kvupd_ints) {
+        const auto subsequences = params.get_input_layout(PagedAttentionInputIdx::PAST_LENS).get_partial_shape()[0].get_length();
+        const auto blocks = params.get_input_layout(PagedAttentionInputIdx::BLOCK_INDICES).get_partial_shape()[0].get_length();
+        const auto types = params.typed_desc<paged_attention>()->has_token_type_ids
+                               ? params.get_input_layout(PagedAttentionInputIdx::QUERY).get_partial_shape()[0].get_length()
+                               : 0;
+        return static_cast<int64_t>(fp8_meta_header) + 3 * subsequences + 2 + blocks + pairs_ints + 3 * kvupd_ints + types;
     }
 
     [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& params) const override {
@@ -2173,6 +2265,24 @@ public:
 
         const auto& input = params.input_layouts[0];
         const int64_t total_tokens = input.get_partial_shape()[0].get_length();
+
+        if (has_stage(pa_sdpa_ocl_fp8)) {
+            // The fp8 impl (no scores, rotation or adaptive RKV): the same layout in every stage, so that every stage finds the
+            // device metadata at sdpa_ocl_utils::pa_fp8_meta_buffer. 3-5: the decode exp_sums / max_logits / tmp_out (one
+            // element outside GENERATE); 6-7: the metadata, host staging and device copy.
+            const bool generate = stage == PagedAttentionStage::GENERATE;
+            const auto parts_elems = generate ? total_tokens * desc->heads_num * num_of_partitions : 1;
+            const auto tmp_elems = generate ? total_tokens * desc->heads_num * desc->v_head_size * num_of_partitions : 1;
+            internal_buffers.emplace_back(parts_elems * element_size, indexes_dt);  // 3: exp_sums
+            internal_buffers.emplace_back(parts_elems * element_size, indexes_dt);  // 4: max_logits
+            internal_buffers.emplace_back(tmp_elems * element_size, indexes_dt);    // 5: tmp_out
+            const auto subsequences = params.get_input_layout(PagedAttentionInputIdx::PAST_LENS).get_partial_shape()[0].get_length();
+            const auto pairs_ints = 2 * (ceil_div(total_tokens, static_cast<int64_t>(SDPAOclFp8Generator::query_block_size(params))) + subsequences);
+            const auto meta_bytes = fp8_meta_ints(params, pairs_ints, indexes_buf_size / element_size) * element_size;
+            internal_buffers.emplace_back(meta_bytes, indexes_dt, lockable, not_shareable);  // 6: host
+            internal_buffers.emplace_back(meta_bytes, indexes_dt, false, not_shareable);     // 7: device
+            return internal_buffers;
+        }
 
         auto buf_elements_count = static_cast<int64_t>(total_tokens * desc->heads_num * num_of_partitions);
         auto tmp_out_elements_count = static_cast<int64_t>(total_tokens * desc->heads_num * desc->v_head_size * num_of_partitions);
@@ -2291,7 +2401,11 @@ public:
         return internal_buffers;
     }
 
-    static void prepare_internal_buffers(paged_attention_inst& instance, const PagedAttentionStage& stage, bool use_sdpa_ocl, size_t query_block_size) {
+    static void prepare_internal_buffers(paged_attention_inst& instance,
+                                         const PagedAttentionStage& stage,
+                                         bool use_sdpa_ocl,
+                                         size_t query_block_size,
+                                         bool fp8_meta = false) {
         const auto& desc = instance.get_impl_params()->typed_desc<paged_attention>();
         const bool has_scores_output = desc->has_scores_output();
         const bool has_score_aggregation = desc->has_score_aggregation;
@@ -2308,7 +2422,14 @@ public:
             return sequential_gws_subseq_mapping_idx;
         };
 
-        if ((stage == PagedAttentionStage::UNKNOWN) || (stage == PagedAttentionStage::GENERATE && !has_scores_output && !use_sdpa_ocl)) {
+        if (stage == PagedAttentionStage::UNKNOWN) {
+            return;
+        }
+        if (fp8_meta && stage == PagedAttentionStage::GENERATE) {
+            fill_fp8_meta(instance, nullptr, 0, nullptr, nullptr, nullptr, 0);
+            return;
+        }
+        if (stage == PagedAttentionStage::GENERATE && !has_scores_output && !use_sdpa_ocl) {
             return;
         }
 
@@ -2408,7 +2529,8 @@ public:
             sequential_gws_subseq_mapping_lock.reset(new mem_lock<int32_t, mem_lock_type::write>(sequential_gws_subseq_mapping_mem, stream));
         }
 
-        if (use_sdpa_ocl) {
+        std::vector<int32_t> fp8_pairs;  // the fp8 impl keeps the query block pairs in its metadata, not in buffer 3
+        if (use_sdpa_ocl && !fp8_meta) {
             const auto memory_idx = 3;  // intermediate_idx for sdpa_ocl
             OPENVINO_ASSERT(intermediates_memories.size() > memory_idx,
                             "[GPU] Unexpected number of intermediates buffers for Paged Attention for sdpa_ocl: expected at least ",
@@ -2465,6 +2587,12 @@ public:
                     sdpa_ocl_block_starts_and_gws_mapping_lock->operator[](sdpa_ocl_index++) = block_start_pos;
                     sdpa_ocl_block_starts_and_gws_mapping_lock->operator[](sdpa_ocl_index++) = static_cast<int32_t>(i);
                 }
+            } else if (fp8_meta) {
+                const auto block_size = static_cast<int>(query_block_size);
+                for (int32_t j = 0; j < seq_length; j += block_size) {
+                    fp8_pairs.push_back(subsequence_begins_mem_lock[i] + j);
+                    fp8_pairs.push_back(static_cast<int32_t>(i));
+                }
             }
 
             if (stage == PagedAttentionStage::MIXED && !use_sdpa_ocl) {
@@ -2477,6 +2605,66 @@ public:
                 subsequence_offsets_lock->operator[](i) = static_cast<int32_t>(subsequence_offsets_acc);
                 subsequence_offsets_acc += seq_length + past_len;
             }
+        }
+
+        if (fp8_meta) {
+            fill_fp8_meta(instance, fp8_pairs.data(), fp8_pairs.size(), blocks_indexes_start_lock.data(), blocks_indexes_end_lock.data(),
+                          blocked_gws_subseq_mapping_mem_lock.data(), index);
+        }
+    }
+
+    // The fp8 impl's device metadata (fp8_meta_ints()), written to the host staging buffer; copy_fp8_meta() moves it to the
+    // device. The kv_cache_update arrays (PREFILL / MIXED) are copies of buffers 0-2, which prepare_internal_buffers() filled.
+    static void fill_fp8_meta(paged_attention_inst& instance,
+                              const int32_t* pairs,
+                              size_t pairs_num,
+                              const int32_t* kv_starts,
+                              const int32_t* kv_ends,
+                              const int32_t* kv_subseqs,
+                              size_t kv_num) {
+        auto& stream = instance.get_network().get_stream();
+        const auto& intermediates_memories = instance.get_intermediates_memories();
+        OPENVINO_ASSERT(intermediates_memories.size() > sdpa_ocl_utils::pa_fp8_meta_buffer,
+                        "[GPU] Unexpected number of intermediates buffers for Paged Attention with an fp8 KV cache");
+        mem_lock<int32_t, mem_lock_type::read> past_lens(instance.past_lens_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::read> subsequence_begins(instance.subsequence_begins_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::read> block_indices(instance.block_indices_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::read> block_indices_begins(instance.block_indices_begins_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::write> meta(intermediates_memories[sdpa_ocl_utils::pa_fp8_meta_host_buffer], stream);
+        const size_t subsequences = past_lens.size();
+        const size_t blocks = block_indices.size();
+        // token_type_ids, one per query token (an empty tensor: none), for sdpa_ocl_fp8's image groups: the input may sit in host
+        // memory, which every workgroup would otherwise read.
+        const auto& params = *instance.get_impl_params();
+        size_t types = 0;
+        if (params.typed_desc<paged_attention>()->has_token_type_ids) {
+            const auto count = params.get_input_layout(PagedAttentionInputIdx::TOKEN_TYPE_IDS).count();
+            const auto b_token = static_cast<size_t>(params.get_input_layout(PagedAttentionInputIdx::QUERY).get_partial_shape()[0].get_length());
+            OPENVINO_ASSERT(count == 0 || count >= b_token, "[GPU] token_type_ids must be empty or hold one entry per query token");
+            types = count == 0 ? 0 : b_token;
+        }
+        const size_t off_sb = fp8_meta_header, off_pl = off_sb + subsequences + 1, off_bib = off_pl + subsequences, off_bi = off_bib + subsequences + 1;
+        const size_t off_pairs = off_bi + blocks, off_kvs = off_pairs + pairs_num, off_kve = off_kvs + kv_num, off_kvq = off_kve + kv_num;
+        const size_t off_types = off_kvq + kv_num;
+        OPENVINO_ASSERT(off_types + types <= meta.size(), "[GPU] Paged Attention fp8 metadata buffer is too small");
+        const size_t offs[9] = {off_sb, off_pl, off_bib, off_bi, off_pairs, off_kvs, off_kve, off_kvq, off_types};
+        for (size_t i = 0; i < 9; ++i)
+            meta[i] = static_cast<int32_t>(offs[i]);
+        meta[9] = static_cast<int32_t>(types);
+        if (types != 0) {
+            mem_lock<int32_t, mem_lock_type::read> token_type_ids(instance.input_memory_ptr(PagedAttentionInputIdx::TOKEN_TYPE_IDS), stream);
+            std::copy_n(token_type_ids.data(), types, meta.data() + off_types);
+        }
+        std::copy_n(subsequence_begins.data(), subsequences + 1, meta.data() + off_sb);
+        std::copy_n(past_lens.data(), subsequences, meta.data() + off_pl);
+        std::copy_n(block_indices_begins.data(), subsequences + 1, meta.data() + off_bib);
+        std::copy_n(block_indices.data(), blocks, meta.data() + off_bi);
+        if (pairs_num != 0)
+            std::copy_n(pairs, pairs_num, meta.data() + off_pairs);
+        if (kv_num != 0) {
+            std::copy_n(kv_starts, kv_num, meta.data() + off_kvs);
+            std::copy_n(kv_ends, kv_num, meta.data() + off_kve);
+            std::copy_n(kv_subseqs, kv_num, meta.data() + off_kvq);
         }
     }
 

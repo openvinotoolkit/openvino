@@ -2,7 +2,7 @@
 
 The DG2 performance target of chapter 06 could not be reached with OpenCL C alone: IGC sank loads to just before their use, unrolled operand packing into word-movs, and semantically equivalent source variants swung by ±40%. The final candidates bundled DPAS, LSC loads, register packing and SLM writes into **vISA inline assembly** to specify the messages and their order directly, leaving only the physical GRF placement to IGC. This chapter records the method and the things that actually broke along the way.
 
-> Scope: this asm belongs to experimental attention kernels on DG2 (standalone, not product code); it was never integrated into a product kernel. The decision was to meet the performance target first and decide on an OpenCL C / intrinsic conversion in a maintainability review. The "what breaks" list below should therefore also be read as a *pre-integration review checklist*.
+> Scope: §8.1-§8.2, patterns 1-5 of §8.3 and §8.4 come from experimental attention kernels on DG2 (standalone, not product code), which were never integrated into a product kernel. The decision was to meet the performance target first and decide on an OpenCL C / intrinsic conversion in a maintainability review. The "what breaks" list below should therefore also be read as a *pre-integration review checklist*. Patterns 6 and 7 of §8.3 are small conversion helpers used in product fp8 kernels on Xe3p (chapter 10).
 
 ## 8.1 Why asm was needed (evidence)
 
@@ -57,6 +57,44 @@ dpasw.hf.hf.8.8    ...                                        // "dpas.w." is a 
 3. **`d64x4` gather + register transpose**: reading an operand with a `d64x4` gather + uq register transpose instead of `d32x8` kept the *same* 32 B/lane and 16×32 DPAS tile while preventing the compiler from chopping the transpose into small pieces. 512 tokens 138.6 → 129.3 µs (reference 136.7). This single change was the turning point that brought the raw-only candidate close to the reference. It is evidence that **native message grouping changes the compiler's lowering**.
 4. **Clamped whole-tile matmul**: instead of handling the tail of a partial tile with an OpenCL branch, clamp the address to a valid row (`min(addr, last_valid)`), always run the full DPAS, and make invalid rows contribute 0 through the mask (P=0). Large improvement: head 64 at 1033 tokens 146.3 → 134.4 µs, head 96 at 2048 tokens 323.7 → 232.0 µs (reference 363.7). The effect came not only from the number of tail iterations but from **the code generation of the branch and the operand marshalling itself** (this was not proven separately, so do not write "because of fewer tail iterations").
 5. **Address algebra**: computing a clamp and a stride product for every 16 rows was replaced by a shared column/first/last byte address + an unsigned min with fixed offsets. An *address-computation-only* change with asm/DPAS/geometry/barrier/math unchanged: the gap at head 128 (2/2 heads, 256 tokens) went from +4.06% → +1.70%.
+6. **Strided e4m3 → f16 widen (Xe3p)**: 4 dwords of e4m3 bytes per lane (VNNI-4, bytes `b0..b3` of dword j) become the f16 VNNI-2 DPAS operand, dword `2j` = `(b0, b1)` and `2j+1` = `(b2, b3)`. One `mov` per byte position reads the `hf8` view at byte stride 4 (`<4;1,0>`) and writes the `hf` view at stride 2, so the conversion lands in place. From OpenCL C the same widen costs a byte split and a half interleave per value (chapter 10 §10.5). e4m3 → f16 is exact, so the output is bit-identical.
+
+   ```c
+   __attribute__((always_inline)) inline int8 e4m3_widen16(const uint4 q) {
+       int8 o;
+       __asm__ volatile("{\n"
+                        ".decl SB v_type=G type=hf8 num_elts=256 alias=<%1,0>\n"
+                        ".decl DH v_type=G type=hf num_elts=256 alias=<%0,0>\n"
+                        "mov (M1_NM, 16) DH(0,0)<2> SB(0,0)<4;1,0>\n"   // f16 dword 0 low  = byte 0 of dword 0
+                        "mov (M1_NM, 16) DH(0,1)<2> SB(0,1)<4;1,0>\n"   // f16 dword 0 high = byte 1 of dword 0
+                        "mov (M1_NM, 16) DH(1,0)<2> SB(0,2)<4;1,0>\n"
+                        "mov (M1_NM, 16) DH(1,1)<2> SB(0,3)<4;1,0>\n"
+                        /* ... DH(j, h) <- SB(j / 2, 2 * (j % 2) + h) for j = 0..7, h = 0..1 ... */
+                        "mov (M1_NM, 16) DH(7,1)<2> SB(3,3)<4;1,0>\n"
+                        "}\n" : "=rw"(o) : "rw"(q));
+       return o;
+   }
+   ```
+7. **f32 → e4m3 pack into a store payload (Xe3p)**: 8 f32 values per lane (keys 0..7) become two dwords per lane, keys 0..3 and 4..7, each byte in place. First f32 → `hf` into a stride-2 temporary, then `hf` → `hf8` with a destination stride of 4 bytes. The rounding equals the OpenCL C form (f16 round-to-nearest-even, then the plain e4m3 convert); from OpenCL C, IGC converts element-major and adds two byte moves per value to interleave the keys.
+
+   ```c
+   __attribute__((always_inline)) inline uint2 p_e4m3_pack(const float8 p) {
+       uint2 u;
+       __asm__ volatile("{\n"
+                        ".decl OB v_type=G type=hf8 num_elts=128 align=wordx32 alias=<%0,0>\n"
+                        ".decl PF v_type=G type=f num_elts=128 alias=<%1,0>\n"
+                        ".decl TH v_type=G type=hf num_elts=256 align=wordx32\n"
+                        "mov (M1_NM, 16) TH(0,0)<2> PF(0,0)<1;1,0>\n"   // key 0: f32 -> f16 at stride 2
+                        /* ... TH(k,0) <- PF(k,0) for k = 1..7 ... */
+                        "mov (M1_NM, 16) OB(0,0)<4> TH(0,0)<2;1,0>\n"   // key 0 -> byte 0 of dword 0
+                        "mov (M1_NM, 16) OB(0,1)<4> TH(1,0)<2;1,0>\n"   // key 1 -> byte 1 of dword 0
+                        /* ... OB(k / 4, k % 4) <- TH(k, 0) for k = 2..7 ... */
+                        "}\n" : "=rw"(u) : "rw"(p));
+       return u;
+   }
+   ```
+
+   Both patterns: the byte-strided `hf8` regions compile and run correctly on Xe3p (gfx 35.11); confirm the region legality before using them on another target (§8.5 step 1). Check the result with a full-output identity test against the OpenCL C form.
 
 ## 8.4 What actually broke (recurrence-prevention checklist)
 

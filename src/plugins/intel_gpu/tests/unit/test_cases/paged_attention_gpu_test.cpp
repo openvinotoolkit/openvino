@@ -3384,3 +3384,332 @@ TEST_P(paged_attention_comp_tm_repeat_test, bit_exact_across_runs) {
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_comp_tm_repeat, paged_attention_comp_tm_repeat_test, ::testing::ValuesIn(comp_repeat_cases()));
+
+// ---- f8e4m3 KV cache (docs/sdpa_ocl.md, "FP8 KV cache"). Devices with native e4m3 only.
+// PREFILL / MIXED (sdpa_ocl_fp8) are checked against an exact emulation of the kernel: Q e4m3 hi per query, K / V from the
+// caches the run left behind, online softmax over 128-key tiles with P' = e4m3(f16(exp2(s - max + 8))). GENERATE (sdpa_ocl_decode,
+// f16 math on the dequantized cache) is checked against f32 attention on the same dequantized cache. A sliding window keeps the
+// keys in (query - window, query]; a query in an image group (token_type_ids 1) also keeps every key of its group. The new
+// tokens' cache rows are checked against the writer's formula.
+class paged_attention_fp8_kv_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_fp8_kv_test, matches_emulation) {
+    if (!cldnn::paged_attention::fp8_kv_cache_supported(engine.get_device_info()))
+        GTEST_SKIP() << "no native e4m3 on this device";
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+    auto result = run_gpu_inference(pam, p);
+
+    const int H = p.num_heads, HK = p.num_kv_heads, D = p.k_head_size, DV = p.v_head_size, BS = p.block_size;
+    const int group = H / HK;
+    size_t total_q = 0;
+    bool generate = true;
+    for (const auto& s : p.subsequences) {
+        total_q += s.num_tokens;
+    }
+    generate = total_q == p.subsequences.size();
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
+    ASSERT_NE(entries.find(generate ? "sdpa_ocl_decode" : "sdpa_ocl_fp8"), std::string::npos) << "kernels: " << entries;
+
+    cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> kc(result.key_cache_mem, tests::get_test_stream());
+    cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> vc(result.value_cache_mem, tests::get_test_stream());
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> out(result.outputs.at("output_data").get_memory(), tests::get_test_stream());
+    auto page = [&](const uint8_t* cache, int seq, int token, int kv, int hs) {
+        const int blk = pam.block_indices[pam.block_indices_begins[seq] + token / BS];
+        return cache + (static_cast<size_t>(blk) * HK + kv) * (hs + 4) * BS;
+    };
+    auto code = [&](const uint8_t* cache, int seq, int token, int kv, int hs, int d) {
+        return page(cache, seq, token, kv, hs)[pa_fp8::page_byte(cache == vc.data(), token % BS, d, hs)];
+    };
+    auto dequant = [&](const uint8_t* cache, int seq, int token, int kv, int hs) {
+        float dq;
+        std::memcpy(&dq, page(cache, seq, token, kv, hs) + static_cast<size_t>(BS) * hs + 4 * (token % BS), 4);
+        return dq;
+    };
+
+    // 1) The new tokens' rows: the writer's formula. The K multiplier comes from a division that need not be correctly
+    // rounded, so the codes are compared with the multiplier the stored scale implies when the two differ.
+    size_t row_mismatch = 0, m_differs = 0;
+    for (size_t i = 0; i < p.subsequences.size(); ++i) {
+        const int past = p.subsequences[i].past_len;
+        for (int t = past; t < past + p.subsequences[i].num_tokens; ++t) {
+            for (int kv = 0; kv < HK; ++kv) {
+                for (int is_value = 0; is_value < 2; ++is_value) {
+                    const int hs = is_value ? DV : D;
+                    const auto& src = is_value ? pam.value_data[i] : pam.key_data[i];
+                    const ov::float16* row = src.data() + (static_cast<size_t>(t) * HK + kv) * hs;
+                    const uint8_t* cache = is_value ? vc.data() : kc.data();
+                    std::vector<uint8_t> expect(hs);
+                    float dq_expect = 0.f;
+                    pa_fp8::encode_row(row, hs, is_value != 0, expect.data(), dq_expect);
+                    const float dq = dequant(cache, static_cast<int>(i), t, kv, hs);
+                    if (!is_value && dq != dq_expect && dq_expect != 0.f) {
+                        ++m_differs;
+                        const float m = pa_fp8::f16r(1.f / dq);
+                        for (int d = 0; d < hs; ++d)
+                            expect[d] = pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(row[d]) * m), false);
+                        if (std::fabs(dq - dq_expect) > 4e-3f * dq_expect)
+                            ++row_mismatch;
+                    } else if (dq != dq_expect) {
+                        ++row_mismatch;
+                    }
+                    for (int d = 0; d < hs; ++d)
+                        if (code(cache, static_cast<int>(i), t, kv, hs, d) != expect[d]) {
+                            ++row_mismatch;
+                            break;
+                        }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(row_mismatch, 0u) << "cache rows that differ from the writer's formula (" << m_differs << " K rows with another multiplier)";
+
+    // 2) Attention.
+    const double scale = p.runtime_scale_multiplier.has_value() ? static_cast<double>(pa_fp8::f16r(pam.get_default_scale()))
+                                                                : static_cast<double>(pam.get_default_scale());
+    const double scale_log2 = static_cast<double>(static_cast<float>(scale) * 1.4426950408889634f);
+    size_t bad = 0, checked = 0;
+    double worst = 0.0;
+    for (size_t i = 0; i < p.subsequences.size(); ++i) {
+        const int past = p.subsequences[i].past_len, q = p.subsequences[i].num_tokens, k = past + q;
+        for (int h = 0; h < H; ++h) {
+            const int kv = h / group;
+            for (int qi = 0; qi < q; ++qi) {
+                const ov::float16* qrow = pam.query_data[i].data() + (static_cast<size_t>(qi) * H + h) * D;
+                const int qpos = past + qi;
+                const int key_lo = p.sliding_window_size > 0 ? std::max(0, qpos - p.sliding_window_size + 1) : 0;  // first key kept
+                // The query's image group [grp_lo, grp_hi) in key coordinates (empty for a text token).
+                int grp_lo = 0, grp_hi = 0;
+                if (p.token_type_ids.has_value() && !p.token_type_ids->empty()) {
+                    auto type = [&](int t) {
+                        return (*p.token_type_ids)[pam.subsequence_begins[i] + t];
+                    };
+                    if (type(qi) == 1) {
+                        int lo = qi, hi = qi + 1;
+                        while (lo > 0 && type(lo - 1) == 1)
+                            --lo;
+                        while (hi < q && type(hi) == 1)
+                            ++hi;
+                        grp_lo = past + lo;
+                        grp_hi = past + hi;
+                    }
+                }
+                auto visible = [&](int j) {
+                    return (j >= key_lo && j <= qpos) || (j >= grp_lo && j < grp_hi);
+                };
+                const int key_end = std::max(qpos + 1, grp_hi);
+                std::vector<double> o(DV, 0.0), mag(DV, 0.0), amb(DV, 0.0);
+                if (generate) {
+                    // f32 softmax over the dequantized cache (the decode kernel keeps Q in f16).
+                    std::vector<double> s(qpos + 1);
+                    double mx = -INFINITY;
+                    for (int j = key_lo; j <= qpos; ++j) {
+                        double acc = 0.0;
+                        for (int d = 0; d < D; ++d)
+                            acc += static_cast<double>(qrow[d]) * pa_fp8::e4m3_val(code(kc.data(), static_cast<int>(i), j, kv, D, d));
+                        s[j] = acc * dequant(kc.data(), static_cast<int>(i), j, kv, D) * scale;
+                        mx = std::max(mx, s[j]);
+                    }
+                    double l = 0.0;
+                    for (int j = key_lo; j <= qpos; ++j) {
+                        const double pj = std::exp(s[j] - mx);
+                        l += pj;
+                        for (int d = 0; d < DV; ++d) {
+                            const double t = pj * pa_fp8::e4m3_val(code(vc.data(), static_cast<int>(i), j, kv, DV, d));
+                            o[d] += t;
+                            mag[d] += std::fabs(t);
+                        }
+                    }
+                    for (int d = 0; d < DV; ++d) {
+                        o[d] /= l;
+                        mag[d] /= l;
+                    }
+                } else {
+                    // The kernel's tiles: 128 keys from key 0, a running max in log2 units, P' with the 2^8 offset.
+                    float amax = 0.f;
+                    for (int d = 0; d < D; ++d)
+                        amax = std::max(amax, std::fabs(static_cast<float>(qrow[d])));
+                    const float mq = amax > 0.f ? pa_fp8::f16r(std::fmin(448.f / amax, 65504.f)) : 1.f;
+                    const double sq = amax > 0.f ? static_cast<double>(1.f / mq) : 0.0;
+                    // Q = hi = e4m3(f16(q m)), the kernel's default. SDPA_OCL_FP8_Q_LO=1 (debug builds) adds
+                    // lo = e4m3(f16(q m - hi)) from the exact product (the kernel's fma) with the same multiplier; q_lo
+                    // emulates it. Both differences below are exact in double and in float.
+                    constexpr bool q_lo = false;
+                    std::vector<double> cq(D);
+                    for (int d = 0; d < D; ++d) {
+                        const double qm = static_cast<double>(qrow[d]) * static_cast<double>(mq);
+                        const double hi = pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(qm)), false));
+                        const double lo =
+                            pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(qm - hi)), false));
+                        cq[d] = q_lo ? hi + lo : hi;
+                    }
+                    double m_run = -INFINITY, l = 0.0;
+                    for (int k0 = 0; k0 < key_end; k0 += 128) {
+                        const int k1 = std::min(k0 + 128, key_end);
+                        std::vector<double> s(k1 - k0, -INFINITY);
+                        double tmax = -INFINITY;
+                        for (int j = k0; j < k1; ++j) {
+                            if (!visible(j))
+                                continue;
+                            double acc = 0.0;
+                            for (int d = 0; d < D; ++d)
+                                acc += cq[d] * pa_fp8::e4m3_val(code(kc.data(), static_cast<int>(i), j, kv, D, d));
+                            s[j - k0] = acc * dequant(kc.data(), static_cast<int>(i), j, kv, D) * sq * scale_log2;
+                            tmax = std::max(tmax, s[j - k0]);
+                        }
+                        // A tile without a key this query keeps leaves the state as it is (P 0, the running max unchanged).
+                        if (tmax == -INFINITY)
+                            continue;
+                        const double m_new = std::max(m_run, tmax);
+                        const double alpha = std::exp2(m_run - m_new);
+                        m_run = m_new;
+                        l *= alpha;
+                        for (int d = 0; d < DV; ++d) {
+                            o[d] *= alpha;
+                            mag[d] *= alpha;
+                            amb[d] *= alpha;
+                        }
+                        for (int j = k0; j < k1; ++j) {
+                            if (!visible(j))
+                                continue;
+                            const double pj = std::exp2(s[j - k0] - (m_new - 8.0));
+                            l += pj;
+                            const double pq = pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(pj)), false));
+                            // The kernel's exp2 is native and its score sum f32: a P' near an e4m3 (or f16) rounding boundary may
+                            // land on the neighbouring code, which this tolerance band admits.
+                            const double p_lo = pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(pj * (1.0 - 4e-6))), false));
+                            const double p_hi = pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(pj * (1.0 + 4e-6))), false));
+                            const double p_band = std::max(std::fabs(p_hi - pq), std::fabs(pq - p_lo));
+                            for (int d = 0; d < DV; ++d) {
+                                const double v = pa_fp8::e4m3_val(code(vc.data(), static_cast<int>(i), j, kv, DV, d));
+                                o[d] += pq * v;
+                                mag[d] += std::fabs(pq * v);
+                                amb[d] += p_band * std::fabs(v);
+                            }
+                        }
+                    }
+                    (void)k;
+                    for (int d = 0; d < DV; ++d) {
+                        o[d] /= l;
+                        mag[d] /= l;
+                        amb[d] /= l;
+                    }
+                }
+                const size_t row_off = (static_cast<size_t>(pam.subsequence_begins[i] + qi) * H + h) * DV;
+                for (int d = 0; d < DV; ++d) {
+                    const double got = static_cast<double>(out[row_off + d]);
+                    const double err = std::fabs(got - o[d]);
+                    // f16 output rounding plus accumulation order (exact emulation); GENERATE also rounds Q, P and V to f16.
+                    const double tol = generate ? 2e-3 * mag[d] + 1e-3 * std::fabs(o[d]) + 1e-5
+                                                : 1e-4 * mag[d] + 1e-3 * std::fabs(o[d]) + amb[d] + 1e-6;
+                    worst = std::max(worst, mag[d] > 0 ? err / mag[d] : err);
+                    ++checked;
+                    if (!(err <= tol) && bad++ < 8)
+                        ADD_FAILURE() << "seq " << i << " head " << h << " query " << qi << " dim " << d << ": got " << got << " expected " << o[d]
+                                      << " (sum |terms| " << mag[d] << ")";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0u) << "of " << checked << " outputs, worst |err| / sum|terms| " << worst;
+}
+
+namespace {
+paged_attention_test_params fp8_case(std::vector<SubsequenceDescriptor> subsequences, int heads, int kv_heads, int head_size,
+                                     std::optional<float> gain = 8.0f, std::optional<float> runtime_scale = std::nullopt) {
+    auto c = paged_attention_test_params{std::move(subsequences), heads, kv_heads, head_size, head_size, 16, 0, ENABLE_CACHE_COMPRESSION,
+                                         ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION,
+                                         DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::f8e4m3};
+    if (runtime_scale.has_value())
+        c.runtime_scale_multiplier = runtime_scale;
+    else
+        c.logit_scale_gain = gain;
+    return c;
+}
+paged_attention_test_params fp8_shared(paged_attention_test_params c) {
+    c.shared_kv_cache = true;
+    return c;
+}
+// token_type_ids from (text, image) run lengths.
+std::vector<int> fp8_types(std::initializer_list<std::pair<int, int>> text_and_image_runs) {
+    std::vector<int> types;
+    for (const auto& [text, image] : text_and_image_runs) {
+        types.insert(types.end(), text, 0);
+        types.insert(types.end(), image, 1);
+    }
+    return types;
+}
+paged_attention_test_params fp8_empty_types(paged_attention_test_params c) {
+    c.empty_token_type_ids = true;
+    return c;
+}
+std::vector<paged_attention_test_params> fp8_kv_cases() {
+    return {
+        // PREFILL: one subsequence, a partial last tile; several subsequences of mixed lengths (and query blocks).
+        fp8_case({{300, 0}}, 8, 2, 128),
+        fp8_case({{130, 0}, {17, 0}, {257, 0}}, 8, 2, 128),
+        fp8_case({{200, 0}}, 4, 4, 64),
+        fp8_case({{150, 0}}, 4, 1, 256),
+        fp8_case({{129, 0}}, 8, 2, 128, std::nullopt, 4.0f),  // runtime scale
+        // MIXED: past keys from the cache plus new ones, unaligned past lengths, a one-token subsequence.
+        fp8_case({{64, 200}, {1, 40}, {150, 0}}, 8, 2, 128),
+        fp8_case({{37, 129}}, 8, 2, 128),
+        fp8_case({{200, 17}}, 4, 4, 64),
+        fp8_case({{64, 200}, {1, 40}, {150, 0}}, 8, 2, 256),  // head 256: longest-first workgroup order over subsequences
+        // GENERATE: one token per subsequence, partial last pages.
+        fp8_case({{1, 300}, {1, 17}}, 8, 2, 128),
+        fp8_case({{1, 129}}, 4, 1, 256),
+        // Head 512 (64-query workgroups): PREFILL with a partial last query block, MIXED, GENERATE.
+        fp8_case({{150, 0}}, 8, 1, 512),
+        fp8_case({{64, 200}, {1, 40}, {150, 0}}, 8, 1, 512),
+        fp8_case({{1, 300}, {1, 17}}, 8, 1, 512),
+        // Sliding window: workgroups with masked tiles on both sides of clear ones (window 512), a window shorter than a key
+        // tile, an unaligned one at head 512; MIXED with pasts longer and shorter than the window; GENERATE.
+        with_sliding_window(fp8_case({{1200, 0}}, 4, 1, 256), 512),
+        with_sliding_window(fp8_case({{300, 0}}, 8, 2, 128), 100),
+        with_sliding_window(fp8_case({{700, 0}}, 8, 1, 512), 300),
+        with_sliding_window(fp8_case({{64, 600}, {1, 40}, {150, 0}}, 4, 1, 256), 256),
+        with_sliding_window(fp8_case({{1, 700}, {1, 100}}, 4, 1, 256), 512),
+        // A layer reading the cache another layer has written (write_kv_cache false): PREFILL, MIXED with a window, GENERATE.
+        fp8_shared(fp8_case({{150, 0}}, 8, 1, 512)),
+        fp8_shared(with_sliding_window(fp8_case({{64, 600}}, 4, 1, 256), 512)),
+        fp8_shared(fp8_case({{1, 300}}, 8, 1, 512)),
+        // Image groups (token_type_ids): one across a query-block boundary, one that starts before the window of the first
+        // query of its blocks, MIXED with two subsequences, head 512 (64-query blocks), text only, and an empty tensor.
+        with_token_type_ids(fp8_case({{300, 0}}, 4, 1, 256), fp8_types({{100, 80}, {120, 0}})),
+        with_sliding_window(with_token_type_ids(fp8_case({{400, 0}}, 4, 1, 256), fp8_types({{100, 200}, {100, 0}})), 32),
+        with_token_type_ids(fp8_case({{150, 300}, {40, 0}}, 8, 2, 128), fp8_types({{20, 100}, {30, 0}, {10, 25}, {5, 0}})),
+        with_token_type_ids(fp8_case({{200, 0}}, 8, 1, 512), fp8_types({{30, 100}, {70, 0}})),
+        with_token_type_ids(fp8_case({{300, 0}}, 8, 2, 128), fp8_types({{300, 0}})),
+        fp8_empty_types(fp8_case({{300, 0}}, 8, 2, 128)),
+        // GENERATE with last pages of 3, 7, 11 and 15 keys: every byte count of the decode V mask's last dword; head 64.
+        fp8_case({{1, 34}, {1, 6}, {1, 42}, {1, 270}}, 8, 2, 128),
+        fp8_case({{1, 34}, {1, 6}, {1, 42}, {1, 270}}, 8, 2, 64),
+    };
+}
+}  // namespace
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_fp8_kv, paged_attention_fp8_kv_test, ::testing::ValuesIn(fp8_kv_cases()));
+
+// Timing only (21 runs, no reference; read the kernel times with cliloader -d -dv): one 4096-token PREFILL, 32 / 8 heads, head
+// 128 and 256, on the f8e4m3 cache (sdpa_ocl_fp8) and on the u4 cache (sdpa_ocl PREFILL reads the f16 inputs). Not in the smoke
+// filters.
+namespace {
+std::vector<paged_attention_test_params> fp8_perf_cases() {
+    std::vector<paged_attention_test_params> cases;
+    for (const int head_size : {128, 256}) {
+        auto f8 = fp8_case({{4096, 0}}, 32, 8, head_size);
+        f8.run_reference = false;
+        auto u4 = paged_attention_test_params{{{4096, 0}}, 32, 8, head_size, head_size, 16, 0, ENABLE_CACHE_COMPRESSION,
+                                              ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION,
+                                              DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4};
+        u4.run_reference = false;
+        cases.push_back(f8);
+        cases.push_back(u4);
+    }
+    return cases;
+}
+}  // namespace
+INSTANTIATE_TEST_SUITE_P(perf_paged_attention_fp8_kv, paged_attention_test, ::testing::ValuesIn(fp8_perf_cases()));

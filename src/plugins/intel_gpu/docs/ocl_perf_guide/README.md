@@ -1,9 +1,10 @@
 # Intel Xe OpenCL kernel guide: development, optimization and debugging
 
 A guide for writing, optimizing and debugging OpenCL kernels of the OpenVINO intel_gpu plugin on Intel Xe GPUs with
-XMX (Xe2 and Xe-HPG). It covers DPAS/XMX use and tiling, the memory path (2D block IO, prefetch, barriers), numerics of
-quantized data, register spill and ISA analysis, A/B and benchmark methodology, performance-gap investigation,
-profiling tools, inline vISA, and general lessons for new kernels. It does not depend on any particular kernel.
+XMX (Xe2 and Xe-HPG, and fp8 on Xe3p). It covers DPAS/XMX use and tiling, the memory path (2D block IO, prefetch,
+barriers), numerics of quantized data, register spill and ISA analysis, A/B and benchmark methodology, performance-gap
+investigation, profiling tools, inline vISA, general lessons for new kernels, and fp8 (e4m3) kernels. It does not depend
+on any particular kernel.
 
 The material was learned while building and tuning an attention kernel family. Where an example helps, it appears as a
 self-contained case box:
@@ -13,7 +14,9 @@ self-contained case box:
 Conventions:
 
 - Hardware: **B580** = Arc B580 and **B70** = Arc Pro B70 (both Xe2, SG16), **A770** / **DG2** = Arc A770 (Xe-HPG,
-  SG8). `bmg` / `dg2` are the `ocloc -device` names.
+  SG8). `bmg` / `dg2` are the `ocloc -device` names. **Xe3p** = an Xe3p dGPU with native e4m3 DPAS and conversions
+  (gfx 35.11, SG16; `ocloc -device 35.11.0`). Its measurements are not published: Xe3p cases give the direction of a
+  result and the lesson, without numbers.
 - **MEASURED** = measured on that hardware; **ASSUMED** = derived from code, static ISA or a model, not measured.
   A number without a device in its sentence carries the device of its section or case.
 - Section numbers are stable identifiers. Gaps in the numbering are intentional, so references stay valid.
@@ -31,6 +34,7 @@ Conventions:
 | [07-profiling-tool-cookbook.md](07-profiling-tool-cookbook.md) | commands, interpretation limits and traps of cliloader, standalone harnesses, VTune, GTPin, IGC dump / ocloc / iga64, cycle counters, microbenchmarks, timing discipline, GPU clock and power |
 | [08-inline-visa-asm.md](08-inline-visa-asm.md) | when inline vISA (`__asm__` with `.decl` / alias / `lsc_load` / `dpas`) helps, syntax, verified patterns, verifier constraints, what broke, verification protocol |
 | [09-general-lessons-for-new-kernels.md](09-general-lessons-for-new-kernels.md) | bottleneck decision tree, effect sizes, design principles, accuracy and experiment discipline, tool pitfalls, checklist for a new kernel |
+| [10-fp8-e4m3-kernels.md](10-fp8-e4m3-kernels.md) | fp8 (e4m3) kernels on Xe3p: device gate and toolchain traps, built-ins and operand layouts, format traps (NaN, no Inf, exact widen), scale choice and `hi` + `lo` split, conversion cost, masks and register allocation, when e4m3 DPAS pays, verification, checklist |
 
 Agent skills that route to these chapters:
 [`ov-gpu-kernel-design`](../../../../../.claude/skills/ov-gpu-kernel-design/SKILL.md) (writing, modifying or porting a
@@ -67,6 +71,12 @@ A/B, accuracy checks, performance claims). The skills hold no rules of their own
 | cliloader, VTune, GTPin, cycle counters, microbenchmarks, standalone harness | 07 |
 | inline vISA | 08 |
 | starting a new kernel | 09 |
+| register allocation mode (`//.RA type`), hybrid vs graph coloring, removal ceilings | 04 (§4.4.2, §4.11) |
+| cost of rows outside a 2D surface (Xe3p), read-ahead of staged operands | 02 (§4.1, §7.7, §11) |
+| kernel A/B inside a model run (cliloader source / option injection), plugin-only e2e A/B | 07 (§7.1) |
+| inputs in host memory on a dGPU (model metadata, unit-test buffers) | 05 (§5.3 E33-E34) |
+| fp8 (e4m3): device gate, built-ins, operand layouts, scales, conversions, verification | 10 |
+| strided e4m3 widen / pack in inline vISA | 08 (§8.3), 10 (§10.5) |
 
 ## Before you read
 

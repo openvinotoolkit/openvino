@@ -1149,7 +1149,11 @@ KERNEL(pa_sdpa_finalization_stage)(
 #if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
     OPTIONAL_SHAPE_INFO_ARG
 #endif
+#if PA_DEVICE_META
+    const __global int* meta,
+#else
     const __global INPUT3_TYPE* past_lens,
+#endif
 #if MULTI_TOKENS_PROCESSING
     const __global INPUT6_TYPE* subsequence_begins,
 #endif
@@ -1171,6 +1175,10 @@ KERNEL(pa_sdpa_finalization_stage)(
     const __global int* gws_subseq_mapping,
 #endif
     const uint total_partitions_num) {
+#if PA_DEVICE_META
+    // Device copy of the subsequence metadata (paged_attention_opt.cpp, fp8_meta_ints()): past_lens may sit in host memory.
+    const __global int* past_lens = meta + meta[1];
+#endif
     const uint seq_idx = get_global_id(0);
     const uint head_num_idx = get_global_id(1);
     const uint head_size_idx = get_global_id(2);

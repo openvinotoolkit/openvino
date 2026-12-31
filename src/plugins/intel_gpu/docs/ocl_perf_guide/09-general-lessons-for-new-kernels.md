@@ -1,6 +1,6 @@
 # 09. General lessons for developing and optimising new GPU kernels
 
-From the lessons of developing DPAS attention kernels (an Xe2/B70 product path and an Xe-HPG/DG2 standalone prototype), this chapter collects only those **not specific to attention**. If the previous chapters are "what was done", this chapter is "what to do first in the next kernel (another operation, another architecture)". The supporting chapters are given in parentheses. Every quantitative value follows the hardware/MEASURED conditions of its chapter.
+From the lessons of developing DPAS attention kernels (an Xe2/B70 product path, an Xe-HPG/DG2 standalone prototype and an Xe3p fp8 path), this chapter collects only those **not specific to attention**. If the previous chapters are "what was done", this chapter is "what to do first in the next kernel (another operation, another architecture)". The supporting chapters are given in parentheses. Every quantitative value follows the hardware/MEASURED conditions of its chapter.
 
 ## 9.1 Bottleneck diagnosis decision tree
 
@@ -20,6 +20,9 @@ Symptom → what to check first → possible causes → how to confirm. A cause 
 | The ratio to the reference **drifts with problem size** (e.g. prompt length) | The clock actually reached (`act_freq`, `throttle/reasons`), time normalised by the expected growth | Power throttling (slows both arms), a working set crossing a cache size (e.g. a per-WG working set vs L3) that only one kernel cannot hide | Repeat the size sweep at a fixed clock below the power limit; VTune miss ratio / stall reasons at both ends; a value-preserving prefetch or reorder that should remove the knee (chapter 06 §6.7) |
 | **Faster in the bench, slower (or no gap) in the model** | The model's jit constants and kernel variant: stage (`__sa` = shape-agnostic), feature/layout constants | The model runs another stage (dynamic shapes, no static compile) or another variant (a feature passed as a tensor instead of a constant) | Dump the model's sources; bench that exact variant and mode; split the rule by op-level properties (chapter 06 §6.11) |
 | A prefetch costs more than it saves | Line requests per prefetched byte | Prefetch granularity below the cache line (64 B wide prefetch on 256 B lines: each line requested 4 times) | Stride sweep 64/128/256 B; L3-only vs L1+L3 at the same stride (chapter 02 §7.6) |
+| A lower-precision DPAS (e4m3, int8) gains far less than its DPAS rate | Instructions per tile next to the DPAS (conversions, moves, softmax math), `//.RA type` | Loop limited by ALU issue, conversion moves, graph-coloring allocation | Halve the higher-precision DPAS as a probe (if the time barely moves, the DPAS is not the limit); count the conversion moves in the ISA (chapter 10 §10.5, §10.7) |
+| A "removal ceiling" is slower than a real variant, or a small source change swings the whole kernel | `//.RA type` and `numGRF` of both arms | The allocation mode or the GRF count changed | Compare at equal GRF; change one candidate at a time (chapter 04 §4.4.2, §4.11 #9) |
+| On a dGPU a kernel is slow in gtests only, or in every layer whatever the shape | Where its inputs live (`cliloader -h` USM allocation calls) | Inputs in USM host / shared memory | `OV_GPU_DISABLE_USM=1` for gtest timing; one device copy of small metadata per execute (chapter 05 E33, E34) |
 
 ## 9.2 Where the gains came from (a sense of the ordering of effect sizes)
 
@@ -67,6 +70,10 @@ Once a kernel is faster than its reference, the last 10% can sit at the large-si
 21. **Threads that write the same cache lines should not write them in the same order.** 16 partitions storing 8 B each into the same 128 B rows queued on the lines; starting each at a different row took the dispatch from 5.75 to 5.03 us. Co-locating them in one workgroup had not helped (chapter 02 §10.2-10.3).
 22. **Do not let a register cap shrink the amortization factor.** Capping the rows per workgroup to avoid spill kept the spill at 0 but made every input block be read (group size / rows) times, a cost that grows with the problem size (an attention decode kernel at head 512: 1 row, 1.13x the reference at 133K). What filled the registers was invariant data (one operand, per-channel scales); moving it to SLM and streaming the scales let 8 rows fit with no spill, bit-identical, 0.84-0.99x the reference (chapter 01 §8.4). A ratio to the reference that grows with the problem size points at work that scales with it.
 23. **A load every subgroup repeats inside the inner loop is a latency chain, whatever the instruction count says.** Each subgroup loaded each block's scale/zp per chunk, outside the data prefetch; loading it once in the subgroup that owns the block and staging it in SLM took a latency-bound workgroup from 38 to 24 us (chapter 01 §8.4).
+24. **Count what the loop issues before choosing a lower-precision DPAS.** A faster DPAS helps only a loop limited by the DPAS. In the fp8 attention kernels on Xe3p the loops were limited by ALU issue, and the gains came from removed moves and fewer bytes; at small M, e4m3 DPAS was not faster than f16 DPAS on widened operands and would have cost accuracy (chapter 10 §10.7).
+25. **Let the producer write the consumer's operand layout.** A cache writer that stores 8-bit V VNNI-blocked lets one 1D block read give the DPAS operand, instead of a 32-row transform read that is half outside 16-row pages, which is not free (chapter 10 §10.2, chapter 02 §11). The writer pays once per element; every reader saves on every read.
+26. **Write masks and guards branch-free, then read the allocation mode.** Use clamp, shift and select instead of nested ternaries: a uniform branch per tile can move the whole kernel to graph-coloring allocation. The trigger is kernel-specific (in one kernel the branches set the mode, in another the conversion temporaries did), so read `//.RA type` after each change instead of assuming (chapter 04 §4.4.2).
+27. **Make conversions land in place.** When the operand layout after a conversion differs from the one the conversion produces, IGC adds moves per element; a strided vISA `mov` converts and places in one instruction, bit-identically (chapter 08 §8.3, patterns 6-7).
 
 ## 9.4 Accuracy verification discipline
 
@@ -119,6 +126,9 @@ Once a kernel is faster than its reference, the last 10% can sit at the large-si
 | a driver upgrade between baseline and experiment | every older number is stale (IGC 2.36 -> 2.41 made the reference attention kernel ~40% faster at one shape and turned a KV-cache writer from 0.75-0.86x the baseline build into 1.3-1.6x) | re-measure the baseline under the installed driver; read `SPILL=`/`TPM=` on every kernel first |
 | the final image of a diffusion model as an accuracy oracle | 17-20 dB PSNR between any two kernels (baseline vs old development build too): chaotic amplification, no information | one denoiser call on identical inputs vs CPU f32 (chapter 03 §9.2) |
 | a test baseline older than a rebase | upstream tests that assert a removed kernel's name look like new FAILs | rerun the filter on HEAD, compare failure names (chapter 05 E31) |
+| fp8 code built for a device without native e4m3 | it can build (another IP of the same family) and compute wrong results; IGC-internal built-in names miscompiled silently after a rename | host gate by IP version, documented SPIR-V names, `:hf8` operands in the ISA (chapter 10 §10.1) |
+| cliloader source injection with stale dumps | no program matches, the run silently uses the built-in kernel | count the "Injecting source file" lines; re-dump after every plugin rebuild and per model (chapter 07 §7.1) |
+| gtest kernel times on a dGPU | inputs read from host memory: times invalid | `OV_GPU_DISABLE_USM=1` or a device copy (chapter 05 E34) |
 
 ## 9.7 Checklist for starting the next kernel
 
@@ -132,3 +142,4 @@ Once a kernel is faster than its reference, the last 10% can sit at the large-si
 8. Leave the results, failures, coverage holes and reproduction commands in the project notes, together with the source hashes.
 9. Product integration is a separate step: dispatch confirmation (census), accuracy gtest (including sharp inputs), SG16/other-architecture byte-identity, e2e.
 10. If asm/native is needed, put chapter 08's checklist and a post-integration maintainability review into the plan.
+11. For an fp8 (e4m3) kernel, also go through chapter 10 §10.9 (device gate, scales, layouts, conversions, masks, verification).

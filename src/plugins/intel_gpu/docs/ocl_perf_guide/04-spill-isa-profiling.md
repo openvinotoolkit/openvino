@@ -17,6 +17,7 @@ The numbers come from development measurements of DPAS attention kernels and KV-
 3. **Static ISA and runtime timing play different roles.** The ISA dump shows the machine-code structure; cliloader device time judges performance. Attributing by removing a specific operation with a code toggle can change what is being observed, because IGC reschedules/reallocates the whole program (removing only the dequant of an int8 operand path made it slower, 28.1 -> 32.9 us, B580 MEASURED).
 4. **A/B without rebuilding**: compile the runtime-dumped jit prelude (`OV_GPU_DUMP_SOURCES_PATH`, needs a `-DENABLE_DEBUG_CAPS=ON` build) + the working-tree `.cl` with `ocloc` (an ocloc splice). The ISA was confirmed byte-identical to the runtime IGC dump (§4.6).
 5. **A plain `inline` helper changes the IGC optimization pipeline itself.** Only `__attribute__((always_inline))` gives ISA identical to the inlined code (§4.8).
+6. **Read the register allocation mode of every arm.** IGC falls back from hybrid to graph-coloring allocation for the whole kernel (uniform branches, long live ranges, conversion temporaries), which also reschedules unchanged loops; compare `//.RA type` and `numGRF` before attributing a change (§4.4.2).
 
 ---
 
@@ -173,6 +174,28 @@ Xe2 ISA syntax (B70/B580): memory uses LSC opcodes, not `send` (`load.ugm.d8u32.
 
 ### 4.4.1 Region profile (splitting the ISA into regions)
 Split the loop body into regions using landmark instructions (first dpas, `math.exp`, SLM barrier `send`, `store.slm`) and compute instruction ratios (e.g. in an attention loop: first matmul dpas L4119-4661, exp L5161-5252, second matmul dpas L5459-6433). This is a **static instruction count**, not time. As in §4.11 below, there are cases where static counts and time disagree, so always confirm with ablation/measurement.
+
+### 4.4.2 Register allocation mode (`//.RA type`)
+
+The header of the IGC `.asm` dump names the register allocator that produced the kernel (`//.RA type`) and the GRF count
+(`numGRF` in `//.thread_config`). IGC tries its hybrid allocator first (`HYBRID_BC_RA`) and falls back to graph coloring
+(`GRAPH_COLORING_FF_BC_RA`, `GRAPH_COLORING_FF_RA`, `..._SPILL` with spill) **for the whole kernel**. The fallback also changes
+the schedule of loops that did not change.
+
+| Seen trigger (Xe3p, IGC 2.43) | Fix that restored hybrid allocation |
+|---|---|
+| Many uniform branches: a page-tail mask written as nested ternaries gave a branch per page and dword in every masked tile | Branch-free mask (clamp, shift, select; chapter 10 §10.6) |
+| Operands live across two loops (loop-carried pressure), even after the peak pressure was lowered | Keep them only through the loop that needs them; reread them from local memory in the other loop |
+| The byte-split and interleave temporaries of builtin e4m3 conversions | Strided vISA conversions (chapter 08 §8.3, pattern 6) |
+
+- The trigger is kernel-specific: the same branch shape set the mode in one kernel and not in another (chapter 10 §10.6).
+  Change one candidate at a time and read the line after each change, on every program the change reaches (head sizes, M).
+- Read `numGRF` with it. Automatic GRF selection can pick a different count for each variant; force it with
+  `-cl-intel-128-GRF-per-thread` / `-cl-intel-256-GRF-per-thread` (for an injected program through its options file, chapter 07
+  §7.1) to compare variants at equal GRF as well as with the compiler's own choice.
+- `IGC_VISAOptions=-dumpRPE` writes the per-instruction register pressure (`.rpe`), but only when graph coloring runs.
+
+> **Case (attention prefill kernel, Xe3p, MEASURED, no numbers):** the slow builds of the kernel were the graph-coloring ones, and every fix that restored hybrid allocation (a branch-free mask, a shorter live range of extra operands) was faster; a variant with lower peak pressure but operands still live across both loops stayed in graph-coloring mode.
 
 ---
 
@@ -354,6 +377,7 @@ Cases from a per-channel u4/i8 KV-cache writer kernel (B70 MEASURED):
 5. With `__attribute__((reqd_work_group_size(1,1,SUBGROUP_SIZE)))`, every enqueue with `lws[2] != 16` gets `CL_INVALID_WORK_GROUP_SIZE(-54)`. Diagnosis: `clGetKernelWorkGroupInfo(CL_KERNEL_COMPILE_WORK_GROUP_SIZE)` (a 40-line standalone query).
 6. **Static instCount is not the metric**: the fixed u4 kernel has +643 static instructions and is faster. The dynamic count is the metric — pinning the runtime position argument to a literal so that all loop bounds are compile-time predicted the real-model decode ratio within 0.7 pp.
 7. IGC **peels** the first iteration of a loop (52 dpas = 2 x 26 in one kernel). When counting dpas, the steady-state body is half.
+8. **Full unroll has a size limit.** `#pragma unroll` on a loop whose unrolled body is large is silently not honoured: no warning, the loop stays rolled. A key loop with three pass-specialised copies (masked, clear, masked) under `#pragma unroll` stayed one rolled loop with the mask code in every tile, while two copies unrolled (Xe3p, IGC 2.43). Fix: keep big specialised bodies at two copies and wrap them in a rolled outer loop (`#pragma unroll 1`) over the segments, each segment running only its copy. After a change that grows the body or the trip count, count the loops and their instruction sizes in the `.asm` dump (backward branches, §4.4).
 
 ---
 
@@ -388,6 +412,7 @@ Cases from a per-channel u4/i8 KV-cache writer kernel (B70 MEASURED):
    4 candidate fixes were **falsified by measurement**: (1) co-locating the threads that share sectors in one workgroup (1/2/4/8/16 subgroups per WG): no gain at all (2 subgroups +479 ns): **Xe2 does not merge sub-line writes from different threads**, (2) compile-time unroll+predication 3700 -> 3618 (2%), (3) 16 -> 8 partitions improves the ratio (0.90) but worsens the absolute (4337 vs 3700), (4) a partition-tiled layout was rejected because every reader would need rewriting. The ceiling is 986 ns/dispatch (0.024 ms/token): reaching it needs SLM staging + barrier, so the practical gain is parity, and no production code was changed. Lessons: "an improving ratio can hide a worsening absolute" (8 partitions); when the access *pattern* changes, the metric is sectors per thread, which ISA counts do not show.
 7. **Fewer instructions can mean more spill**: lowering a jit depth parameter 8/6/5 dropped instCount 7043 -> 5808 -> 5631 while spill *increased* monotonically 2688 -> 13568 -> 16064 (a scalar-fallback path only). These are **ocloc static values, not measured on the device** (an ASSUMED risk).
 8. **The reliability of ocloc spill prediction is inconsistent** (see §4.2): one splice matched 2688 B exactly, whereas 4 candidates of a 256-GRF tiling sweep had ocloc spill=0 but 3.3k-19k B runtime spill, and likewise two configs of §4.9-D. The cause of the mismatch was not determined (ASSUMED: possibly build option/internal option differences; not re-verified for spill with the production internal options). Rule: trust only the runtime `SPILL=`.
+9. **A removal "ceiling" can be slower than a real variant.** To bound the gain of a cheaper conversion, a variant with the conversion removed entirely (wrong numbers, loads kept alive) was measured as the ceiling. It was slower than the cheaper real conversion: the removal left the kernel in graph-coloring mode at a lower GRF count, while the real variant got hybrid allocation at a higher one, with all loads issued back to back (Xe3p, attention decode kernel). Before reading a removal as a ceiling, compare `//.RA type` and `numGRF` of the arms (§4.4.2); a ceiling in another allocation mode bounds nothing.
 
 ---
 

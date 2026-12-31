@@ -89,6 +89,12 @@ struct paged_attention : public primitive_base<paged_attention> {
         return sdpa_ocl_selected(info) && info.arch != gpu_arch::xe_hpg;
     }
 
+    // The f8e4m3 KV cache needs native e4m3 DPAS and conversions (gfx 35.11). Other devices compile the same e4m3 code without
+    // an error and compute wrong results, so they must never get it (docs/sdpa_ocl.md, "FP8 KV cache").
+    static bool fp8_kv_cache_supported(const device_info& info) {
+        return sdpa_ocl_decode_reader_available(info) && info.gfx_ver.major == 35 && info.gfx_ver.minor == 11;
+    }
+
     paged_attention() : primitive_base("", {}) {}
 
     paged_attention(const primitive_id& id,

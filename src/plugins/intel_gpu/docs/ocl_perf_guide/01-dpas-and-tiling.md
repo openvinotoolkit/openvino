@@ -26,6 +26,7 @@ Notation
 | f16 | `intel_sub_group_f16_f16_matrix_mad_k16(A, B, acc)` |
 | bf16 | `intel_sub_group_bf16_bf16_matrix_mad_k16(A, B, acc)` |
 | Others | i8/u8 `k32`, i4/u4 `k64`, split-matrix variants (Khronos spec; split-matrix is DG2-only) |
+| e4m3 (Xe3p) | `__spirv_SubgroupMatrixMultiplyAccumulateINTEL(32, A, B, acc, 0x4000 \| 0x8000)`, hand-declared; layouts and device gate in chapter 10 §10.1-§10.2 |
 
 Pragmas: `#pragma OPENCL EXTENSION <ext> : enable` for `cl_intel_subgroup_matrix_multiply_accumulate`, `cl_intel_subgroups`,
 `cl_intel_subgroups_short`, and `cl_intel_subgroup_2d_block_io` only when `SUBGROUP_SIZE == 16` (Xe-HPG has no 2D block IO, §11.1).
