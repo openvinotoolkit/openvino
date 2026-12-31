@@ -25,18 +25,46 @@ void ov::npuw::function::patch_broadcast_constants(const std::shared_ptr<ov::Mod
         }
         // Inspect the constant
         auto shape_source = op->input(1).get_source_output().get_node_shared_ptr();
-        if (!ov::is_type<ov::op::v0::Constant>(shape_source)) {
+        const bool is_const_source = ov::is_type<ov::op::v0::Constant>(shape_source);
+        // A computed target shape (e.g. the GQA expand of granite-4.0-h: Concat(..., Add(past_len, q_len), ...))
+        // is folded and replaced only for BIDIRECTIONAL Broadcast, where a target of 1 keeps the input's length.
+        const bool is_bidirectional = ov::as_type_ptr<ov::op::v3::Broadcast>(op)->get_broadcast_spec().m_type ==
+                                      ov::op::BroadcastType::BIDIRECTIONAL;
+        auto shape_const =
+            (is_const_source || is_bidirectional) ? ov::util::get_constant_from_source(op->input_value(1)) : nullptr;
+        if (!shape_const) {
             LOG_WARN("SDPA Broadcast's 2nd input is not Const: " << shape_source << ", skipping");
             continue;
         }
 
-        auto shape_const = std::dynamic_pointer_cast<ov::op::v0::Constant>(shape_source);
         auto shape_values = shape_const->cast_vector<int32_t>();
-        for (auto&& d : shape_values) {
-            //  Assume the context length is the mask's innermost dimension
-            if (static_cast<std::size_t>(d) == target_length) {
-                d = 1;
+        const auto input_shape = op->get_input_partial_shape(0);
+        // A computed target keeps the dimensions which the Broadcast expands (absent or 1 in the input, e.g. the
+        // GQA group dimension), even if their value equals the context length.
+        const auto is_expanded_dim = [&](std::size_t target_dim) {
+            if (input_shape.rank().is_dynamic()) {
+                return false;
             }
+            // The input shape is aligned with the trailing dimensions of the target shape
+            const auto input_dim = static_cast<int64_t>(target_dim) + input_shape.rank().get_length() -
+                                   static_cast<int64_t>(shape_values.size());
+            return input_dim < 0 || input_shape[static_cast<std::size_t>(input_dim)] == 1;
+        };
+        bool patched = false;
+        for (std::size_t i = 0; i < shape_values.size(); ++i) {
+            //  Assume the context length is the mask's innermost dimension
+            if (static_cast<std::size_t>(shape_values[i]) != target_length) {
+                continue;
+            }
+            if (!is_const_source && is_expanded_dim(i)) {
+                continue;
+            }
+            shape_values[i] = 1;
+            patched = true;
+        }
+        if (!is_const_source && !patched) {
+            // Keep a computed target shape that has no context dimension: it still follows the reshape.
+            continue;
         }
         auto new_const = std::make_shared<ov::op::v0::Constant>(shape_const->get_element_type(),
                                                                 shape_const->get_shape(),
