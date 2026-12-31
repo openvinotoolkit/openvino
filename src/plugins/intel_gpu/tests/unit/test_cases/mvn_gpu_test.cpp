@@ -173,15 +173,28 @@ void mvn_check_cpu_reference(cldnn::memory::ptr input, cldnn::memory::ptr output
         return across ? b : b * C + f;
     };
 
-    // Two-pass reference (matches the two-pass kernel structure): sums, then variances.
-    std::vector<float> group_sum(across ? B : B * C, 0.f);
+    // Offsets are integers, so computing each one once and reusing it is exact. The input
+    // offset is needed in three passes and the output offset in one; without the tables
+    // layout::get_linear_offset was called 4 times per element.
+    std::vector<size_t> in_offs(B * C * S);
+    std::vector<size_t> out_offs(B * C * S);
     for (size_t b = 0; b < B; ++b)
         for (size_t f = 0; f < C; ++f)
             for (size_t s = 0; s < S; ++s) {
                 const size_t x = s % X;
                 const size_t y = (s / X) % Y;
                 const size_t z = s / (X * Y);
-                group_sum[group_idx(b, f, s)] += static_cast<float>(in_ptr[in_off(b, f, x, y, z)]);
+                const size_t idx = (b * C + f) * S + s;
+                in_offs[idx] = in_off(b, f, x, y, z);
+                out_offs[idx] = out_off(b, f, x, y, z);
+            }
+
+    // Two-pass reference (matches the two-pass kernel structure): sums, then variances.
+    std::vector<float> group_sum(across ? B : B * C, 0.f);
+    for (size_t b = 0; b < B; ++b)
+        for (size_t f = 0; f < C; ++f)
+            for (size_t s = 0; s < S; ++s) {
+                group_sum[group_idx(b, f, s)] += static_cast<float>(in_ptr[in_offs[(b * C + f) * S + s]]);
             }
     const float divisor = static_cast<float>(across ? C * S : S);
     for (auto& g : group_sum)
@@ -191,10 +204,7 @@ void mvn_check_cpu_reference(cldnn::memory::ptr input, cldnn::memory::ptr output
     for (size_t b = 0; b < B; ++b)
         for (size_t f = 0; f < C; ++f)
             for (size_t s = 0; s < S; ++s) {
-                const size_t x = s % X;
-                const size_t y = (s / X) % Y;
-                const size_t z = s / (X * Y);
-                const float d = static_cast<float>(in_ptr[in_off(b, f, x, y, z)]) - group_sum[group_idx(b, f, s)];
+                const float d = static_cast<float>(in_ptr[in_offs[(b * C + f) * S + s]]) - group_sum[group_idx(b, f, s)];
                 group_var[group_idx(b, f, s)] += d * d;
             }
     for (auto& g : group_var)
@@ -213,12 +223,9 @@ void mvn_check_cpu_reference(cldnn::memory::ptr input, cldnn::memory::ptr output
     for (size_t b = 0; b < B; ++b)
         for (size_t f = 0; f < C; ++f)
             for (size_t s = 0; s < S; ++s) {
-                const size_t x = s % X;
-                const size_t y = (s / X) % Y;
-                const size_t z = s / (X * Y);
                 const size_t gi = group_idx(b, f, s);
 
-                float ref = static_cast<float>(in_ptr[in_off(b, f, x, y, z)]) - group_sum[gi];
+                float ref = static_cast<float>(in_ptr[in_offs[(b * C + f) * S + s]]) - group_sum[gi];
                 if (normalize_variance) {
                     const float inv = eps_inside_sqrt ? 1.f / std::sqrt(group_var[gi] + eps)
                                                      : 1.f / (std::sqrt(group_var[gi]) + eps);
@@ -249,7 +256,7 @@ void mvn_check_cpu_reference(cldnn::memory::ptr input, cldnn::memory::ptr output
                 if (shift)
                     ref += static_cast<float>((*sh_lock)[f_off(shift->get_layout(), f)]);
 
-                const float gpu = static_cast<float>(out_ptr[out_off(b, f, x, y, z)]);
+                const float gpu = static_cast<float>(out_ptr[out_offs[(b * C + f) * S + s]]);
                 const float diff = std::abs(gpu - ref);
                 float tol = std::max(0.01f, 0.02f * std::abs(ref));
                 tol = std::max(tol, 0.5f * ulp(ref));

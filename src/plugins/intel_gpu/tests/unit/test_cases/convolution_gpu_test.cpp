@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <fstream>
 #include <tuple>
+#include <stdexcept>
 
 #include "convolution/convolution_kernel_winograd_2x3_s1_fused.h"
 #include "convolution/convolution_kernel_winograd_6x3_s1_fused.h"
@@ -40,18 +41,6 @@ using namespace ::tests;
 
 namespace {
 const std::string no_bias = "";
-template<typename T>
-T kahan_summation(std::vector<T> &input) {
-    T sum = 0;
-    T c = 0;
-    for (T x : input) {
-        T y = x - c;
-        T t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    return sum;
-}
 }  // namespace
 
 template <typename InputT>
@@ -68,6 +57,25 @@ template <>
 struct convolution_accumulator<uint8_t> {
     using type = int;
 };
+
+// Offsets of a whole x-row of a layout. For these formats the offset is linear in x, so the real
+// layout::get_linear_offset is called at x=0, 1, nx/2 and nx-1 only; the rest is computed from the stride.
+// The sampled points are cross-checked, so a non-linear format fails loudly instead of reading a wrong element.
+inline void x_row_offsets(const cldnn::layout& lay, size_t b, size_t f, size_t y, size_t nx, std::vector<size_t>& out) {
+    out.resize(nx);
+    auto at = [&](size_t x) {
+        return lay.get_linear_offset(tensor(batch(b), feature(f), spatial(x, y, 0, 0)));
+    };
+    if (nx <= 4) {
+        for (size_t x = 0; x < nx; ++x) out[x] = at(x);
+        return;
+    }
+    const size_t base = at(0);
+    const size_t stride = at(1) - base;
+    for (size_t x = 0; x < nx; ++x) out[x] = base + stride * x;
+    if (at(nx / 2) != out[nx / 2] || at(nx - 1) != out[nx - 1])
+        throw std::runtime_error("Offset is not linear in x");
+}
 
 template<typename InputT, typename OutputT = InputT, typename WeightsT = InputT,  typename AccT = typename convolution_accumulator<InputT>::type>
 VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
@@ -92,49 +100,98 @@ VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
     VVVF<OutputT> output(output_z, VVF<OutputT>(output_y, VF<OutputT>(output_x, 0)));
     size_t filter_begin = f_begin ? f_begin : 0;
     size_t filter_end = f_end ? f_end : filter.size();
+    const size_t fil_z = filter[0].size();
+    const size_t fil_y = filter[0][0].size();
+    const size_t fil_x = filter[0][0][0].size();
+    const size_t in_z = input[0].size();
+    const size_t in_y = input[0][0].size();
+    const size_t in_x = input[0][0][0].size();
+    const size_t out_nz = output_z - 2 * output_padding_z;
+    const size_t out_ny = output_y - 2 * output_padding_y;
+    const size_t out_nx = output_x - 2 * output_padding_x;
+    const AccT weights_zp_acc = static_cast<AccT>(weights_zp);
+
+    // Per-axis tap tables: for every output coordinate, the valid (input index, filter index) pairs in
+    // ascending filter order. This keeps the order of products identical to the straightforward loops
+    // while removing the bounds checks and index math from the inner loops.
+    struct tap_t {
+        size_t in;
+        size_t flt;
+    };
+    auto build_taps = [](size_t out_n, size_t fil_n, int dil, int stride, int pad, size_t in_n) {
+        std::vector<std::vector<tap_t>> taps(out_n);
+        for (size_t o = 0; o < out_n; ++o) {
+            taps[o].reserve(fil_n);
+            for (size_t fi = 0; fi < fil_n; ++fi) {
+                int i = -pad + static_cast<int>(fi) * dil + stride * static_cast<int>(o);
+                if (i >= 0 && static_cast<int>(in_n) > i) {
+                    taps[o].push_back({static_cast<size_t>(i), fi});
+                }
+            }
+        }
+        return taps;
+    };
+    const auto taps_z = build_taps(out_nz, fil_z, dilation_z, stride_z, input_padding_z, in_z);
+    const auto taps_y = build_taps(out_ny, fil_y, dilation_y, stride_y, input_padding_y, in_y);
+    const auto taps_x = build_taps(out_nx, fil_x, dilation_x, stride_x, input_padding_x, in_x);
+
+    // Flat copies converted to AccT once per feature, with zero points already subtracted
+    // (the same AccT subtraction that was done per tap before).
+    std::vector<AccT> in_flat(in_z * in_y * in_x);
+    std::vector<AccT> flt_flat(fil_z * fil_y * fil_x);
+    // Products are stored in a buffer and summed in a separate pass, as the original code did with its
+    // `values` vector, so multiply and Kahan update stay separate operations.
+    std::vector<AccT> prods(fil_z * fil_y * fil_x);
+
     for (size_t f = filter_begin; f < filter_end; ++f) {
-        for (size_t z = 0; z < (output_z - 2 * output_padding_z); ++z) {
-            for (size_t y = 0; y < (output_y - 2 * output_padding_y); ++y) {
-                for (size_t x = 0; x < (output_x - 2 * output_padding_x); ++x) {
-                    VF<AccT> values;
-                    values.reserve(filter[0].size() * filter[0][0].size() * filter[0][0][0].size());
-                    for (size_t zf = 0; zf < filter[0].size(); ++zf) {
-                        int zi = -input_padding_z + (int)zf * dilation_z + stride_z * (int)z;
-                        bool zi_inside = zi >= 0 && (int)input[0].size() > zi;
-                        if (!zi_inside) continue;
-                        for (size_t yf = 0; yf < filter[0][0].size(); ++yf) {
-                            int yi = -input_padding_y + (int)yf * dilation_y + stride_y * (int)y;
-                            bool yi_inside = yi >= 0 && (int)input[0][0].size() > yi;
-                            if (!yi_inside) continue;
-                            for (size_t xf = 0; xf < filter[0][0][0].size(); ++xf) {
-                                int xi = -input_padding_x + (int)xf * dilation_x + stride_x * (int)x;
-                                bool xi_inside = xi >= 0 && (int)input[0][0][0].size() > xi;
-                                if (!xi_inside) continue;
-
-                                auto input_val = static_cast<AccT>(input[f][zi][yi][xi]);
-
-                                if (asymm_data) {
-                                    input_val = input_val - static_cast<AccT>(data_zp[f]);
-                                }
-
-                                AccT weights_val;
-                                if (!depthwise && !grouped) {
-                                    weights_val = static_cast<AccT>(filter[f][zf][yf][xf]);
-                                } else if (grouped) {
-                                    weights_val = static_cast<AccT>(filter[f - filter_begin][zf][yf][xf]);
-                                } else {
-                                    weights_val = static_cast<AccT>(filter[0][zf][yf][xf]);
-                                }
-
-                                if (asymm_weights) {
-                                    weights_val = weights_val - static_cast<AccT>(weights_zp);
-                                }
-
-                                values.push_back(input_val * weights_val);
+        const auto& in_f = input[f];
+        const auto& flt = (!depthwise && !grouped) ? filter[f] : (grouped ? filter[f - filter_begin] : filter[0]);
+        const AccT data_zp_acc = asymm_data ? static_cast<AccT>(data_zp[f]) : static_cast<AccT>(0);
+        for (size_t iz = 0, k = 0; iz < in_z; ++iz) {
+            for (size_t iy = 0; iy < in_y; ++iy) {
+                for (size_t ix = 0; ix < in_x; ++ix, ++k) {
+                    AccT v = static_cast<AccT>(in_f[iz][iy][ix]);
+                    if (asymm_data) {
+                        v = v - data_zp_acc;
+                    }
+                    in_flat[k] = v;
+                }
+            }
+        }
+        for (size_t zf = 0, k = 0; zf < fil_z; ++zf) {
+            for (size_t yf = 0; yf < fil_y; ++yf) {
+                for (size_t xf = 0; xf < fil_x; ++xf, ++k) {
+                    AccT w = static_cast<AccT>(flt[zf][yf][xf]);
+                    if (asymm_weights) {
+                        w = w - weights_zp_acc;
+                    }
+                    flt_flat[k] = w;
+                }
+            }
+        }
+        for (size_t z = 0; z < out_nz; ++z) {
+            for (size_t y = 0; y < out_ny; ++y) {
+                for (size_t x = 0; x < out_nx; ++x) {
+                    size_t n = 0;
+                    for (const auto& tz : taps_z[z]) {
+                        for (const auto& ty : taps_y[y]) {
+                            const AccT* in_p = &in_flat[(tz.in * in_y + ty.in) * in_x];
+                            const AccT* w_p = &flt_flat[(tz.flt * fil_y + ty.flt) * fil_x];
+                            for (const auto& tx : taps_x[x]) {
+                                prods[n++] = in_p[tx.in] * w_p[tx.flt];
                             }
                         }
                     }
-                    output[z + output_padding_z][y + output_padding_y][x + output_padding_x] += static_cast<OutputT>(kahan_summation<AccT>(values));
+                    // Kahan summation.
+                    AccT sum = 0;
+                    AccT c = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        AccT yk = prods[i] - c;
+                        AccT t = sum + yk;
+                        c = (t - sum) - yk;
+                        sum = t;
+                    }
+                    output[z + output_padding_z][y + output_padding_y][x + output_padding_x] += static_cast<OutputT>(sum);
                 }
             }
         }
@@ -156,22 +213,17 @@ VVF<OutputT> reference_convolve(VVVF<InputT> &input, VVVF<WeightsT> &filter, int
         int output_padding_x = 0, size_t f_begin = 0, size_t f_end = 0, bool depthwise = false, bool grouped = false,
         const VF<InputT>& data_zp = {}, const WeightsT& weights_zp = 0)
 {
-    VVVVF<InputT> input_extended(input.size(), VVVF<InputT>(1, VVF<InputT>(input[0].size(), VF<InputT>(input[0][0].size(), 0))));
+    // Add a singleton z dimension. Rows are copied as whole vectors.
+    VVVVF<InputT> input_extended(input.size());
     for (size_t fi = 0; fi < input.size(); fi++) {
-        for (size_t yi = 0; yi < input[0].size(); yi++) {
-            for (size_t xi = 0; xi < input[0][0].size(); xi++) {
-                input_extended[fi][0][yi][xi] = input[fi][yi][xi];
-            }
-        }
+        input_extended[fi].resize(1);
+        input_extended[fi][0] = input[fi];
     }
 
-    VVVVF<WeightsT> filter_extended(filter.size(), VVVF<WeightsT>(1, VVF<WeightsT>(filter[0].size(), VF<WeightsT>(filter[0][0].size(), 0))));
+    VVVVF<WeightsT> filter_extended(filter.size());
     for (size_t fi = 0; fi < filter.size(); fi++) {
-        for (size_t yi = 0; yi < filter[0].size(); yi++) {
-            for (size_t xi = 0; xi < filter[0][0].size(); xi++) {
-                filter_extended[fi][0][yi][xi] = filter[fi][yi][xi];
-            }
-        }
+        filter_extended[fi].resize(1);
+        filter_extended[fi][0] = filter[fi];
     }
 
     VVVF<OutputT> output = reference_convolve<InputT, OutputT, WeightsT, AccT>(input_extended, filter_extended,
@@ -183,13 +235,8 @@ VVF<OutputT> reference_convolve(VVVF<InputT> &input, VVVF<WeightsT> &filter, int
         f_begin, f_end, depthwise, grouped,
         data_zp, weights_zp);
 
-    VVF<OutputT> output_shrinked(output[0].size(), VF<OutputT>(output[0][0].size(), 0));
-
-    for (size_t yi = 0; yi < output[0].size(); yi++) {
-        for (size_t xi = 0; xi < output[0][0].size(); xi++) {
-            output_shrinked[yi][xi] = output[0][yi][xi];
-        }
-    }
+    // output[0] already has the 2D result type, so move it out.
+    VVF<OutputT> output_shrinked = std::move(output[0]);
 
     return output_shrinked;
 }
@@ -9126,14 +9173,14 @@ public:
         auto input_lay = layout(input_type(), format::bfyx, input_size(), padding_size());
         auto input_mem = engine.allocate_memory(input_lay);
         std::vector<InputT> input_flat(input_lay.get_linear_size(), static_cast<InputT>(0));
+        std::vector<size_t> row_offs;
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < input_features(); ++fi)
-                for (size_t yi = 0; yi < input_y(); ++yi)
-                    for (size_t xi = 0; xi < input_x(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = input_lay.get_linear_offset(coords);
-                        input_flat[offset] = _input[bi][fi][yi][xi];
-                    }
+                for (size_t yi = 0; yi < input_y(); ++yi) {
+                    x_row_offsets(input_lay, bi, fi, yi, input_x(), row_offs);
+                    for (size_t xi = 0; xi < input_x(); ++xi)
+                        input_flat[row_offs[xi]] = _input[bi][fi][yi][xi];
+                }
         set_values(input_mem, input_flat);
 
         net.set_input_data("input", input_mem);
@@ -9163,10 +9210,10 @@ public:
 
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < output_features(); ++fi)
-                for (size_t yi = 0; yi < expected[0][0].size(); ++yi)
+                for (size_t yi = 0; yi < expected[0][0].size(); ++yi) {
+                    x_row_offsets(out_lay, bi, fi, yi, expected[0][0][0].size(), row_offs);
                     for (size_t xi = 0; xi < expected[0][0][0].size(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = out_lay.get_linear_offset(coords);
+                        size_t offset = row_offs[xi];
                         if (is_output_fp) {
                             // Use relative tolerance for large values where absolute 1e-5 is too tight.
                             // IMAD kernels may reorder f32 accumulation, causing magnitude-proportional diffs.
@@ -9181,6 +9228,7 @@ public:
                                 << description.str();
                         }
                     }
+                }
     }
 
     void set_input(format::type fmt, VVVVF<InputT> input) {
@@ -9608,14 +9656,14 @@ public:
         auto input_lay = layout(this->input_type(), format::b_fs_yx_fsv4,  this->input_size(), this->padding_size());
         auto input_mem = engine.allocate_memory(input_lay);
         std::vector<InputT> input_flat(input_lay.get_linear_size(), static_cast<InputT>(0));
+        std::vector<size_t> row_offs;
         for (size_t bi = 0; bi < this->batch_num(); ++bi)
             for (size_t fi = 0; fi < this->input_features(); ++fi)
-                for (size_t yi = 0; yi < this->input_y(); ++yi)
-                    for (size_t xi = 0; xi < this->input_x(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = input_lay.get_linear_offset(coords);
-                        input_flat[offset] = this->_input[bi][fi][yi][xi];
-                    }
+                for (size_t yi = 0; yi < this->input_y(); ++yi) {
+                    x_row_offsets(input_lay, bi, fi, yi, this->input_x(), row_offs);
+                    for (size_t xi = 0; xi < this->input_x(); ++xi)
+                        input_flat[row_offs[xi]] = this->_input[bi][fi][yi][xi];
+                }
         set_values(input_mem, input_flat);
 
         net.set_input_data("input", input_mem);
@@ -9645,10 +9693,10 @@ public:
 
         for (size_t bi = 0; bi < this->batch_num(); ++bi)
             for (size_t fi = 0; fi < this->output_features(); ++fi)
-                for (size_t yi = 0; yi < expected[0][0].size(); ++yi)
+                for (size_t yi = 0; yi < expected[0][0].size(); ++yi) {
+                    x_row_offsets(out_lay, bi, fi, yi, expected[0][0][0].size(), row_offs);
                     for (size_t xi = 0; xi < expected[0][0][0].size(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = out_lay.get_linear_offset(coords);
+                        size_t offset = row_offs[xi];
                         if (is_output_fp) {
                             ASSERT_NEAR(out_ptr[offset], expected[bi][fi][yi][xi], 1e-5f)
                                 << "at b= " << bi << ", f= " << fi << ", y= " << yi << ", x= " << xi << std::endl
@@ -9659,6 +9707,7 @@ public:
                                 << description.str();
                         }
                     }
+                }
     }
 };
 
