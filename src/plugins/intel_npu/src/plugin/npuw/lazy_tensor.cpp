@@ -35,7 +35,8 @@ namespace {
 std::size_t hash_tensor_bytes(const ov::Tensor& tensor) {
     const auto* bytes = static_cast<const std::uint8_t*>(tensor.data());
     std::uint64_t h = 1469598103934665603ull;
-    for (std::size_t i = 0; i < tensor.get_byte_size(); ++i) {
+    const auto byte_size = tensor.get_byte_size();
+    for (std::size_t i = 0; i < byte_size; ++i) {
         h ^= bytes[i];
         h *= 1099511628211ull;
     }
