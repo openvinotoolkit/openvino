@@ -28,14 +28,13 @@ class CacheManager;
 // exist the next time the model is loaded (e.g. when a different device is picked later). Needs a cache dir/path.
 //
 // Flow:
-//  1. start() is called once the actual device is known. It filters out the actual device and CPU, then hands this
+//  1. start() is called once the actual device is known. It filters out the actual device, then hands this
 //     object to CacheManager (once per object).
 //  2. The manager's single worker thread calls run(), which handles the devices one by one:
 //     - caching disabled for the device (no cache dir/path) -> skip;
 //     - the device does not support model caching -> skip, compiling it would write no blob;
-//     - an existing blob is not probed for: Core decides whether it is still usable, so a stale one is rewritten;
-//     - otherwise call core->compile_model() with a low-priority, reduced-thread config that keeps the cache key
-//       unchanged, so Core itself writes the blob; the resulting compiled model is dropped immediately.
+//     - otherwise call core->compile_model(): Core imports a valid cached blob or compiles and writes a new one;
+//       the resulting compiled model is dropped immediately. Non-CPU devices get a reduced host load.
 //     A failure on one device is logged and does not affect the other devices or the user's compiled model.
 //  3. stop() (owning compiled model destroyed) skips the not yet started devices and waits for the compilation in
 //     flight, so the core and the model are not used after the owner is gone.
@@ -86,6 +85,8 @@ private:
     std::filesystem::path m_model_path;
     std::string m_log_tag;
     std::vector<DeviceInformation> m_devices;
+    // Device selected for execution
+    std::string m_actual_device;
     std::string m_compiling_device;
     std::set<std::string> m_claimed_devices;
     DeviceLoadedCheck m_is_device_loaded;

@@ -32,8 +32,31 @@
 #endif
 
 namespace {
+#if defined(OV_GPU_VENDOR_NVIDIA)
+// Whether the CUDA device `device` can run the NVIDIA OpenCL compatibility prelude, whose newest instruction is the
+// fma.rn.f16 of sm_53 (see nvidia/compat_common.cl), and the half kernels at all. Without it, every kernel built on
+// the prelude fails in ptxas with an error that does not say why. aspect::fp16 says exactly that: the CUDA backend
+// reports cl_khr_fp16, which the aspect stands for, from compute capability 5.3.
+bool supports_nvidia_kernels(const ::sycl::device& device) {
+    if (!device.has(::sycl::aspect::fp16)) {
+        GPU_DEBUG_LOG << "[GPU] Skipping " << device.get_info<::sycl::info::device::name>()
+                      << ": it has no half support (aspect::fp16), which the NVIDIA kernels need" << std::endl;
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool does_device_match_config(const ::sycl::device& device) {
-    return device.is_gpu() && cldnn::sycl::matches_build_config(device.get_info<::sycl::info::device::vendor_id>(), device.get_backend());
+    if (!device.is_gpu() ||
+        !cldnn::sycl::matches_build_config(device.get_info<::sycl::info::device::vendor_id>(), device.get_backend())) {
+        return false;
+    }
+#if defined(OV_GPU_VENDOR_NVIDIA)
+    return supports_nvidia_kernels(device);
+#else
+    return true;
+#endif
 }
 
 // Lower is preferred. Native backends come before OpenCL, and CUDA before HIP, as the latter may expose the same GPUs.

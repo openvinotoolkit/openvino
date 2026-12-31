@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <intel_gpu/primitives/crop.hpp>
@@ -397,9 +398,17 @@ struct split_reference {
     std::vector<float> attention(const std::vector<std::vector<size_t>>& selections) const {
         std::vector<float> out(q_len * d.Hq * d.Dv, 0.0f);
         const size_t group = d.Hq / d.Hkv;
+        const size_t k_stride = d.Hkv * d.Dh;
+        const size_t v_stride = d.Hkv * d.Dv;
+        const size_t q_stride = d.Hq * d.Dh;
+        const float inv_norm = std::sqrt(static_cast<float>(d.Dh));
+        std::vector<size_t> tokens;
+        std::vector<float> logits;
+        std::vector<double> acc(d.Dv);
         for (size_t t = 0; t < q_len; t++) {
             const size_t abs_pos = past_len + t;
-            std::vector<size_t> tokens;
+            const size_t q_row = t * q_stride;
+            tokens.clear();
             for (size_t b : selections[t]) {
                 for (size_t s = 0; s < d.r; s++) {
                     tokens.push_back(b * d.r + s);
@@ -408,19 +417,25 @@ struct split_reference {
             for (size_t p = ((abs_pos + 1) / d.r) * d.r; p <= abs_pos; p++) {
                 tokens.push_back(p);
             }
+            const size_t n = tokens.size();
+            if (n == 0) {
+                continue;  // nothing to attend to: output stays zero
+            }
+            logits.resize(n);
 
             for (size_t h = 0; h < d.Hq; h++) {
                 const size_t kv_head = h / group;
-                const size_t q_base = t * d.Hq * d.Dh + h * d.Dh;
+                const float* q = &query_cur[q_row + h * d.Dh];
+                const size_t k_off = kv_head * d.Dh;
+                const size_t v_off = kv_head * d.Dv;
 
-                std::vector<float> logits;
-                logits.reserve(tokens.size());
-                for (size_t p : tokens) {
+                for (size_t i = 0; i < n; i++) {
+                    const auto* k = &key_all[tokens[i] * k_stride + k_off];
                     double dot = 0.0;
                     for (size_t j = 0; j < d.Dh; j++) {
-                        dot += static_cast<double>(query_cur[q_base + j]) * key_all[p * d.Hkv * d.Dh + kv_head * d.Dh + j];
+                        dot += static_cast<double>(q[j]) * k[j];
                     }
-                    logits.push_back(static_cast<float>(dot) / std::sqrt(static_cast<float>(d.Dh)));
+                    logits[i] = static_cast<float>(dot) / inv_norm;
                 }
                 const float m = *std::max_element(logits.begin(), logits.end());
                 double sum = 0.0;
@@ -428,12 +443,17 @@ struct split_reference {
                     x = std::exp(x - m);
                     sum += x;
                 }
-                for (size_t j = 0; j < d.Dv; j++) {
-                    double acc = 0.0;
-                    for (size_t i = 0; i < tokens.size(); i++) {
-                        acc += static_cast<double>(logits[i]) * value_all[tokens[i] * d.Hkv * d.Dv + kv_head * d.Dv + j];
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (size_t i = 0; i < n; i++) {
+                    const auto* v = &value_all[tokens[i] * v_stride + v_off];
+                    const double w = logits[i];
+                    for (size_t j = 0; j < d.Dv; j++) {
+                        acc[j] += w * v[j];
                     }
-                    out[(t * d.Hq + h) * d.Dv + j] = static_cast<float>(acc / sum);
+                }
+                float* o = &out[(t * d.Hq + h) * d.Dv];
+                for (size_t j = 0; j < d.Dv; j++) {
+                    o[j] = static_cast<float>(acc[j] / sum);
                 }
             }
         }
@@ -2124,7 +2144,44 @@ struct dynamic_step {
     route r;
 };
 
-void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dynamic_step>& steps, float rtol, float atol = 2e-3f, bool caching = false) {
+std::map<std::string, memory::ptr> input_buffers(network& net) {
+    std::map<std::string, memory::ptr> buffers;
+    for (const auto& id : net.get_input_ids()) {
+        buffers[id] = net.get_primitive(id)->output_memory_ptr();
+    }
+    return buffers;
+}
+
+/// Copies the inputs just set on `net` into the buffers of `prev` where the layout is unchanged and binds those buffers
+/// again, as the plugin binds the same buffers on every inference. It binds a new view of each, as
+/// RemoteTensorImpl::get_memory() does.
+size_t rebind_previous_buffers(network& net, const std::map<std::string, memory::ptr>& prev) {
+    size_t rebound = 0;
+    for (const auto& [id, old_mem] : prev) {
+        auto new_mem = net.get_primitive(id)->output_memory_ptr();
+        if (!old_mem || !new_mem || old_mem == new_mem || old_mem->get_layout() != new_mem->get_layout()) {
+            continue;
+        }
+        old_mem->copy_from(net.get_stream(), *new_mem, true);
+        net.set_input_data(id, net.get_engine().reinterpret_buffer(*old_mem, old_mem->get_layout()));
+        rebound++;
+    }
+    return rebound;
+}
+
+enum class InputBuffers {
+    Fresh,      ///< new buffers on every call
+    Reuse,      ///< the buffers of the previous call wherever the layout is unchanged
+    Alternate,  ///< the buffers of the call before the previous one: two live buffer sets of one layout take turns
+};
+
+void run_dynamic_pair_test(bool paged,
+                           const split_dims& d,
+                           const std::vector<dynamic_step>& steps,
+                           float rtol,
+                           float atol = 2e-3f,
+                           bool caching = false,
+                           InputBuffers buffers = InputBuffers::Fresh) {
     if (!qsa_ops_available()) {
         GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
     }
@@ -2133,6 +2190,9 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
     std::unique_ptr<network> net;
     const primitive_impl* indexer_impl = nullptr;
     const primitive_impl* attn_impl = nullptr;
+    // The buffers of the last two calls, oldest first: holding them keeps both sets alive
+    std::deque<std::map<std::string, memory::ptr>> bound_history;
+    size_t rebound_total = 0;
     for (const auto& step : steps) {
         SCOPED_TRACE("past_len=" + std::to_string(step.past_len) + " q_len=" + std::to_string(step.q_len));
         const auto ref = make_split_reference(rg, d, step.past_len, step.q_len, Positions::Sequential);
@@ -2140,9 +2200,22 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
         if (paged) {
             const auto in = paged_inputs_from_reference(ref);
             if (net) {
+                std::map<std::string, memory::ptr> prev;
+                if (buffers == InputBuffers::Reuse) {
+                    prev = input_buffers(*net);
+                } else if (buffers == InputBuffers::Alternate && bound_history.size() == 2) {
+                    prev = bound_history.front();
+                }
                 set_paged_inputs(engine, *net, in, Stage::Pair, true);
+                rebound_total += rebind_previous_buffers(*net, prev);
             } else {
                 net = build_paged_network(engine, in, Stage::Pair, true, caching);
+            }
+            if (buffers == InputBuffers::Alternate) {
+                bound_history.push_back(input_buffers(*net));
+                if (bound_history.size() > 2) {
+                    bound_history.pop_front();
+                }
             }
         } else {
             dense_in = dense_inputs_from_reference(ref);
@@ -2176,6 +2249,11 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
         expect_route(paged, gpu, step.r);
         validate_pair(ref, gpu, atol, rtol);
     }
+    if (buffers == InputBuffers::Reuse) {
+        EXPECT_GT(rebound_total, 0U) << "no call bound the input buffers of the previous call again";
+    } else if (buffers == InputBuffers::Alternate) {
+        EXPECT_GT(rebound_total, 0U) << "no call bound the input buffers of the call before the previous one";
+    }
 }
 
 // Paged past_lens live in GPU memory, so its non-GQA decode always takes split + reduce;
@@ -2200,6 +2278,51 @@ TEST(qsa_ops_gpu_test, gqa_paged_pair_dynamic_shapes_reuse_one_network) {
 
 TEST(qsa_ops_gpu_test, gqa_dense_pair_dynamic_shapes_reuse_one_network) {
     run_dynamic_pair_test(false, gqa_dims(), gqa_dynamic_steps, 3e-3f);
+}
+
+// The plugin binds the same input buffers on every inference. Decode steps with the shapes of the previous step keep the
+// dispatch data of the QSA stages; they must still read the new values (past_lens, caches) from them.
+TEST(qsa_ops_gpu_test, paged_pair_decode_steps_reuse_input_buffers) {
+    run_dynamic_pair_test(true,
+                          split_dims{},
+                          {{0, 37, fused_scalar}, {37, 1, decode_split}, {38, 1, decode_split}, {39, 1, decode_split}},
+                          2e-3F,
+                          2e-3F,
+                          false,
+                          InputBuffers::Reuse);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_reuse_input_buffers) {
+    run_dynamic_pair_test(true,
+                          gqa_dims(),
+                          {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {2070, 1, decode_gqa}},
+                          3e-3F,
+                          2e-3F,
+                          false,
+                          InputBuffers::Reuse);
+}
+
+// Decode steps with the same shapes which bind another live buffer of the same layout, then the first one again: the stages
+// must read the buffers bound for each step.
+TEST(qsa_ops_gpu_test, paged_pair_decode_steps_alternate_input_buffers) {
+    run_dynamic_pair_test(
+        true,
+        split_dims{},
+        {{0, 37, fused_scalar}, {37, 1, decode_split}, {38, 1, decode_split}, {39, 1, decode_split}, {40, 1, decode_split}, {41, 1, decode_split}},
+        2e-3F,
+        2e-3F,
+        false,
+        InputBuffers::Alternate);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_alternate_input_buffers) {
+    run_dynamic_pair_test(true,
+                          gqa_dims(),
+                          {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {2070, 1, decode_gqa}, {2071, 1, decode_gqa}},
+                          3e-3F,
+                          2e-3F,
+                          false,
+                          InputBuffers::Alternate);
 }
 
 // ---------------------------------------------------------------------------

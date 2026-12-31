@@ -37,6 +37,7 @@
 #include "openvino/opsets/opset1.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 #include "internal_properties.hpp"
 
 namespace ov {
@@ -95,8 +96,9 @@ protected:
 TEST_P(SubgraphCacheTest, CompareWithRefs) {
     run();
 
-    CheckNumberOfNodesWithType(compiledModel, "MatMul", 0);
-    CheckNumberOfNodesWithType(compiledModel, "Subgraph", 2);
+    const bool snippetsEnabled = ov::intel_cpu::hasAvx2Support();
+    CheckNumberOfNodesWithType(compiledModel, "MatMul", snippetsEnabled ? 0 : 2);
+    CheckNumberOfNodesWithType(compiledModel, "Subgraph", snippetsEnabled ? 2 : 0);
 }
 
 namespace {
