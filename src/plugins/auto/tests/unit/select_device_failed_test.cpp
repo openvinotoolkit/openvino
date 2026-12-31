@@ -3,6 +3,7 @@
 //
 
 #include "include/auto_unit_test.hpp"
+#include "openvino/runtime/threading/immediate_executor.hpp"
 
 using Config = std::map<std::string, std::string>;
 using namespace ov::mock_auto_plugin;
@@ -361,3 +362,124 @@ INSTANTIATE_TEST_SUITE_P(smoke_Auto_BehaviorTests,
                          AutoLoadFailedTest,
                          ::testing::ValuesIn(testConfigs),
                          AutoLoadFailedTest::getTestCaseName);
+
+// Verifies that when the user explicitly pins LOW_POWER_DEVICE and the platform is in low power
+// mode, a compile failure on that device is reported to the caller instead of silently falling
+// back to another candidate device.
+class AutoLowPowerDeviceFailedTest : public tests::AutoTest, public ::testing::Test {
+public:
+    void SetUp() override {
+        plugin->set_device_name("AUTO");
+        unsigned int optimalNum = (uint32_t)2;
+        ON_CALL(*mockIExeNet.get(), get_property(StrEq(ov::optimal_number_of_infer_requests.name())))
+            .WillByDefault(Return(optimalNum));
+    }
+};
+
+TEST_F(AutoLowPowerDeviceFailedTest, NoFallbackWhenLowPowerDeviceCompileFails) {
+    DeviceInformation gpuDevice = {ov::test::utils::DEVICE_GPU, {}, 2, ""};
+    DeviceInformation otherDevice = {"OTHER", {}, 2, ""};
+    DeviceInformation cpuDevice = {ov::test::utils::DEVICE_CPU, {}, 2, ""};
+    metaDevices = {gpuDevice, otherDevice, cpuDevice};
+
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq(ov::test::utils::DEVICE_GPU)),
+                          (_)))
+        .WillByDefault(ov::Throw("compile error"));
+
+    ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
+    ON_CALL(*plugin, get_valid_device)
+        .WillByDefault([](const std::vector<DeviceInformation>& metaDevices, const std::string& netPrecision) {
+            std::list<DeviceInformation> devices(metaDevices.begin(), metaDevices.end());
+            return devices;
+        });
+    ON_CALL(*plugin, get_low_power_mode()).WillByDefault(Return(true));
+    ON_CALL(*plugin, select_device(Property(&std::vector<DeviceInformation>::size, Eq(3)), _, _, _, _))
+        .WillByDefault(Return(gpuDevice));
+
+    config.insert(
+        ov::device::priorities(std::string(ov::test::utils::DEVICE_GPU) + ",OTHER," + ov::test::utils::DEVICE_CPU));
+    config.insert(ov::intel_auto::low_power_device(std::string(ov::test::utils::DEVICE_GPU)));
+    // THROUGHPUT keeps per inference device selection off, which has its own fallback
+    config.insert(ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+
+    // Only the initial selection should happen; on failure of the pinned low power device, AUTO
+    // must not select (or compile) another candidate device.
+    EXPECT_CALL(*plugin, select_device(_, _, _, _, _)).Times(1);
+    EXPECT_CALL(*core,
+                compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                              ::testing::Matcher<const std::string&>(_),
+                              ::testing::Matcher<const ov::AnyMap&>(_)))
+        .Times(1);
+    EXPECT_CALL(*core,
+                compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                              ::testing::Matcher<const std::string&>(StrEq(ov::test::utils::DEVICE_CPU)),
+                              ::testing::Matcher<const ov::AnyMap&>(_)))
+        .Times(0);
+
+    ASSERT_THROW(plugin->compile_model(model, config), ov::Exception);
+}
+
+TEST_F(AutoLowPowerDeviceFailedTest, NoFurtherFallbackWhenLowPowerDeviceCompileFailsAtRuntime) {
+    metaDevices = {{ov::test::utils::DEVICE_GPU, {}, 2, ""}, {"OTHER", {}, 2, ""}, {"THIRD", {}, 2, ""}};
+    auto executor = std::make_shared<ov::threading::ImmediateExecutor>();
+    ON_CALL(*mockIExeNetActual.get(), get_property(StrEq(ov::optimal_number_of_infer_requests.name())))
+        .WillByDefault(Return(2u));
+    ON_CALL(*mockIExeNetActual.get(), create_infer_request()).WillByDefault([this, executor]() {
+        auto request = std::make_shared<NiceMock<MockISyncInferRequest>>(mockIExeNetActual);
+        return std::make_shared<MockAsyncInferRequest>(request, executor, nullptr, true);
+    });
+
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq(ov::test::utils::DEVICE_GPU)),
+                          (_)))
+        .WillByDefault(Return(mockExeNetworkActual));
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq("OTHER")),
+                          (_)))
+        .WillByDefault(ov::Throw("compile error"));
+
+    ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
+    ON_CALL(*plugin, get_valid_device)
+        .WillByDefault([](const std::vector<DeviceInformation>& metaDevices, const std::string& netPrecision) {
+            std::list<DeviceInformation> devices(metaDevices.begin(), metaDevices.end());
+            return devices;
+        });
+    ON_CALL(*plugin, select_device(_, _, _, _, _))
+        .WillByDefault([](const std::vector<DeviceInformation>& devices,
+                          const std::string&,
+                          unsigned int,
+                          const DeviceSelectionPolicy&,
+                          const std::optional<DeviceInformation>&) {
+            return devices.front();
+        });
+    // the platform enters low power mode only after the initial selection
+    bool low_power = false;
+    ON_CALL(*plugin, get_low_power_mode()).WillByDefault([&low_power]() {
+        return std::optional<bool>(low_power);
+    });
+
+    config.insert(ov::device::priorities(std::string(ov::test::utils::DEVICE_GPU) + ",OTHER,THIRD"));
+    config.insert(ov::intel_auto::low_power_device("OTHER"));
+    config.insert(ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+
+    EXPECT_CALL(*plugin, select_device(_, _, _, _, _)).Times(2);
+    for (const auto& [device, times] :
+         std::map<std::string, int>{{ov::test::utils::DEVICE_GPU, 1}, {"OTHER", 1}, {"THIRD", 0}}) {
+        EXPECT_CALL(*core,
+                    compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                                  ::testing::Matcher<const std::string&>(StrEq(device)),
+                                  ::testing::Matcher<const ov::AnyMap&>(_)))
+            .Times(times);
+    }
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    std::shared_ptr<ov::IAsyncInferRequest> infer_request;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    OV_ASSERT_NO_THROW(infer_request = compiled_model->create_infer_request());
+    low_power = true;
+    EXPECT_THROW(infer_request->infer(), ov::Exception);
+}
