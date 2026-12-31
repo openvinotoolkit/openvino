@@ -237,8 +237,6 @@ void Math::executeImpl(const float* src_data, OutputType* dst_data, size_t dataS
         });
         break;
     case Algorithm::MathHardSigmoid:
-        alpha = (alpha == 0.0F) ? 0.2F : alpha;
-        beta = (beta == 0.0F) ? 0.5F : beta;
         parallel_for([&](size_t i) {
             store(i, (std::max)(0.F, (std::min)(1.F, alpha * src_data[i] + beta)));
         });
@@ -254,8 +252,6 @@ void Math::executeImpl(const float* src_data, OutputType* dst_data, size_t dataS
         });
         break;
     case Algorithm::MathSelu:
-        alpha = (alpha == 0.0F) ? 1.67326F : alpha;
-        gamma = (gamma == 0.0F) ? 1.0507F : gamma;
         parallel_for([&](size_t i) {
             float x = src_data[i];
             store(i, (x > 0.0F) ? (gamma * x) : (gamma * alpha * (std::exp(x) - 1.0F)));
