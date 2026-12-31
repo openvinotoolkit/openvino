@@ -4,6 +4,8 @@
 
 #include "openvino/frontend/complex_type_mark.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/dft.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
@@ -235,6 +237,58 @@ OutputVector translate_fft_irfft2(const NodeContext& context) {
 OutputVector translate_fft_irfftn(const NodeContext& context) {
     // aten::fft_irfftn(Tensor self, int[1]? s=None, int[1]? dim=None, str? norm=None) -> Tensor
     return translate_fft_base<v9::IRDFT>(context, -1, true, false, true, true);
+}
+
+OutputVector translate_fft_fftfreq(const NodeContext& context) {
+    // aten::fft_fftfreq(int n, float d=1., *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool?
+    // pin_memory=None) -> Tensor
+    // aten::fft_fftfreq.out(int n, float d=1., *, Tensor(a!) out) -> Tensor(a!)
+    num_inputs_check(context, 1, 6);
+    auto n = context.mark_node(std::make_shared<v0::Convert>(context.get_input(0), element::i64));
+    auto n_f32 = context.mark_node(std::make_shared<v0::Convert>(n, element::f32));
+
+    // [0, ..., (n - 1) // 2, -(n // 2), ..., -1]
+    auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto one = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
+    auto two = context.mark_node(v0::Constant::create(element::i64, Shape{}, {2}));
+    auto n_plus_one = context.mark_node(std::make_shared<v1::Add>(n, one));
+    auto positive_end = context.mark_node(std::make_shared<v1::Divide>(n_plus_one, two));
+    auto negative_start = context.mark_node(std::make_shared<v1::Subtract>(positive_end, n));
+    auto positive = context.mark_node(std::make_shared<v4::Range>(zero, positive_end, one, element::i64));
+    auto negative = context.mark_node(std::make_shared<v4::Range>(negative_start, zero, one, element::i64));
+    auto indices = context.mark_node(std::make_shared<v0::Concat>(OutputVector{positive, negative}, 0));
+    auto indices_f32 = context.mark_node(std::make_shared<v0::Convert>(indices, element::f32));
+
+    Output<Node> freq = context.mark_node(std::make_shared<v1::Divide>(indices_f32, n_f32));
+    if (!context.input_is_none(1)) {
+        // Divide twice, because n * d can overflow f32 when the frequencies are still representable.
+        auto d = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
+        freq = context.mark_node(std::make_shared<v1::Divide>(freq, d));
+    }
+
+    if (context.get_input_size() == 3) {
+        if (!context.input_is_none(2)) {
+            freq = context.mark_node(std::make_shared<v1::ConvertLike>(freq, context.get_input(2)));
+            context.mutate_input(2, freq);
+        }
+        return {freq};
+    }
+    if (!context.input_is_none(2) || context.has_attribute("dtype")) {
+        return {apply_optional_dtype(context, 2, freq)};
+    }
+    // Without dtype PyTorch uses its default dtype. It is known only from the output type, so f32 is used if that is
+    // unknown.
+    auto output_type = context.get_attribute_as_any("__openvino_fx_output_dtype");
+    if (output_type.empty()) {
+        output_type = simplified_type_interpret(context.get_output_type(0));
+    }
+    if (output_type.is<element::Type>()) {
+        const auto dtype = output_type.as<element::Type>();
+        if (dtype.is_static() && dtype != element::f32) {
+            freq = context.mark_node(std::make_shared<v0::Convert>(freq, dtype));
+        }
+    }
+    return {freq};
 }
 
 }  // namespace ov::frontend::pytorch::op

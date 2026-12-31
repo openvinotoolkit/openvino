@@ -3,6 +3,7 @@
 
 from sys import platform
 
+import numpy as np
 import pytest
 import torch
 
@@ -162,3 +163,102 @@ class TestFFT(PytorchLayerTest):
         m = aten_fft(op, s, dim, norm, in_complex)
         self._test(m, aten_name, ie_device,
                    precision, ir_version, trace_model=True, dynamic_shapes=False, custom_eps=1e-3)
+
+
+class TestFFTFreq(PytorchLayerTest):
+    def _prepare_input(self, input_shape=(5,), out_dtype=None):
+        inputs = [np.zeros(input_shape, dtype=np.float32)]
+        if out_dtype is not None:
+            inputs.append(np.zeros(input_shape, dtype=out_dtype))
+        return inputs
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("n", [0, 1, 2, 7, 8])
+    @pytest.mark.parametrize("d", [None, 1.0, 0.1, -0.5, 2])
+    @pytest.mark.parametrize("dtype", [None, torch.float16, torch.float32, torch.float64])
+    def test_fftfreq(self, n, d, dtype, ie_device, precision, ir_version):
+        class aten_fft_fftfreq(torch.nn.Module):
+            def forward(self, x):
+                # x is returned because torch.export conversion removes unused inputs
+                if d is None:
+                    return torch.fft.fftfreq(n, dtype=dtype), x
+                return torch.fft.fftfreq(n, d, dtype=dtype), x
+
+        self._test(aten_fft_fftfreq(), "aten::fft_fftfreq", ie_device, precision, ir_version, trace_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_fftfreq_large_d(self, ie_device, precision, ir_version):
+        class aten_fft_fftfreq_large_d(torch.nn.Module):
+            def forward(self, x):
+                # n * d does not fit in f32, but the frequencies do. They are scaled up because the comparison
+                # would accept zeros instead of such small values.
+                return torch.fft.fftfreq(8, 1e38, dtype=torch.float32) * 1e38, x
+
+        self._test(aten_fft_fftfreq_large_d(), "aten::fft_fftfreq", ie_device, precision, ir_version, trace_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
+    def test_fftfreq_default_dtype(self, default_dtype, ie_device, precision, ir_version):
+        class aten_fft_fftfreq(torch.nn.Module):
+            def forward(self, x):
+                return torch.fft.fftfreq(8, 0.1), x
+
+        initial_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(default_dtype)
+        try:
+            self._test(aten_fft_fftfreq(), "aten::fft_fftfreq", ie_device, precision, ir_version, trace_model=True)
+        finally:
+            torch.set_default_dtype(initial_dtype)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("n", [1, 2, 7, 8])
+    @pytest.mark.parametrize("out_dtype", ["float32", "float64"])
+    def test_fftfreq_out(self, n, out_dtype, ie_device, precision, ir_version):
+        class aten_fft_fftfreq_out(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.out_op = PytorchLayerTest.out_variant(torch.fft.fftfreq, torch.ops.aten.fft_fftfreq.out)
+
+            def forward(self, x, out):
+                return self.out_op(n, 0.1, out=out), out, x
+
+        self._test(aten_fft_fftfreq_out(), "aten::fft_fftfreq", ie_device, precision, ir_version, trace_model=True,
+                   kwargs_to_prepare_input={"input_shape": (n,), "out_dtype": out_dtype})
+
+    # torch.export needs constant n and d. The model is scripted because tracing would make d a constant too.
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("n", [0, 1, 2, 7, 8])
+    @pytest.mark.parametrize("numerator", [1.0, -0.5])
+    @pytest.mark.parametrize("dtype", [None, torch.float64])
+    def test_fftfreq_computed_args(self, n, numerator, dtype, ie_device, precision, ir_version):
+        class aten_fft_fftfreq_computed(torch.nn.Module):
+            def __init__(self, numerator, dtype):
+                super().__init__()
+                self.numerator = numerator
+                self.dtype = dtype
+
+            def forward(self, x):
+                return torch.fft.fftfreq(x.shape[0], self.numerator / x.shape[1], dtype=self.dtype)
+
+        self._test(aten_fft_fftfreq_computed(numerator, dtype), "aten::fft_fftfreq", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_shape": (n, 3)})
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("ref_dtype", ["float32", "float64"])
+    def test_fftfreq_prim_dtype(self, ref_dtype, ie_device, precision, ir_version):
+        class aten_fft_fftfreq_prim_dtype(torch.nn.Module):
+            def forward(self, x, ref):
+                return torch.fft.fftfreq(x.shape[0], 0.1, dtype=ref.dtype)
+
+        self._test(aten_fft_fftfreq_prim_dtype(), "aten::fft_fftfreq", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_shape": (7,), "out_dtype": ref_dtype})
