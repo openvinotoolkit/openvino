@@ -31,9 +31,13 @@ class DnnlMatMulPrimitive {
         DnnlMemoryDescCPtr dst;
         dnnl::primitive_attr attr;
         impl_desc_type implType;
+        // priorities that choose the implementation when implType is undef, empty otherwise
+        std::vector<impl_desc_type> implPriorities;
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
+        // run with a column-major copy of src (see useColMajorSrc in dnnl_matmul_primitive.cpp)
+        bool colMajorSrc = false;
 
         [[nodiscard]] size_t hash() const;
         bool operator==(const Key& rhs) const;
@@ -50,6 +54,12 @@ public:
 
     [[nodiscard]] DnnlMemoryDescPtr srcDesc() const {
         return m_srcDesc;
+    }
+
+    // The src layout the oneDNN primitive reads: srcDesc(), or the column-major copy of it that execute() makes
+    // (see useColMajorSrc in dnnl_matmul_primitive.cpp).
+    [[nodiscard]] dnnl::memory::desc primitiveSrcDesc() const {
+        return m_primDesc.src_desc();
     }
 
     [[nodiscard]] DnnlMemoryDescPtr dstDesc() const {
@@ -90,6 +100,11 @@ public:
                                                        const DnnlShapeAgnosticDataPtr& shapeAgnosticData);
 
 private:
+    static dnnl::primitive_desc createPrimitiveDescForKey(const Key& key,
+                                                          const dnnl::engine& engine,
+                                                          const std::vector<impl_desc_type>& implPriorities,
+                                                          impl_desc_type defaultImplType);
+
     dnnl::stream m_stream;
     dnnl::primitive_desc m_primDesc;
     impl_desc_type m_implType;
@@ -98,6 +113,11 @@ private:
     DnnlMemoryDescPtr m_dstDesc;
     DnnlMemoryDescPtr m_scratchPadDesc;
     dnnl::primitive m_prim;
+    // Column-major src: the primitive reads a copy of src that m_srcReorder writes after its own scratchpad
+    // (m_colMajorSrcOffset bytes into the scratchpad buffer).
+    dnnl::memory::desc m_colMajorSrcDesc;
+    dnnl::primitive m_srcReorder;
+    size_t m_colMajorSrcOffset = 0;
 };
 
 using DnnlMatMulPrimitivePtr = std::shared_ptr<DnnlMatMulPrimitive>;
