@@ -117,10 +117,10 @@ class BaseFXDecoder(TorchDecoderBase):
     def arg_to_constant(arg):
         if isinstance(arg, torch.dtype):
             return make_constant(OVType.i64, Shape([]), [pt_to_scalar_type_map[arg]])
-        elif isinstance(arg, list):
+        elif isinstance(arg, (list, tuple)):
             if len(arg) > 0:
                 return make_constant(pt_to_ov_type_map[type(
-                    arg[0]).__name__], Shape([len(arg)]), arg)
+                    arg[0]).__name__], Shape([len(arg)]), list(arg))
             else:
                 # TODO: which type should we use if list is empty? Need a signaling value here
                 return make_constant(OVType.i32, Shape([0]), [])
@@ -260,6 +260,7 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         self._input_signature = []
         self._input_names = None
         self._example_input = None
+        self._output_is_none = None
 
         if isinstance(pt_module, torch.fx.graph_module.GraphModule):
             self._input_is_list = None
@@ -299,6 +300,9 @@ class TorchFXPythonDecoder (BaseFXDecoder):
                         uargs = [(name or arg[0], arg[1]) for name, arg in zip(output_names, uargs)]
                     self._outputs = [(arg[0], self._nodes.index(arg[1]))
                                      for arg in uargs if arg[1] is not None]
+                    # Preserve original output positions (0/1 for None slots) so higher-order ops
+                    # like scan can restore None placeholders and keep downstream getitem indices aligned.
+                    self._output_is_none = [int(arg[1] is None) for arg in uargs]
 
             if not input_shapes or len(input_shapes) == 0:
                 self.input_shapes = found_shapes
@@ -349,18 +353,26 @@ class TorchFXPythonDecoder (BaseFXDecoder):
                     # Store separately - subgraphs are accessed via get_subgraphs(), not inputs()
                     self._subgraph_inputs.append(SubgraphInput(arg, graph_module, arg_idx))
                 elif is_higher_order_op and isinstance(arg, (tuple, list)):
-                    # Special handling for higher-order operations (while_loop, cond, etc.)
+                    # Special handling for higher-order operations (while_loop, cond, scan, etc.)
                     num_inputs_before = len(self._inputs)
+                    hop_name = getattr(pt_module.target, "__name__", None)
                     if len(arg) == 0:
                         # Empty tuple/list (e.g., additional_inputs=() in while_loop) - skip entirely
                         pass
-                    elif all(isinstance(item, torch.fx.Node) for item in arg):
-                        # Tuple of nodes (e.g., carried_inputs in while_loop) - unpack into separate inputs
+                    elif (
+                        hop_name in ("scan", "while_loop", "cond")
+                        or all(isinstance(item, torch.fx.Node) for item in arg)
+                    ):
+                        # Unpack each element (including scalar/inlined values in mixed tuples for scan/while_loop/cond)
+                        # so inputs() stays aligned 1-to-1 with subgraph parameters.
                         for item in arg:
-                            self._inputs.append(self._nodes.index(item))
+                            if isinstance(item, torch.fx.Node):
+                                self._inputs.append(self._nodes.index(item))
+                            else:
+                                self._inputs.append(InlinedInput(item))
                             self.input_types.append(BaseFXDecoder.get_type_for_value(item))
                     else:
-                        # Mixed tuple - keep as single InlinedInput
+                        # Mixed tuple for other HOPs - keep as single InlinedInput
                         self._inputs.append(InlinedInput(arg))
                         self.input_types.append(BaseFXDecoder.get_type_for_value(arg))
                     self._hop_input_group_sizes.append(len(self._inputs) - num_inputs_before)
@@ -722,7 +734,10 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         if name == "__openvino_hop_input_group_sizes":
             sizes = getattr(self, "_hop_input_group_sizes", None)
             return OVAny(list(sizes)) if sizes else OVAny(None)
-        if name in self.pt_module.kwargs:
+        if name == "__openvino_output_is_none":
+            is_none = getattr(self, "_output_is_none", None)
+            return OVAny(list(is_none)) if is_none else OVAny(None)
+        if isinstance(self.pt_module, torch.fx.Node) and name in self.pt_module.kwargs:
             attr = self.pt_module.kwargs[name]
             if isinstance(attr, torch.dtype):
                 return OVAny(pt_to_ov_type_map[str(attr)])

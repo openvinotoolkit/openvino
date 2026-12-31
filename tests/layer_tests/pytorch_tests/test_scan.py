@@ -119,6 +119,46 @@ class TestScanFX(PytorchLayerTest):
 
         return ScanReverseDim1(), "scan"
 
+    def create_model_none_in_ys(self):
+        """``combine_fn`` returns ``(None, y1, y2)``: None slots must keep downstream getitem indices aligned."""
+
+        class ScanNoneInYs(torch.nn.Module):
+            def forward(self, xs):
+                def step(carry, x):
+                    carry = carry * 0.5 + x
+                    return carry, (None, carry.clone(), carry * 2)
+
+                carry, (_, y1, y2) = _scan(step, torch.zeros_like(xs[0]), xs)
+                return carry, y1, y2
+
+        return ScanNoneInYs(), "scan"
+
+    def create_model_length_no_xs(self):
+        """``xs=None, length=4`` with scalar 0D ``ys`` and an unused ``xs`` slice parameter."""
+
+        class ScanLengthNoXs(torch.nn.Module):
+            def forward(self, init):
+                def step(carry, _):
+                    carry = carry + 1.0
+                    return carry, carry.sum()
+
+                return _scan(step, init, None, length=4)
+
+        return ScanLengthNoXs(), "scan"
+
+    def create_model_mixed_additional_inputs(self):
+        """Mixed ``additional_inputs`` containing both a Tensor and a scalar integer."""
+
+        class ScanMixedAdditional(torch.nn.Module):
+            def forward(self, xs, weight):
+                def step(carry, x, w, scale):
+                    carry = carry + x * scale + w
+                    return carry, carry.clone()
+
+                return torch.ops.higher_order.scan(step, (torch.zeros_like(xs[0]),), (xs,), (weight, 2))
+
+        return ScanMixedAdditional(), "scan"
+
     def _run(self, model_and_kind, ie_device, precision, ir_version, **kwargs):
         self._test(*model_and_kind, ie_device, precision, ir_version,
                    trace_model=False, fx_kind="scan", **kwargs)
@@ -173,7 +213,9 @@ class TestScanFX(PytorchLayerTest):
             (example_xs,),
             dynamic_shapes={"xs": {0: torch.export.Dim("seq", min=2)}},
         )
-        assert self._check_fx_op_exist(exported, "scan"), f"Operation scan doesn't exist in FX graph. Graph:\n{exported.graph}"
+        assert self._check_fx_op_exist(exported, "scan"), (
+            f"Operation scan doesn't exist in FX graph. Graph:\n{exported.graph}"
+        )
         ov_model = convert_model(exported, dynamo=True)
         config = {hints.inference_precision: Type.f32} if precision == "FP32" else {}
         compiled = Core().compile_model(ov_model, ie_device, config)
@@ -194,3 +236,71 @@ class TestScanFX(PytorchLayerTest):
             assert ov_ys.dtype == ref_ys_np.dtype
             np.testing.assert_allclose(ov_carry, ref_carry_np, rtol=eps, atol=eps)
             np.testing.assert_allclose(ov_ys, ref_ys_np, rtol=eps, atol=eps)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_scan_none_in_ys(self, ie_device, precision, ir_version):
+        self.input_shapes = [(4, 2, 3)]
+        self._run(self.create_model_none_in_ys(), ie_device, precision, ir_version)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_scan_length_no_xs(self, ie_device, precision, ir_version):
+        self.input_shapes = [(2, 3)]
+        self._run(self.create_model_length_no_xs(), ie_device, precision, ir_version)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_scan_mixed_additional_inputs(self, ie_device, precision, ir_version):
+        self.input_shapes = [(4, 2, 3), (2, 3)]
+        self._run(self.create_model_mixed_additional_inputs(), ie_device, precision, ir_version)
+
+    @pytest.mark.parametrize("mutated_val", ["2", [2], (2,)])
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_scan_mutated_arg_indices_rejected(self, mutated_val, ie_device, precision):
+        """Scan bodies that mutate lifted inputs via mutated_arg_indices must be rejected before body conversion."""
+        if ie_device != "CPU" or precision != "FP32":
+            pytest.skip("Conversion-only check")
+
+        from openvino.frontend import OpConversionFailure
+
+        model, _ = self.create_model_single_carry()
+        example_xs = torch.randn(3, 2, 4)
+        exported = torch.export.export(model, (example_xs,))
+        for node in exported.graph.nodes:
+            if node.op == "call_function" and node.target is torch.ops.higher_order.scan:
+                node.kwargs = {**node.kwargs, "mutated_arg_indices": mutated_val}
+                break
+        else:
+            pytest.fail("Expected scan node in exported graph")
+
+        with pytest.raises(OpConversionFailure, match="mutated"):
+            convert_model(exported, dynamo=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_scan_body_mutation_without_kwarg_rejected(self, ie_device, precision):
+        """In-place input mutation in combine_fn (even without mutated_arg_indices) must not become stacked ys."""
+        if ie_device != "CPU" or precision != "FP32":
+            pytest.skip("Conversion-only check")
+
+        from openvino.frontend import OpConversionFailure
+
+        model, _ = self.create_model_additional_inputs()
+        example_xs = torch.randn(3, 2, 4)
+        exported = torch.export.export(model, (example_xs,))
+        for node in exported.graph.nodes:
+            if node.op == "call_function" and node.target is torch.ops.higher_order.scan:
+                sub_gm = getattr(exported.graph_module, node.args[0].target)
+                placeholders = [n for n in sub_gm.graph.nodes if n.op == "placeholder"]
+                # Mutate the lifted weight placeholder in-place inside combine_fn.
+                with sub_gm.graph.inserting_before(next(n for n in sub_gm.graph.nodes if n.op == "output")):
+                    sub_gm.graph.call_function(torch.ops.aten.add_.Tensor, args=(placeholders[-1], 1.0))
+                sub_gm.recompile()
+                break
+        else:
+            pytest.fail("Expected scan node in exported graph")
+
+        with pytest.raises(OpConversionFailure, match="unexpected outputs"):
+            convert_model(exported, dynamo=True)

@@ -6,6 +6,8 @@
 
 #include <limits>
 
+#include "helper_ops/internal_op.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -15,6 +17,7 @@
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10.hpp"
+#include "pt_framework_node.hpp"
 #include "translate_session.hpp"
 #include "utils.hpp"
 
@@ -331,13 +334,36 @@ OutputVector translate_scan_fx(const NodeContext& context) {
     PYTORCH_OP_CONVERSION_CHECK(num_init + num_xs + num_additional == inputs.size(),
                                 "scan input group sizes do not add up to its number of inputs.");
     PYTORCH_OP_CONVERSION_CHECK(num_xs > 0, "scan must have at least one xs to iterate over.");
+    if (context.has_attribute("mutated_arg_indices")) {
+        const auto mutated_attr = context.get_attribute_as_any("mutated_arg_indices");
+        if (mutated_attr.is<std::string>()) {
+            const auto& mutated = mutated_attr.as<std::string>();
+            PYTORCH_OP_CONVERSION_CHECK(
+                mutated.empty(),
+                "scan bodies that mutate lifted inputs (mutated_arg_indices=" + mutated + ") are not supported.");
+        } else if (mutated_attr.is<Output<Node>>()) {
+            const auto mutated_const = ov::util::get_constant_from_source(mutated_attr.as<Output<Node>>());
+            PYTORCH_OP_CONVERSION_CHECK(mutated_const && shape_size(mutated_const->get_shape()) == 0,
+                                        "scan bodies that mutate lifted inputs (non-empty mutated_arg_indices) are "
+                                        "not supported.");
+        } else {
+            PYTORCH_OP_CONVERSION_CHECK(mutated_attr.is<type::PyNone>(),
+                                        "scan bodies that mutate lifted inputs (mutated_arg_indices) are not "
+                                        "supported.");
+        }
+    }
 
+    auto sub_decoder = decoder->get_subgraph_decoder(0);
     auto body = context.convert_subgraph(0);
     const auto body_params = body->get_parameters();
     const auto body_results = body->get_results();
     PYTORCH_OP_CONVERSION_CHECK(body_params.size() == inputs.size(),
                                 "scan combine_fn must take one parameter per input. Expected " +
                                     std::to_string(inputs.size()) + ", got " + std::to_string(body_params.size()));
+    PYTORCH_OP_CONVERSION_CHECK(body_results.size() == sub_decoder->num_of_outputs(),
+                                "scan combine_fn produced unexpected outputs (e.g., from input mutation): expected " +
+                                    std::to_string(sub_decoder->num_of_outputs()) + ", got " +
+                                    std::to_string(body_results.size()));
     PYTORCH_OP_CONVERSION_CHECK(body_results.size() >= num_init,
                                 "scan combine_fn must return at least the next carry values.");
 
@@ -350,7 +376,9 @@ OutputVector translate_scan_fx(const NodeContext& context) {
         auto sliced_param = std::make_shared<v0::Parameter>(param->get_element_type(), PartialShape::dynamic());
         context.mark_node(sliced_param);
         sliced_param->set_friendly_name(param->get_friendly_name());
-        param->output(0).replace(context.mark_node(std::make_shared<v0::Squeeze>(sliced_param, axis_0)));
+        if (!param->output(0).get_target_inputs().empty()) {
+            param->output(0).replace(context.mark_node(std::make_shared<v0::Squeeze>(sliced_param, axis_0)));
+        }
         body->replace_parameter(body->get_parameter_index(param), sliced_param);
         sliced_params.push_back(std::move(sliced_param));
     }
@@ -387,15 +415,46 @@ OutputVector translate_scan_fx(const NodeContext& context) {
         loop->set_invariant_input(body_params[i], inputs[i]);
     }
 
-    OutputVector outputs;
+    OutputVector loop_outputs;
     for (size_t i = 0; i < num_init; i++) {
-        outputs.push_back(loop->get_iter_value(body_results[i], -1));
+        loop_outputs.push_back(loop->get_iter_value(body_results[i], -1));
     }
     for (size_t i = num_init; i < body_results.size(); i++) {
-        outputs.push_back(loop->get_concatenated_slices(body_results[i], 0, 1, 1, -1, 0));
+        loop_outputs.push_back(loop->get_concatenated_slices(body_results[i], 0, 1, 1, -1, 0));
     }
     loop->validate_and_infer_types();
     context.mark_node(loop);
+
+    // Restore None output placeholders dropped by the subgraph decoder so downstream getitem indices match PyTorch.
+    OutputVector outputs;
+    const auto is_none_attr = sub_decoder->get_attribute("__openvino_output_is_none");
+    if (is_none_attr.is<std::vector<int64_t>>()) {
+        const auto& is_none = is_none_attr.as<std::vector<int64_t>>();
+        size_t out_idx = 0;
+        for (size_t pos = 0; pos < is_none.size(); pos++) {
+            if (is_none[pos] != 0) {
+                PYTORCH_OP_CONVERSION_CHECK(pos >= num_init, "scan carry outputs cannot be None.");
+                auto none_node =
+                    std::make_shared<PtFrameworkNode>(std::make_shared<InternalOpDecoder>("prim::Constant", 1),
+                                                      OutputVector{});
+                auto attrs = none_node->get_attrs();
+                attrs["none_value"] = "";
+                attrs[PtFrameworkNode::failed_conversion_key] =
+                    "None constant cannot be converted to OpenVINO opset and should be removed by consuming "
+                    "operation.";
+                none_node->set_attrs(attrs);
+                outputs.push_back(context.mark_output(none_node->output(0)));
+            } else {
+                PYTORCH_OP_CONVERSION_CHECK(out_idx < loop_outputs.size(),
+                                            "scan output slot metadata exceeds converted loop outputs.");
+                outputs.push_back(loop_outputs[out_idx++]);
+            }
+        }
+        PYTORCH_OP_CONVERSION_CHECK(out_idx == loop_outputs.size(),
+                                    "scan output slot metadata does not match converted loop outputs.");
+    } else {
+        outputs = std::move(loop_outputs);
+    }
 
     // Like while_loop, scan returns a tuple that FX unpacks with getitem.
     return {context.mark_node(make_list_construct(outputs))};
