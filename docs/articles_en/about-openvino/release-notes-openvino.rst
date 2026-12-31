@@ -1546,7 +1546,7 @@ Previous 2026 releases
 
 	* Added preview support for video generation via Text2Video pipeline with LTX-Video model.
 	* Support for EAGLE3 speculative decoding pipeline to boost TPS with an additional EAGLE3 draft model. Support is also enabled on Intel NPU.
-	* `Conditional Diversity Visual Token Pruning <https://arxiv.org/pdf/2506.10967t>`__ to minimize TTFT of Qwen2/2.5 VL models, this feature is disabled by default and must be turned on.
+	* `Conditional Diversity Visual Token Pruning <https://arxiv.org/abs/2506.10967>`__ to minimize TTFT of Qwen2/2.5 VL models, this feature is disabled by default and must be turned on.
 	* Added word-level timestamp generation for detailed transcriptions with WhisperPipeline.
 	* Added ChatHistory API support for VLMPipeline with images and video.
 	* Added VLLMParser wrapper.
