@@ -3442,6 +3442,92 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinear_add_saturate_i8) {
     test_case.run();
 }
 
+// In the *_half_* tests below the results are halfway between two integers and the output zero point is odd.
+// As in ONNX Runtime, Sigmoid, Concat and Where round before adding the zero point, AveragePool and Add after it.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinearsigmoid_half_odd_zero_point) {
+    const auto model = convert_model("com.microsoft/q_linear_sigmoid.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<int8_t>(Shape{2, 3}, {-100, -100, 0, 0, 100, 100});
+    test_case.add_input<float>(Shape{1}, {1.0f});
+    test_case.add_input<int8_t>(Shape{1}, {0});
+    test_case.add_input<float>(Shape{1}, {1.0f});
+    test_case.add_input<int8_t>(Shape{1}, {1});
+    test_case.add_expected_output<int8_t>(Shape{2, 3}, {1, 1, 1, 1, 2, 2});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinear_concat_half_odd_zero_point) {
+    const auto model = convert_model("com.microsoft/qlinear_concat_u8.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{1}, {1.0f});
+    test_case.add_input<uint8_t>(Shape{1}, {127});
+    test_case.add_input<uint8_t>(Shape{4, 6}, std::vector<uint8_t>(24, 128));
+    test_case.add_input<float>(Shape{1}, {0.5f});
+    test_case.add_input<uint8_t>(Shape{1}, {127});
+    test_case.add_input<uint8_t>(Shape{4, 6}, std::vector<uint8_t>(24, 132));
+    test_case.add_input<float>(Shape{1}, {0.5f});
+    test_case.add_input<uint8_t>(Shape{1}, {127});
+    test_case.add_expected_output<uint8_t>(Shape{4, 12}, {127, 127, 127, 127, 127, 127, 129, 129, 129, 129, 129, 129,
+                                                          127, 127, 127, 127, 127, 127, 129, 129, 129, 129, 129, 129,
+                                                          127, 127, 127, 127, 127, 127, 129, 129, 129, 129, 129, 129,
+                                                          127, 127, 127, 127, 127, 127, 129, 129, 129, 129, 129, 129});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinear_where_half_odd_zero_point) {
+    const auto model = convert_model("com.microsoft/qlinear_where_u8_zero_point.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<bool>(Shape{2, 3}, {true, true, true, false, false, false});
+    test_case.add_input<uint8_t>(Shape{2, 3}, {128, 130, 132, 0, 0, 0});
+    test_case.add_input<float>(Shape{}, {0.5f});
+    test_case.add_input<uint8_t>(Shape{}, {127});
+    test_case.add_input<uint8_t>(Shape{2, 3}, {0, 0, 0, 126, 124, 122});
+    test_case.add_input<float>(Shape{}, {0.5f});
+    test_case.add_input<uint8_t>(Shape{}, {127});
+    test_case.add_input<float>(Shape{}, {1.0f});
+    test_case.add_input<uint8_t>(Shape{}, {127});
+    test_case.add_expected_output<uint8_t>(Shape{2, 3}, {127, 129, 129, 127, 125, 125});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinear_avg_pool_half_odd_zero_point) {
+    const auto model = convert_model("com.microsoft/qlinear_avg_pool_u8.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<uint8_t>(Shape{1, 1, 4, 4},
+                                 {128, 128, 128, 128, 127, 127, 129, 129, 126, 126, 129, 129, 127, 127, 130, 130});
+    test_case.add_input<float>(Shape{}, {1.0f});
+    test_case.add_input<uint8_t>(Shape{}, {127});
+    test_case.add_input<float>(Shape{}, {1.0f});
+    test_case.add_input<uint8_t>(Shape{}, {127});
+    test_case.add_expected_output<uint8_t>(Shape{1, 1, 2, 2}, {128, 128, 126, 130});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinear_add_half_odd_zero_point) {
+    const auto model = convert_model("com.microsoft/qlinear_add_saturate_i8.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<int8_t>(Shape{2, 2}, {1, 3, 5, -1});
+    test_case.add_input<float>(Shape{}, {0.5f});
+    test_case.add_input<int8_t>(Shape{}, {0});
+    test_case.add_input<int8_t>(Shape{2, 2}, {0, 0, 0, 0});
+    test_case.add_input<float>(Shape{}, {0.5f});
+    test_case.add_input<int8_t>(Shape{}, {0});
+    test_case.add_input<float>(Shape{}, {1.0f});
+    test_case.add_input<int8_t>(Shape{}, {1});
+    test_case.add_expected_output<int8_t>(Shape{2, 2}, {2, 2, 4, 0});
+
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_qlinear_add) {
     const auto model = convert_model("com.microsoft/q_linear_add.onnx");
     auto test_case = ov::test::TestCase(model, s_device);

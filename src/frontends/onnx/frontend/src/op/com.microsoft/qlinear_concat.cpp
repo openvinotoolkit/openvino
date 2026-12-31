@@ -15,9 +15,9 @@ using namespace ov::op;
 
 namespace ov::frontend::onnx::ai_onnx::detail {
 // Link with an existing translator
-extern std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& y_scale,
-                                                    const ov::Output<ov::Node>& y_zero_point,
-                                                    const ov::Output<ov::Node>& data);
+extern std::shared_ptr<ov::Node> make_requantize(const ov::Output<ov::Node>& y_scale,
+                                                 const ov::Output<ov::Node>& y_zero_point,
+                                                 const ov::Output<ov::Node>& data);
 }  // namespace ov::frontend::onnx::ai_onnx::detail
 
 namespace ov::frontend::onnx::com_microsoft::opset_1 {
@@ -46,7 +46,7 @@ ov::OutputVector qlinear_concat(const ov::frontend::onnx::Node& node) {
     auto axis = node.get_attribute_value<int64_t>("axis");
     auto concatenated = std::make_shared<v0::Concat>(dequantized_inputs, axis);
 
-    return {ai_onnx::detail::make_fake_quantize(Y_scale, Y_zero_point, concatenated)};
+    return {ai_onnx::detail::make_requantize(Y_scale, Y_zero_point, concatenated)};
 }
 
 ONNX_OP("QLinearConcat", OPSET_SINCE(1), com_microsoft::opset_1::qlinear_concat, MICROSOFT_DOMAIN);

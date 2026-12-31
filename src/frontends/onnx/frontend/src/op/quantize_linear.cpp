@@ -9,12 +9,15 @@
 #include "exceptions.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/exception.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/round.hpp"
 #include "openvino/op/subtract.hpp"
 #include "utils/common.hpp"
 #include "utils/reshape.hpp"
@@ -208,6 +211,26 @@ std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& y_scale
     return std::make_shared<v0::Convert>(
         std::make_shared<v0::FakeQuantize>(data, input_low, input_high, output_low, output_high, levels),
         destination_type);
+}
+
+// Rounds before adding the zero point: saturate(round(data / y_scale) + y_zero_point).
+// make_fake_quantize adds the zero point first, which gives a different result for values halfway
+// between two integers when the zero point is odd.
+std::shared_ptr<ov::Node> make_requantize(const ov::Output<ov::Node>& y_scale,
+                                          const ov::Output<ov::Node>& y_zero_point,
+                                          const ov::Output<ov::Node>& data) {
+    const ov::element::Type& destination_type = y_zero_point.get_element_type();
+    FRONT_END_GENERAL_CHECK(destination_type == ov::element::i8 || destination_type == ov::element::u8,
+                            "Output zero point must be either int8 or uint8. Got: ",
+                            destination_type);
+    const double low = destination_type == ov::element::i8 ? -128.0 : 0.0;
+    const double high = destination_type == ov::element::i8 ? 127.0 : 255.0;
+
+    const auto scaled = std::make_shared<v1::Divide>(data, y_scale);
+    const auto rounded = std::make_shared<v5::Round>(scaled, v5::Round::RoundMode::HALF_TO_EVEN);
+    const auto shifted =
+        std::make_shared<v1::Add>(rounded, std::make_shared<v0::Convert>(y_zero_point, data.get_element_type()));
+    return std::make_shared<v0::Convert>(std::make_shared<v0::Clamp>(shifted, low, high), destination_type);
 }
 
 bool is_per_tensor_quantization(const ov::Output<ov::Node>& scale, const ov::Output<ov::Node>& zero_point) {
