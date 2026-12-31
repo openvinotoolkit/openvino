@@ -37,7 +37,12 @@ CPU
       * Ubuntu 22.04 long-term support (LTS), 64-bit (Kernel 5.15+)
       * macOS 12.6 and above, ARM64
       * Red Hat Enterprise Linux (RHEL) 8 and 9, 64-bit
-      * openSUSE Tumbleweed, 64-bit and ARM64
+      * openSUSE Tumbleweed, x86-64 and ARM64
+      * openSUSE Leap 16.0 and 16.1, x86-64
+      * ARM64 with `pointer authentication <https://www.kernel.org/doc/html/latest/arch/arm64/pointer-authentication.html>`__
+        (``HWCAP_PACA``) for the OpenVINO 2026.4.0 CPU plug-in RPMs on openSUSE Leap 16.0 and 16.1.
+        Without this capability, ``ov::Core::get_available_devices()`` can terminate the process
+        with ``SIGILL`` during plug-in initialization, before inference.
       * Ubuntu 22.04 ARM64
 
 GPU
@@ -64,6 +69,7 @@ GPU
       * Ubuntu 24.04 long-term support (LTS), 64-bit
       * Ubuntu 22.04 long-term support (LTS), 64-bit
       * Red Hat Enterprise Linux (RHEL) 8 and 9, 64-bit
+      * openSUSE Tumbleweed, Leap 16.0, and Leap 16.1, x86-64 only (native Intel GPU RPMs)
 
    .. tab-item:: Additional considerations
 
@@ -84,6 +90,7 @@ Intel® Neural Processing Unit
 
       * Ubuntu 24.04 long-term support (LTS), 64-bit (preview support)
       * Ubuntu 22.04 long-term support (LTS), 64-bit
+      * openSUSE Tumbleweed, Leap 16.0, and Leap 16.1, x86-64 only (native Intel NPU RPMs)
       * Windows 11, 64-bit (22H2 and later)
 
    .. tab-item:: Additional considerations
@@ -103,6 +110,7 @@ Operating systems and developer environment
 
       * Ubuntu 24.04 with Linux kernel 6.8+
       * Ubuntu 22.04 with Linux kernel 5.15+
+      * openSUSE Tumbleweed, Leap 16.0, and Leap 16.1 (see the CPU, GPU, and NPU requirements above)
       * Red Hat Enterprise Linux 9.3-9.4 with Linux kernel 5.4
 
       Build environment components:
@@ -318,7 +326,9 @@ to learn more about the release types.
          .. tab-item:: Linux
             :sync: linux
 
-            OpenVINO RPM packages are compatible with and can be run on openSUSE Tumbleweed only.
+            openSUSE provides native OpenVINO RPMs for Tumbleweed, Leap 16.0, and Leap 16.1.
+            For CPU requirements and package names by version and architecture, see the
+            :doc:`ZYPPER installation guide <../../get-started/install-openvino/install-openvino-zypper>`.
 
             Software:
 
