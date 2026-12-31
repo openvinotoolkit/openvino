@@ -71,8 +71,8 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
         PYTORCH_OP_CONVERSION_CHECK(dim >= -r && dim < r, "aten::cummax/cummin: dim is out of range.");
     }
     if (is_dim_checked && rank.get_length() == 0) {
-        // A 0-d input is returned as is, with index 0, but as a node of its own, so that it does not share tensor names with the
-        // input.
+        // A 0-d input is returned as is, with index 0, but as a node of its own, so that it does not share tensor names
+        // with the input.
         auto scalar_shape = context.mark_node(v0::Constant::create(element::i64, Shape{0}, std::vector<int64_t>{}));
         auto zero_index = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
         return {context.mark_node(std::make_shared<v1::Reshape>(x, scalar_shape, false)), zero_index};
