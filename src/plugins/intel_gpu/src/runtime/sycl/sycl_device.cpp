@@ -11,14 +11,14 @@
 #include "gpu/intel/jit/generator.hpp"
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
-#include "sycl_device.hpp"
 #include "device_arch.hpp"
-#include "sycl_common.hpp"
 #include "driver_dev_id.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "sycl_common.hpp"
+#include "sycl_device.hpp"
 #ifdef OV_GPU_VENDOR_NVIDIA
-#include "ocl/ocl_device.hpp"
-#include "ocl/ocl_device_detector.hpp"
+#    include "ocl/ocl_device.hpp"
+#    include "ocl/ocl_device_detector.hpp"
 #endif
 
 #include <map>
@@ -105,16 +105,15 @@ gfx_version parse_version(uint32_t gmdid) {
     return {major, minor, revision};
 }
 
-uint32_t query_device_ip_version(const ::sycl::device& device) {
+uint32_t query_device_architecture_id(const ::sycl::device& device) {
 #if SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE
     namespace syclex = ::sycl::ext::oneapi::experimental;
 
     try {
-        // arch = 0xAABBBBCCCCCCCCDD
-        // for Intel GPU, AA=0x00, BBBB=reserved, CCCCCCCC=GMDID, DD=reserved
+        // arch = 0xAABBBBCCCCCCCCDD. CCCCCCCC contains the Intel GMDID or NVIDIA SM version ID.
         const auto arch = device.get_info<syclex::info::device::architecture>();
 
-        // extract GMDID from arch
+        // Extract CCCCCCCC from the device architecture value.
         return static_cast<uint32_t>(static_cast<uint64_t>(arch) >> 8);
     } catch (const ::sycl::exception&) {
         return 0;
@@ -123,6 +122,11 @@ uint32_t query_device_ip_version(const ::sycl::device& device) {
     (void)device;
     return 0;
 #endif
+}
+
+gfx_version parse_nvidia_compute_capability(uint32_t architecture_id) {
+    // NVIDIA SM architecture IDs encode the compute capability as two hexadecimal digits.
+    return {static_cast<uint16_t>(architecture_id >> 4), static_cast<uint8_t>(architecture_id & 0xF), 0};
 }
 
 }  // namespace
@@ -228,9 +232,7 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
         // follows the OpenCL order the kernels are written in (dim 0 is the fastest-varying one), so reverse it.
         // On NVIDIA this yields (1024, 1024, 64): CUDA allows at most 64 threads along blockDim.z.
         const auto sizes = device.get_info<::sycl::info::device::max_work_item_sizes<3>>();
-        info.max_work_item_sizes = {static_cast<uint64_t>(sizes[2]),
-                                    static_cast<uint64_t>(sizes[1]),
-                                    static_cast<uint64_t>(sizes[0])};
+        info.max_work_item_sizes = {static_cast<uint64_t>(sizes[2]), static_cast<uint64_t>(sizes[1]), static_cast<uint64_t>(sizes[0])};
     }
 
     info.max_local_mem_size = device.get_info<::sycl::info::device::local_mem_size>();
@@ -330,7 +332,7 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
         }
 #endif
 
-        const uint32_t ip_version = query_device_ip_version(device);
+        const uint32_t ip_version = query_device_architecture_id(device);
         if (ip_version != 0) {
             const auto parsed_ver = parse_version(ip_version);
 #if !defined(ENABLE_ONEDNN_FOR_GPU) || !defined(OV_GPU_VENDOR_INTEL)
@@ -346,7 +348,7 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
             info.has_separate_cache = info.has_separate_cache || info.arch >= gpu_arch::xe_hpg;
         }
     } else if (info.vendor_id == NVIDIA_VENDOR_ID) {
-        info.gfx_ver = {0, 0, 0}; // no corresponding info in SYCL
+        info.gfx_ver = parse_nvidia_compute_capability(query_device_architecture_id(device));
 
         // The NVIDIA OpenCL compiler has no sub-group built-ins (neither cl_khr_subgroups nor cl_intel_subgroups), so
         // kernels that use sub-groups are not selected.
@@ -405,7 +407,9 @@ constexpr uint64_t nvidia_reserved_local_mem_size = 256;
 // SYCL device from being created: the kernel builder reports it, with that reason, once an OpenCL kernel is built.
 std::shared_ptr<ocl::ocl_device> find_matching_ocl_device(const device_info& info, std::string& error) {
     const auto& uuid = info.uuid.uuid;
-    if (std::all_of(uuid.begin(), uuid.end(), [](uint8_t byte) { return byte == 0; })) {
+    if (std::all_of(uuid.begin(), uuid.end(), [](uint8_t byte) {
+            return byte == 0;
+        })) {
         error = "the SYCL device reports no UUID, so no OpenCL device can be matched to it";
         return nullptr;
     }
@@ -444,8 +448,7 @@ sycl_device::sycl_device(const ::sycl::device dev, const ::sycl::context& ctx, c
             // memory (163 KB on A100). The static shared memory the kernels use beyond their own __local arrays
             // (nvidia_reserved_local_mem_size) is kept out of it.
             const auto ocl_local_mem_size = _ocl_device->get_info().max_local_mem_size;
-            _info.max_local_mem_size = ocl_local_mem_size > nvidia_reserved_local_mem_size ?
-                                       ocl_local_mem_size - nvidia_reserved_local_mem_size : 0;
+            _info.max_local_mem_size = ocl_local_mem_size > nvidia_reserved_local_mem_size ? ocl_local_mem_size - nvidia_reserved_local_mem_size : 0;
         } else {
             GPU_DEBUG_LOG << "[GPU] No OpenCL device matches the SYCL device " << _info.dev_name << ", so OpenCL "
                           << "kernels cannot be built for it: " << _ocl_device_error << std::endl;
