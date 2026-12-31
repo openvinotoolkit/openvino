@@ -16,8 +16,10 @@
 #include "intel_gpu/primitives/assign.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/runtime/utils.hpp"
 #include "openvino/reference/convert.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/memory.hpp"
 
 #include <algorithm>
@@ -296,6 +298,210 @@ TEST(convert_and_copy_test, string_host_tensor_has_live_elements) {
     EXPECT_EQ(tensor->get_shape(), (ov::Shape{2}));
     tensor->data<std::string>()[0] = std::string(64, 'A');
     tensor->data<std::string>()[1] = "short";
+    EXPECT_EQ(tensor->data<std::string>()[0], std::string(64, 'A'));
+    EXPECT_EQ(tensor->data<std::string>()[1], "short");
+    tensor = {};
+}
+
+namespace {
+constexpr size_t host_buffer_alignment = 4096;
+
+// SharedBuffer over user memory (allocated with ov::util::aligned_alloc), the memory is owned by the shared object
+std::shared_ptr<ov::AlignedBuffer> make_user_memory_shared_buffer(size_t size, std::weak_ptr<void>* observer = nullptr) {
+    std::shared_ptr<void> memory(ov::util::aligned_alloc(host_buffer_alignment, size), ov::util::aligned_free);
+    OPENVINO_ASSERT(memory != nullptr);
+    if (observer) {
+        *observer = memory;
+    }
+    return std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(static_cast<char*>(memory.get()), size, memory);
+}
+}  // namespace
+
+TEST(convert_and_copy_test, host_tensor_from_aligned_buffer_wraps_buffer) {
+#ifdef OV_GPU_WITH_SYCL_RT
+    GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
+#endif
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    const ov::Shape shape{2, 2, 32, 32};
+    const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+    const size_t buffer_size = cldnn::align_to(byte_size, host_buffer_alignment);
+    auto buffer = std::make_shared<ov::AlignedBuffer>(buffer_size, host_buffer_alignment);
+
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+    ASSERT_TRUE(tensor);
+
+    auto host_tensor = std::dynamic_pointer_cast<USMHostTensor>(tensor._ptr);
+    ASSERT_NE(host_tensor, nullptr);
+    auto user_memory_tensor = std::dynamic_pointer_cast<UserMemoryHostTensor>(tensor._ptr);
+    ASSERT_NE(user_memory_tensor, nullptr);
+    EXPECT_EQ(user_memory_tensor->get_buffer(), buffer);
+    EXPECT_EQ(tensor->data(), buffer->data());
+    EXPECT_EQ(std::as_const(*tensor).data(), buffer->data());
+    EXPECT_EQ(tensor->data(ov::element::f32), buffer->data());
+    EXPECT_EQ(tensor->data_rw(), buffer->data());
+    EXPECT_EQ(tensor->get_shape(), shape);
+    EXPECT_EQ(tensor->get_element_type(), ov::element::f32);
+    EXPECT_EQ(tensor->get_byte_size(), byte_size);
+    EXPECT_TRUE(tensor->is_continuous());
+
+    auto impl = host_tensor->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_NE(impl->get_original_memory(), nullptr);
+    EXPECT_EQ(impl->get_context(), context);
+    const auto& properties = impl->get_properties();
+    EXPECT_EQ(properties.at(ov::intel_gpu::shared_mem_type.name()).as<ov::intel_gpu::SharedMemType>(),
+              ov::intel_gpu::SharedMemType::CPU_VA);
+    EXPECT_EQ(properties.at(ov::intel_gpu::cpu_va.name()).as<void*>(), static_cast<void*>(buffer->data()));
+    EXPECT_EQ(properties.at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(buffer_size));
+
+    // the tensor stores the buffer
+    host_tensor = {};
+    user_memory_tensor = {};
+    impl = {};
+    EXPECT_GT(buffer.use_count(), 1);
+    tensor = {};
+    EXPECT_EQ(buffer.use_count(), 1);
+}
+
+TEST(convert_and_copy_test, host_tensor_from_shared_buffer_keeps_user_memory_alive) {
+#ifdef OV_GPU_WITH_SYCL_RT
+    GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
+#endif
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    const ov::Shape shape{1, 1024};
+    const size_t buffer_size = cldnn::align_to(ov::shape_size(shape) * sizeof(float), host_buffer_alignment);
+    std::weak_ptr<void> memory_observer;
+    auto buffer = make_user_memory_shared_buffer(buffer_size, &memory_observer);
+    void* user_data = buffer->data();
+
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+    ASSERT_NE(std::dynamic_pointer_cast<UserMemoryHostTensor>(tensor._ptr), nullptr);
+    EXPECT_EQ(tensor->data(), user_data);
+
+    // the tensor keeps the buffer and, through it, the user memory alive
+    buffer = {};
+    ASSERT_FALSE(memory_observer.expired());
+    static_cast<float*>(tensor->data())[0] = 42.f;
+    EXPECT_EQ(static_cast<float*>(user_data)[0], 42.f);
+
+    tensor = {};
+    EXPECT_TRUE(memory_observer.expired());
+}
+
+TEST(convert_and_copy_test, host_tensor_from_shared_buffer_is_accessible_by_device) {
+#ifdef OV_GPU_WITH_SYCL_RT
+    GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
+#endif
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto& context_engine = context->get_engine();
+    auto stream = context_engine.create_stream(get_test_default_config(context_engine));
+
+    const ov::Shape shape{1, 1024};
+    const size_t buffer_size = cldnn::align_to(ov::shape_size(shape) * sizeof(float), host_buffer_alignment);
+    auto buffer = make_user_memory_shared_buffer(buffer_size);
+    auto* user_data = reinterpret_cast<float*>(buffer->data());
+    for (size_t i = 0; i < ov::shape_size(shape); ++i) {
+        user_data[i] = static_cast<float>(i);
+    }
+
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+    auto host_tensor = std::dynamic_pointer_cast<USMHostTensor>(tensor._ptr);
+    ASSERT_NE(host_tensor, nullptr);
+
+    // The device reads the buffer memory through the imported device buffer without an explicit host copy
+    layout dst_layout{shape, ov::element::f32, format::bfyx};
+    auto dst_mem = context_engine.allocate_memory(dst_layout);
+    OV_ASSERT_NO_THROW(dst_mem->copy_from(*stream, *host_tensor->get_impl()->get_original_memory(), true));
+    {
+        cldnn::mem_lock<float, mem_lock_type::read> dst_ptr(dst_mem, *stream);
+        for (size_t i = 0; i < ov::shape_size(shape); ++i) {
+            ASSERT_EQ(dst_ptr[i], user_data[i]) << "index " << i;
+        }
+    }
+
+    // The CPU path of convert_and_copy uses data() which must return the buffer memory pointer
+    auto dst_host_mem = context_engine.allocate_memory(dst_layout);
+    OV_ASSERT_NO_THROW(convert_and_copy(tensor._ptr.get(), dst_host_mem, *stream, dst_layout, false));
+    {
+        cldnn::mem_lock<float, mem_lock_type::read> dst_ptr(dst_host_mem, *stream);
+        for (size_t i = 0; i < ov::shape_size(shape); ++i) {
+            ASSERT_EQ(dst_ptr[i], user_data[i]) << "index " << i;
+        }
+    }
+
+    host_tensor = {};
+    tensor = {};
+}
+
+TEST(convert_and_copy_test, host_tensor_from_shared_buffer_over_part_of_aligned_buffer) {
+#ifdef OV_GPU_WITH_SYCL_RT
+    GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
+#endif
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    const ov::Shape shape{1, 1024};
+    const size_t buffer_size = cldnn::align_to(ov::shape_size(shape) * sizeof(float), host_buffer_alignment);
+    auto owner = std::make_shared<ov::AlignedBuffer>(2 * buffer_size, host_buffer_alignment);
+    std::byte* second_half = owner->data() + buffer_size;
+    std::shared_ptr<ov::AlignedBuffer> buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(second_half, buffer_size, owner);
+
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+    ASSERT_NE(std::dynamic_pointer_cast<UserMemoryHostTensor>(tensor._ptr), nullptr);
+    EXPECT_EQ(tensor->data(), static_cast<void*>(second_half));
+
+    tensor = {};
+    buffer = {};
+    EXPECT_EQ(owner.use_count(), 1);
+}
+
+TEST(convert_and_copy_test, host_tensor_from_buffer_smaller_size_throws) {
+#ifdef OV_GPU_WITH_SYCL_RT
+    GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
+#endif
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    const ov::Shape shape{1, 2048};
+    auto buffer = std::make_shared<ov::AlignedBuffer>(ov::shape_size(shape) * sizeof(float) / 2, host_buffer_alignment);
+
+    ASSERT_THROW(context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer), ov::Exception);
+}
+
+TEST(convert_and_copy_test, host_tensor_from_null_buffer_throws) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    const ov::Shape shape{1, 1024};
+    ASSERT_THROW(context->create_host_tensor_from_buffer(ov::element::f32, shape, nullptr), ov::Exception);
+    ASSERT_THROW(context->create_host_tensor_from_buffer(ov::element::f32, shape, std::make_shared<ov::AlignedBuffer>()), ov::Exception);
+}
+
+TEST(convert_and_copy_test, string_host_tensor_from_shared_buffer_is_wrapped) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    std::shared_ptr<std::string[]> strings(new std::string[2]{std::string(64, 'A'), "short"});
+    std::shared_ptr<ov::AlignedBuffer> buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<std::string[]>>>(reinterpret_cast<char*>(strings.get()),
+                                                                           2 * sizeof(std::string),
+                                                                           strings);
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_host_tensor_from_buffer(ov::element::string, ov::Shape{2}, buffer));
+    ASSERT_TRUE(tensor);
+    ASSERT_FALSE(std::dynamic_pointer_cast<USMHostTensor>(tensor._ptr));
+    EXPECT_EQ(tensor->data(), static_cast<void*>(strings.get()));
+    EXPECT_EQ(tensor->get_shape(), (ov::Shape{2}));
     EXPECT_EQ(tensor->data<std::string>()[0], std::string(64, 'A'));
     EXPECT_EQ(tensor->data<std::string>()[1], "short");
     tensor = {};

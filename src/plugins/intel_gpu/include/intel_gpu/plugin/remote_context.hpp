@@ -73,6 +73,35 @@ public:
 
     const ov::AnyMap& get_property() const override;
     ov::SoPtr<ov::ITensor> create_host_tensor(ov::element::Type type, const ov::Shape& shape) override;
+    /**
+     * @brief Creates a host tensor on top of the memory of the given buffer. The memory is not copied: it is imported
+     * into the device context as a host buffer (TensorType::BT_CPU_VA, e.g. OpenCL buffer with CL_MEM_USE_HOST_PTR),
+     * so the device accesses the buffer memory directly.
+     * The buffer can be an ov::AlignedBuffer or any derived class, e.g. ov::SharedBuffer<T> wrapping memory allocated
+     * elsewhere. The returned tensor (UserMemoryHostTensor) stores the buffer, so the memory stays valid while the
+     * tensor exists.
+     * @note Limitations:
+     *  - The buffer data() must be aligned to the device cacheline size and the buffer size() must be a multiple of
+     *    the cacheline size (required when CL_MEM_FORCE_HOST_MEMORY_INTEL is used for importing), otherwise an
+     *    exception is thrown. Page aligned (4096 bytes) memory and size satisfy this requirement. An ov::SharedBuffer
+     *    over arbitrary memory may not satisfy it.
+     *  - The buffer memory must not be modified by the user while an inference which uses the tensor is running.
+     *  - The imported buffer is not a USM allocation. The zero-copy path in an inference request is used only if the
+     *    tensor is created from the same context the model is compiled with, and no element type conversion is
+     *    required; otherwise the data is copied. For ov::element::boolean inputs the plugin may try to re-wrap
+     *    the memory as USM (which is not supported for regular host memory), so such inputs are not supported.
+     *  - The tensor shape cannot be enlarged beyond the shape the tensor was created with.
+     *  - ov::element::string tensors are not imported: the buffer memory (which must contain constructed std::string
+     *    objects) is only wrapped into a regular host tensor (see ov::IRemoteContext default implementation).
+     * @param type Tensor element type.
+     * @param shape Tensor shape.
+     * @param buffer Buffer with the host memory: ov::AlignedBuffer or a derived class like ov::SharedBuffer<T>.
+     * Its size() must not be smaller than the tensor byte size.
+     * @return A tensor instance which data() returns buffer->data().
+     */
+    ov::SoPtr<ov::ITensor> create_host_tensor_from_buffer(ov::element::Type type,
+                                                          const ov::Shape& shape,
+                                                          const std::shared_ptr<ov::AlignedBuffer>& buffer) override;
     ov::SoPtr<ov::IRemoteTensor> create_tensor(const ov::element::Type& type, const ov::Shape& shape, const ov::AnyMap& params) override;
 
     cldnn::engine& get_engine();

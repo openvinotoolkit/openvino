@@ -56,6 +56,37 @@ public:
      */
     ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type, const ov::Shape& shape) override;
 
+    /**
+     * @brief This method is used to create a host tensor object friendly for the device in current context on top of
+     * the memory of the given buffer. The memory is imported into the level zero context, it is not copied.
+     * The buffer can be an ov::AlignedBuffer or any derived class, e.g. ov::SharedBuffer<T> wrapping memory allocated
+     * elsewhere. The returned tensor (ZeroHostTensor) stores the buffer, so the memory stays valid while the tensor
+     * exists.
+     * @note Limitations:
+     *  - Importing user memory requires driver support of the external memory standard allocation import
+     *    (see ZeroInitStructsHolder::isExternalMemoryStandardAllocationSupported()), otherwise an exception is thrown.
+     *  - The buffer data() must be aligned to the standard page size (4096 bytes) and the buffer size() must be a
+     *    multiple of the standard page size, otherwise an exception is thrown. An ov::AlignedBuffer allocated with
+     *    the default alignment (64 bytes) or an ov::SharedBuffer over arbitrary memory may not satisfy it: e.g. use
+     *    ov::AlignedBuffer(size, 4096) with size multiple of 4096.
+     *  - The memory range must not be part of an allocation which already exists in the level zero context (e.g. a
+     *    part of a ZeroHostTensor/ZeroRemoteTensor memory) unless it is fully contained in a previously imported
+     *    range, otherwise an exception is thrown.
+     *  - The buffer memory must not be modified by the user while an inference which uses the tensor is running.
+     *  - Tensors with zero elements are not supported.
+     *  - The tensor shape cannot be enlarged beyond the shape the tensor was created with.
+     *  - ov::element::string tensors are not imported: the buffer memory (which must contain constructed std::string
+     *    objects) is only wrapped into a regular host tensor (see ov::IRemoteContext default implementation).
+     * @param type Tensor element type.
+     * @param shape Tensor shape.
+     * @param buffer Buffer with the host memory: ov::AlignedBuffer or a derived class like ov::SharedBuffer<T>.
+     * Its size() must not be smaller than the tensor byte size.
+     * @return A tensor instance with device friendly memory.
+     */
+    ov::SoPtr<ov::ITensor> create_host_tensor_from_buffer(const ov::element::Type type,
+                                                          const ov::Shape& shape,
+                                                          const std::shared_ptr<ov::AlignedBuffer>& buffer) override;
+
 private:
     std::shared_ptr<ov::IRemoteContext> get_this_shared_ptr();
 

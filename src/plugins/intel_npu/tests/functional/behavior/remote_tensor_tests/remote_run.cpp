@@ -16,6 +16,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_npu/level_zero/level_zero.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "remote_context.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 #include "zero_backend.hpp"
@@ -1281,6 +1282,308 @@ TEST_P(RemoteRunTests, CheckOutputDataFromTwoRunsInOutRemoteTensorsHostTensor2) 
     EXPECT_NE(remote_output_tensor.get(), l0_host_output_tensor.data());
     EXPECT_NE(memcmp(remote_output_tensor.get(), l0_host_output_tensor.data(), remote_output_tensor.get_byte_size()),
               0);
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromAlignedBuffer) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    if (std::make_shared<::intel_npu::ZeroInitStructsHolder>()->isExternalMemoryStandardAllocationSupported()) {
+        auto shape = Shape{1, 1024};
+        const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+        auto buffer = std::make_shared<ov::AlignedBuffer>(byte_size, 4096);
+
+        std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
+            std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+        ov::SoPtr<ov::ITensor> host_tensor;
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+
+        auto zero_host_tensor = std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr);
+        ASSERT_NE(zero_host_tensor, nullptr);
+        EXPECT_EQ(host_tensor->data(), buffer->data());
+        EXPECT_EQ(host_tensor->get_shape(), shape);
+        EXPECT_EQ(host_tensor->get_element_type(), ov::element::f32);
+        EXPECT_EQ(host_tensor->get_byte_size(), byte_size);
+        EXPECT_TRUE(host_tensor->is_continuous());
+        EXPECT_EQ(zero_host_tensor->get_impl()
+                      ->get_properties()
+                      .at(ov::intel_npu::mem_type.name())
+                      .as<ov::intel_npu::MemType>(),
+                  ov::intel_npu::MemType::CPU_VA);
+
+        // the memory is not copied, so changes made through the buffer are visible through the tensor
+        reinterpret_cast<float*>(buffer->data())[0] = 42.f;
+        EXPECT_EQ(static_cast<float*>(host_tensor->data())[0], 42.f);
+
+        // the tensor stores the buffer
+        EXPECT_GT(buffer.use_count(), 1);
+        zero_host_tensor = {};
+        host_tensor = {};
+        EXPECT_EQ(buffer.use_count(), 1);
+    } else {
+        GTEST_SKIP() << "Standard allocation is not supported by the driver";
+    }
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromAlignedBufferBiggerThanTensor) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    if (std::make_shared<::intel_npu::ZeroInitStructsHolder>()->isExternalMemoryStandardAllocationSupported()) {
+        auto shape = Shape{1, 1024};
+        const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+        auto buffer = std::make_shared<ov::AlignedBuffer>(2 * byte_size, 4096);
+
+        std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
+            std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+        ov::SoPtr<ov::ITensor> host_tensor;
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+        ASSERT_NE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr), nullptr);
+        EXPECT_EQ(host_tensor->data(), buffer->data());
+        EXPECT_EQ(host_tensor->get_shape(), shape);
+        EXPECT_EQ(host_tensor->get_byte_size(), byte_size);
+    } else {
+        GTEST_SKIP() << "Standard allocation is not supported by the driver";
+    }
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferOverUserMemory) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    if (std::make_shared<::intel_npu::ZeroInitStructsHolder>()->isExternalMemoryStandardAllocationSupported()) {
+        auto shape = Shape{1, 1024};
+        const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+
+        // user memory with a custom owner
+        std::shared_ptr<void> user_memory(::operator new(byte_size, std::align_val_t(4096)), [](void* ptr) {
+            ::operator delete(ptr, std::align_val_t(4096));
+        });
+        std::weak_ptr<void> user_memory_observer = user_memory;
+        void* user_data = user_memory.get();
+        std::shared_ptr<ov::AlignedBuffer> buffer =
+            std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(static_cast<char*>(user_data),
+                                                                      byte_size,
+                                                                      user_memory);
+
+        std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
+            std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+        ov::SoPtr<ov::ITensor> host_tensor;
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+        ASSERT_NE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr), nullptr);
+        EXPECT_EQ(host_tensor->data(), user_data);
+        EXPECT_EQ(host_tensor->get_shape(), shape);
+        EXPECT_EQ(host_tensor->get_byte_size(), byte_size);
+
+        // the tensor keeps the buffer and, through it, the user memory alive
+        user_memory = {};
+        buffer = {};
+        ASSERT_FALSE(user_memory_observer.expired());
+        static_cast<float*>(host_tensor->data())[0] = 42.f;
+        EXPECT_EQ(static_cast<float*>(user_data)[0], 42.f);
+
+        host_tensor = {};
+        EXPECT_TRUE(user_memory_observer.expired());
+    } else {
+        GTEST_SKIP() << "Standard allocation is not supported by the driver";
+    }
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferOverPartOfAlignedBuffer) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    if (std::make_shared<::intel_npu::ZeroInitStructsHolder>()->isExternalMemoryStandardAllocationSupported()) {
+        auto shape = Shape{1, 1024};
+        const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+        auto owner = std::make_shared<ov::AlignedBuffer>(2 * byte_size, 4096);
+
+        // the second half of the owner buffer, still aligned to the standard page size
+        std::byte* second_half = owner->data() + byte_size;
+        std::shared_ptr<ov::AlignedBuffer> buffer =
+            std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(second_half, byte_size, owner);
+
+        std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
+            std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+        ov::SoPtr<ov::ITensor> host_tensor;
+        OV_ASSERT_NO_THROW(host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer));
+        ASSERT_NE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr), nullptr);
+        EXPECT_EQ(host_tensor->data(), static_cast<void*>(second_half));
+        EXPECT_EQ(host_tensor->get_byte_size(), byte_size);
+
+        host_tensor = {};
+        buffer = {};
+        EXPECT_EQ(owner.use_count(), 1);
+    } else {
+        GTEST_SKIP() << "Standard allocation is not supported by the driver";
+    }
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromBufferExpectedErrorSmallerSize) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    auto shape = Shape{1, 2048};
+    const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+    auto buffer = std::make_shared<ov::AlignedBuffer>(byte_size / 2, 4096);
+
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer),
+                 ov::Exception);
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromBufferExpectedErrorNullBuffer) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    auto shape = Shape{1, 1024};
+
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, nullptr),
+                 ov::Exception);
+    ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32,
+                                                                                 shape,
+                                                                                 std::make_shared<ov::AlignedBuffer>()),
+                 ov::Exception);
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferExpectedErrorUnalignedAddress) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    if (std::make_shared<::intel_npu::ZeroInitStructsHolder>()->isExternalMemoryStandardAllocationSupported()) {
+        auto shape = Shape{1, 1024};
+        const size_t byte_size = ov::shape_size(shape) * sizeof(float);
+        auto owner = std::make_shared<ov::AlignedBuffer>(byte_size + 4096, 4096);
+        std::shared_ptr<ov::AlignedBuffer> buffer =
+            std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(owner->data() + 64,
+                                                                                   byte_size,
+                                                                                   owner);
+
+        std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
+            std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+        ASSERT_THROW(auto host_tensor = zero_context->create_host_tensor_from_buffer(ov::element::f32, shape, buffer),
+                     std::exception);
+    } else {
+        GTEST_SKIP() << "Standard allocation is not supported by the driver";
+    }
+}
+
+TEST_P(RemoteRunTests, CreateHostTensorFromSharedBufferStringElementsAreWrapped) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+    std::shared_ptr<std::string[]> strings(new std::string[2]{std::string(64, 'A'), "short"});
+    std::shared_ptr<ov::AlignedBuffer> buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<std::string[]>>>(reinterpret_cast<char*>(strings.get()),
+                                                                           2 * sizeof(std::string),
+                                                                           strings);
+    ov::SoPtr<ov::ITensor> host_tensor;
+    OV_ASSERT_NO_THROW(host_tensor =
+                           zero_context->create_host_tensor_from_buffer(ov::element::string, ov::Shape{2}, buffer));
+    ASSERT_FALSE(std::dynamic_pointer_cast<::intel_npu::ZeroHostTensor>(host_tensor._ptr));
+    EXPECT_EQ(host_tensor->data(), static_cast<void*>(strings.get()));
+    EXPECT_EQ(host_tensor->get_shape(), (ov::Shape{2}));
+    EXPECT_EQ(host_tensor->data<std::string>()[0], std::string(64, 'A'));
+    EXPECT_EQ(host_tensor->data<std::string>()[1], "short");
+    host_tensor = {};
+}
+
+TEST_P(RemoteRunTests, CheckOutputDataFromTwoRunsInOutHostTensorsFromAlignedAndSharedBuffers) {
+    // Skip test according to plugin specific disabled_test_patterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    if (std::make_shared<::intel_npu::ZeroInitStructsHolder>()->isExternalMemoryStandardAllocationSupported()) {
+        auto shape = Shape{1, 1024};
+        auto shape_size = ov::shape_size(shape);
+        const size_t byte_size = shape_size * sizeof(float);
+        auto model = createModel(element::f32, shape, "N...");
+
+        // input: AlignedBuffer
+        auto input_buffer = std::make_shared<ov::AlignedBuffer>(byte_size, 4096);
+        auto* input_data = reinterpret_cast<float*>(input_buffer->data());
+        for (size_t i = 0; i < shape_size; ++i) {
+            input_data[i] = 5.f;
+        }
+
+        // output: SharedBuffer over user memory
+        std::shared_ptr<void> output_memory(::operator new(byte_size, std::align_val_t(4096)), [](void* ptr) {
+            ::operator delete(ptr, std::align_val_t(4096));
+        });
+        auto* output_data = static_cast<float*>(output_memory.get());
+        std::shared_ptr<ov::AlignedBuffer> output_buffer =
+            std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(reinterpret_cast<char*>(output_data),
+                                                                      byte_size,
+                                                                      output_memory);
+
+        std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
+            std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
+
+        ov::CompiledModel compiled_model;
+        ov::InferRequest inference_request;
+        OV_ASSERT_NO_THROW(compiled_model = core->compile_model(model, target_device, configuration));
+        OV_ASSERT_NO_THROW(inference_request = compiled_model.create_infer_request());
+
+        ov::Tensor input_host_tensor, output_host_tensor;
+        OV_ASSERT_NO_THROW(input_host_tensor = make_tensor(
+                               zero_context->create_host_tensor_from_buffer(element::f32, shape, input_buffer)));
+        OV_ASSERT_NO_THROW(output_host_tensor = make_tensor(
+                               zero_context->create_host_tensor_from_buffer(element::f32, shape, output_buffer)));
+        EXPECT_EQ(input_host_tensor.data(), input_data);
+        EXPECT_EQ(output_host_tensor.data(), output_data);
+
+        // the tensors store the buffers, local references are not needed anymore
+        input_buffer = {};
+        output_buffer = {};
+        output_memory = {};
+
+        OV_ASSERT_NO_THROW(inference_request.set_input_tensor(input_host_tensor));
+        OV_ASSERT_NO_THROW(inference_request.set_output_tensor(output_host_tensor));
+        OV_ASSERT_NO_THROW(inference_request.infer());
+
+        // The output is written directly into the buffer memory
+        float expected_result = 6.0f;
+        for (size_t j = 0; j < shape_size; ++j) {
+            EXPECT_NEAR(output_data[j], expected_result, 1e-5)
+                << " Expected=" << expected_result << ", actual=" << output_data[j] << " for index " << j;
+        }
+
+        // The input is read directly from the buffer memory
+        for (size_t i = 0; i < shape_size; ++i) {
+            input_data[i] = 9.f;
+        }
+        OV_ASSERT_NO_THROW(inference_request.infer());
+
+        expected_result = 10.0f;
+        for (size_t j = 0; j < shape_size; ++j) {
+            EXPECT_NEAR(output_data[j], expected_result, 1e-5)
+                << " Expected=" << expected_result << ", actual=" << output_data[j] << " for index " << j;
+        }
+
+        inference_request = {};
+        input_host_tensor = {};
+        output_host_tensor = {};
+    } else {
+        GTEST_SKIP() << "Standard allocation is not supported by the driver";
+    }
 }
 
 TEST_P(RemoteRunTests, checkResultsAfterChangingStateTensors) {
