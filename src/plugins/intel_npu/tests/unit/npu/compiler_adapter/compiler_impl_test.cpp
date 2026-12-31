@@ -909,4 +909,59 @@ TEST_F(VCLCompilerImplTest, QueryThrowsWhenDestroyFails) {
     EXPECT_THROW(compiler->query(makeModel(), config), ov::Exception);
 }
 
+//
+// --- QDQ_OPTIMIZATION default forwarding ---
+//
+
+TEST_F(VCLCompilerImplTest, CompileForwardsDefaultQdqOptimizationFalseWhenSupported) {
+    auto desc = makeOptionsDesc();
+    desc->add<::intel_npu::QDQ_OPTIMIZATION>();
+    Config config(desc);
+
+    auto compiler = makeCompiler();
+    compiler->compile(makeModel(), config);
+
+    ASSERT_EQ(fake.buildFlags.size(), 1u);
+    EXPECT_NE(fake.buildFlags[0].find("NPU_QDQ_OPTIMIZATION=\"NO\""), std::string::npos) << fake.buildFlags[0];
+}
+
+TEST_F(VCLCompilerImplTest, CompilePreservesExplicitQdqOptimizationTrue) {
+    auto desc = makeOptionsDesc();
+    desc->add<::intel_npu::QDQ_OPTIMIZATION>();
+    Config config(desc);
+    config.update(ov::intel_npu::qdq_optimization.name(), true);
+
+    auto compiler = makeCompiler();
+    compiler->compile(makeModel(), config);
+
+    ASSERT_EQ(fake.buildFlags.size(), 1u);
+    EXPECT_NE(fake.buildFlags[0].find("NPU_QDQ_OPTIMIZATION=\"YES\""), std::string::npos) << fake.buildFlags[0];
+}
+
+TEST_F(VCLCompilerImplTest, CompileSkipsDefaultQdqOptimizationWhenUnsupportedByCompiler) {
+    auto desc = makeOptionsDesc();
+    desc->add<::intel_npu::QDQ_OPTIMIZATION>();
+    Config config(desc);
+    fake.unsupportedOptions.insert(ov::intel_npu::qdq_optimization.name());
+
+    auto compiler = makeCompiler();
+    EXPECT_NO_THROW(compiler->compile(makeModel(), config));
+
+    ASSERT_EQ(fake.buildFlags.size(), 1u);
+    EXPECT_EQ(fake.buildFlags[0].find("NPU_QDQ_OPTIMIZATION"), std::string::npos) << fake.buildFlags[0];
+}
+
+TEST_F(VCLCompilerImplTest, QueryForwardsDefaultQdqOptimizationFalseWhenSupported) {
+    auto desc = makeOptionsDesc();
+    desc->add<::intel_npu::QDQ_OPTIMIZATION>();
+    Config config(desc);
+
+    auto compiler = makeCompiler();
+    compiler->query(makeModel(), config);
+
+    ASSERT_EQ(fake.queryBuildFlags.size(), 1u);
+    EXPECT_NE(fake.queryBuildFlags[0].find("NPU_QDQ_OPTIMIZATION=\"NO\""), std::string::npos)
+        << fake.queryBuildFlags[0];
+}
+
 }  // namespace
