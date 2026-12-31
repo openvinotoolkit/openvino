@@ -624,12 +624,15 @@ DQMatMulGQ2i::DQMatMulGQ2i(Context::Ref ctx) {
             qcoeff_shape[1] == qweight_shape[1] && !matched_matmul->get_transpose_a() &&
             matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
+                // Same as in DQMatMulGQ2iP: prefill and generate must keep one layout to share weights.
+                if (!matched_qzerop) {
+                    return false;
+                }
+
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {1, 0, 2});
                 ctx.get().permute(matched_qcoeff, {1, 0, 2});
-                if (matched_qzerop) {
-                    ctx.get().permute(matched_qzerop, {1, 0, 2});
-                }
+                ctx.get().permute(matched_qzerop, {1, 0, 2});
 
                 // Add Transpose and insert it
                 std::vector<std::size_t> new_transpose_order = {1, 0, 2};
@@ -875,6 +878,9 @@ DQMatMulGQiP::DQMatMulGQiP(Context::Ref ctx) {
 // WHERE:
 //     W* : [32,11008,  128]
 //     S* : [32,    1,11008]
+//
+// The scheme above is the split-by-groups mode (mm_dq_full). In the permute-only mode the graph is left as is
+// when there is no zero point.
 DQMatMulGQ2iP::DQMatMulGQ2iP(Context::Ref ctx) {
     auto qweight = opp::wrap_type<ov::op::v0::Parameter>();
     auto qzerop = opp::wrap_type<ov::op::v0::Parameter>();
@@ -924,12 +930,16 @@ DQMatMulGQ2iP::DQMatMulGQ2iP(Context::Ref ctx) {
             qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[1] == qweight_shape[1] && qcoeff_shape[2] == 1 &&
             !matched_matmul->get_transpose_a() && matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
+                // Without a zero point, W and S are already [OC, G, GS] and [OC, G, 1], the layout the weight
+                // Reshape consumes. Permuting them here would only need a Transpose on the device to undo it.
+                if (!matched_qzerop) {
+                    return false;
+                }
+
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {1, 0, 2});
                 ctx.get().permute(matched_qcoeff, {1, 0, 2});
-                if (matched_qzerop) {
-                    ctx.get().permute(matched_qzerop, {1, 0, 2});
-                }
+                ctx.get().permute(matched_qzerop, {1, 0, 2});
 
                 // Add Transpose and insert it
                 std::vector<std::size_t> new_transpose_order = {1, 0, 2};

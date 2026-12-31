@@ -55,6 +55,26 @@ GroupQuantModel make_model(const element::Type zero_point_type, const size_t num
             scale};
 }
 
+// Same graph as make_model() for i4 weights, which have no zero point.
+GroupQuantModel make_i4_model(const size_t num_tokens) {
+    auto weight = std::make_shared<op::v0::Parameter>(element::i4, Shape{kOutFeatures, kGroups, kGroupSize});
+    auto scale = std::make_shared<op::v0::Parameter>(element::f16, Shape{kOutFeatures, kGroups, 1});
+    auto act = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, num_tokens, kGroups * kGroupSize});
+
+    auto weight_cvt = std::make_shared<op::v0::Convert>(weight, element::f16);
+    auto multiply = std::make_shared<op::v1::Multiply>(weight_cvt, scale);
+    auto reshape_shape = op::v0::Constant::create(element::i64, Shape{2}, {kOutFeatures, kGroups * kGroupSize});
+    auto reshape = std::make_shared<op::v1::Reshape>(multiply, reshape_shape, false);
+    auto out_cvt = std::make_shared<op::v0::Convert>(reshape, element::f32);
+    auto matmul = std::make_shared<op::v0::MatMul>(act, out_cvt, false, true);
+
+    return {std::make_shared<ov::Model>(ResultVector{std::make_shared<op::v0::Result>(matmul)},
+                                        ParameterVector{weight, scale, act}),
+            weight,
+            nullptr,
+            scale};
+}
+
 template <class Pattern>
 ov::npuw::patterns::opt::Context run_pattern(const GroupQuantModel& m, const bool mm_dq_full) {
     ov::npuw::patterns::opt::Context ctx(m.model, 0);
@@ -114,6 +134,26 @@ TEST(DQMatMulGQ2iZeroPointTest, PermutesU2WeightsScaleAndZeroPointForPrefill) {
     EXPECT_EQ(m.weight->get_shape(), (Shape{kGroups, kOutFeatures, kGroupSize}));
     EXPECT_EQ(m.zero_point->get_shape(), (Shape{kGroups, kOutFeatures, 1}));
     EXPECT_EQ(count_transposes(m.model), 1u);
+}
+
+TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForPrefillWithoutZeroPoint) {
+    const auto m = make_i4_model(5);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2iP>(m, false);
+
+    EXPECT_TRUE(ctx.closures_to_permute.empty());
+    EXPECT_EQ(m.weight->get_shape(), (Shape{kOutFeatures, kGroups, kGroupSize}));
+    EXPECT_EQ(m.scale->get_shape(), (Shape{kOutFeatures, kGroups, 1}));
+    EXPECT_EQ(count_transposes(m.model), 0u);
+}
+
+TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForGenerateWithoutZeroPoint) {
+    const auto m = make_i4_model(1);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, false);
+
+    EXPECT_TRUE(ctx.closures_to_permute.empty());
+    EXPECT_EQ(m.weight->get_shape(), (Shape{kOutFeatures, kGroups, kGroupSize}));
+    EXPECT_EQ(m.scale->get_shape(), (Shape{kOutFeatures, kGroups, 1}));
+    EXPECT_EQ(count_transposes(m.model), 0u);
 }
 
 TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphWhenZeroPointTypeDiffersFromWeights) {
