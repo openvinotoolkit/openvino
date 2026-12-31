@@ -57,6 +57,30 @@ public:
 
     const ov::AnyMap& get_property() const override;
     ov::SoPtr<ov::ITensor> create_host_tensor(ov::element::Type type, const ov::Shape& shape) override;
+    /**
+     * @brief Creates a host tensor on top of the user-allocated host memory. The memory is not copied: it is imported
+     * into the device context as a host buffer (TensorType::BT_CPU_VA, e.g. OpenCL buffer with CL_MEM_USE_HOST_PTR),
+     * so the device accesses the user memory directly.
+     * @note Limitations:
+     *  - host_ptr must be aligned to the device cacheline size and size must be a multiple of the cacheline size
+     *    (required when CL_MEM_FORCE_HOST_MEMORY_INTEL is used for importing), otherwise an exception is thrown.
+     *    Page aligned (4096 bytes) memory and size satisfy this requirement.
+     *  - The memory is not owned by the tensor: it must stay valid for the whole lifetime of the returned tensor and
+     *    of any inference request it is set to, and it must not be freed or modified while an inference is running.
+     *  - The imported buffer is not a USM allocation. The zero-copy path in an inference request is used only if the
+     *    tensor is created from the same context the model is compiled with, and no element type conversion is
+     *    required; otherwise the data is copied. For ov::element::boolean inputs the plugin may try to re-wrap
+     *    the memory as USM (which is not supported for regular host memory), so such inputs are not supported.
+     *  - The tensor shape cannot be enlarged beyond the shape the tensor was created with.
+     *  - ov::element::string tensors are not imported: the memory (which must contain constructed std::string
+     *    objects) is only wrapped into a regular host tensor.
+     * @param type Tensor element type.
+     * @param shape Tensor shape.
+     * @param host_ptr Pointer to the user-allocated host memory.
+     * @param size Size of the user-allocated host memory in bytes. Must not be smaller than the tensor byte size.
+     * @return A tensor instance which data() returns host_ptr.
+     */
+    ov::SoPtr<ov::ITensor> create_host_tensor(ov::element::Type type, const ov::Shape& shape, void* host_ptr, const size_t size) override;
     ov::SoPtr<ov::IRemoteTensor> create_tensor(const ov::element::Type& type, const ov::Shape& shape, const ov::AnyMap& params) override;
 
     cldnn::engine& get_engine();

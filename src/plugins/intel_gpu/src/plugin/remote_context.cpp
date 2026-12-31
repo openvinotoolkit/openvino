@@ -13,6 +13,7 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/device_query.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include <limits>
 #include <memory>
 
 namespace ov::intel_gpu {
@@ -174,6 +175,30 @@ ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::
         return { std::make_shared<USMHostTensor>(get_this_shared_ptr(), type, shape), nullptr };
     }
     return {ov::make_tensor(type, shape), nullptr};
+}
+
+ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::Type type, const ov::Shape& shape, void* host_ptr, const size_t size) {
+    OPENVINO_ASSERT(m_is_initialized, "[GPU] create_host_tensor() called on uninitialized context. Please initialize the context before use");
+    if (type == ov::element::string) {
+        return ov::IRemoteContext::create_host_tensor(type, shape, host_ptr, size);
+    }
+    OPENVINO_ASSERT(host_ptr != nullptr, "[GPU] Host memory pointer must not be null");
+    const auto byte_size = ov::util::get_memory_size_safe(type, shape);
+    OPENVINO_ASSERT(byte_size, "[GPU] Cannot calculate memory size for element type ", type, " and shape ", shape);
+    OPENVINO_ASSERT(size >= *byte_size,
+                    "[GPU] Host memory size (", size, " bytes) is smaller than the tensor size (", *byte_size, " bytes)");
+    OPENVINO_ASSERT(size <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "[GPU] Host memory size is too big: ", size);
+
+    auto tensor = std::make_shared<RemoteTensorImpl>(get_this_shared_ptr(),
+                                                     shape,
+                                                     type,
+                                                     TensorType::BT_CPU_VA,
+                                                     nullptr,
+                                                     0,
+                                                     0,
+                                                     ov::intel_gpu::SharedBufferHandle{},
+                                                     VirtualAddressMemory{host_ptr, static_cast<int64_t>(size)});
+    return { std::make_shared<UserMemoryHostTensor>(tensor, host_ptr), nullptr };
 }
 
 ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element::Type& type, const ov::Shape& shape, const ov::AnyMap& params) {

@@ -122,6 +122,23 @@ ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::
                                              _tensor_type_object.value_or(ov::intel_npu::TensorType::BINDED))};
 }
 
+ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::Type type,
+                                                             const ov::Shape& shape,
+                                                             void* host_ptr,
+                                                             const size_t size) {
+    if (type == ov::element::string) {
+        return ov::IRemoteContext::create_host_tensor(type, shape, host_ptr, size);
+    }
+    OPENVINO_ASSERT(host_ptr != nullptr, "Host memory pointer must not be null");
+    return {std::make_shared<ZeroHostTensor>(get_this_shared_ptr(),
+                                             _init_structs,
+                                             type,
+                                             shape,
+                                             host_ptr,
+                                             size,
+                                             _tensor_type_object.value_or(ov::intel_npu::TensorType::BINDED))};
+}
+
 const std::string& RemoteContextImpl::get_device_name() const {
     return _device_name;
 }

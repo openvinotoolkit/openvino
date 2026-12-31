@@ -193,4 +193,58 @@ TEST_F(ISyncInferRequestStringBatchTest, ConvertBatchedNumericTensorsStillUsesFa
     EXPECT_EQ(remote_context->host_tensor_creation_count(), 1);
 }
 
+TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationWrapsUserMemory) {
+    auto remote_context = std::make_shared<TrackingRemoteContext>();
+    ov::IRemoteContext& context = *remote_context;
+
+    std::vector<float> memory{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32,
+                                                           ov::Shape{2, 3},
+                                                           memory.data(),
+                                                           memory.size() * sizeof(float)));
+    ASSERT_TRUE(tensor);
+    EXPECT_EQ(tensor->data(), memory.data());
+    EXPECT_EQ(tensor->get_shape(), (ov::Shape{2, 3}));
+    EXPECT_EQ(tensor->get_element_type(), ov::element::f32);
+    EXPECT_EQ(tensor->data<float>()[5], 6.0f);
+    // the user memory is wrapped, so the overload for allocating a new host tensor is not called
+    EXPECT_EQ(remote_context->host_tensor_creation_count(), 0);
+}
+
+TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationAcceptsBiggerMemory) {
+    auto remote_context = std::make_shared<TrackingRemoteContext>();
+    ov::IRemoteContext& context = *remote_context;
+
+    std::vector<float> memory(12, 0.0f);
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32,
+                                                           ov::Shape{2, 3},
+                                                           memory.data(),
+                                                           memory.size() * sizeof(float)));
+    ASSERT_TRUE(tensor);
+    EXPECT_EQ(tensor->data(), memory.data());
+    EXPECT_EQ(tensor->get_byte_size(), 6 * sizeof(float));
+}
+
+TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationThrowsOnSmallerMemory) {
+    auto remote_context = std::make_shared<TrackingRemoteContext>();
+    ov::IRemoteContext& context = *remote_context;
+
+    std::vector<float> memory(5, 0.0f);
+    OV_EXPECT_THROW(
+        context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, memory.data(), memory.size() * sizeof(float)),
+        ov::Exception,
+        ::testing::HasSubstr("is smaller than the tensor size"));
+}
+
+TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationThrowsOnNullptr) {
+    auto remote_context = std::make_shared<TrackingRemoteContext>();
+    ov::IRemoteContext& context = *remote_context;
+
+    OV_EXPECT_THROW(context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, nullptr, 6 * sizeof(float)),
+                    ov::Exception,
+                    ::testing::HasSubstr("must not be null"));
+}
+
 }  // namespace ov::test

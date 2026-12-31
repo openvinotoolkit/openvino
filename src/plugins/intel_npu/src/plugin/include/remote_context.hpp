@@ -56,6 +56,35 @@ public:
      */
     ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type, const ov::Shape& shape) override;
 
+    /**
+     * @brief This method is used to create a host tensor object friendly for the device in current context on top of
+     * the user-allocated host memory. The memory is imported into the level zero context, it is not copied.
+     * @note Limitations:
+     *  - Importing user memory requires driver support of the external memory standard allocation import
+     *    (see ZeroInitStructsHolder::isExternalMemoryStandardAllocationSupported()), otherwise an exception is thrown.
+     *  - host_ptr must be aligned to the standard page size (4096 bytes) and size must be a multiple of the standard
+     *    page size, otherwise an exception is thrown.
+     *  - The memory range must not be part of an allocation which already exists in the level zero context (e.g. a
+     *    part of a ZeroHostTensor/ZeroRemoteTensor memory) unless it is fully contained in a previously imported
+     *    range, otherwise an exception is thrown.
+     *  - The memory is not owned by the tensor: it must stay valid for the whole lifetime of the returned tensor and
+     *    of any inference request it is set to, and it must not be freed or modified while an inference is running.
+     *  - Tensors with zero elements are not supported.
+     *  - The tensor shape cannot be enlarged beyond the shape the tensor was created with.
+     *  - ov::element::string tensors are not imported: the memory (which must contain constructed std::string
+     *    objects) is only wrapped into a regular host tensor.
+     * @param type Tensor element type.
+     * @param shape Tensor shape.
+     * @param host_ptr Pointer to the user-allocated host memory. Must be aligned to the standard page size.
+     * @param size Size of the user-allocated host memory in bytes. Must be a multiple of the standard page size and
+     * not smaller than the tensor byte size.
+     * @return A tensor instance with device friendly memory.
+     */
+    ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type,
+                                              const ov::Shape& shape,
+                                              void* host_ptr,
+                                              const size_t size) override;
+
 private:
     std::shared_ptr<ov::IRemoteContext> get_this_shared_ptr();
 

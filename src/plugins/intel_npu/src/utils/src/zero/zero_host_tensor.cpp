@@ -20,6 +20,23 @@ ZeroHostTensor::ZeroHostTensor(const std::shared_ptr<ov::IRemoteContext>& contex
                                                tensor_type,
                                                ov::intel_npu::MemType::L0_INTERNAL_BUF)) {}
 
+ZeroHostTensor::ZeroHostTensor(const std::shared_ptr<ov::IRemoteContext>& context,
+                               const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+                               const ov::element::Type element_type,
+                               const ov::Shape& shape,
+                               const void* host_ptr,
+                               const size_t size,
+                               ov::intel_npu::TensorType tensor_type)
+    : _impl(std::make_shared<ZeroRemoteTensor>(context,
+                                               init_structs,
+                                               element_type,
+                                               shape,
+                                               tensor_type,
+                                               ov::intel_npu::MemType::CPU_VA,
+                                               host_ptr,
+                                               std::nullopt,
+                                               size)) {}
+
 // Note: Override data() members to not used OpenVINO library code to improve performance
 void* ZeroHostTensor::data() {
     return _impl->get_original_memory();

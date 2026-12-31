@@ -64,4 +64,31 @@ std::shared_ptr<RemoteTensorImpl> USMHostTensor::get_impl() const {
     return m_impl;
 }
 
+UserMemoryHostTensor::UserMemoryHostTensor(std::shared_ptr<RemoteTensorImpl> tensor, void* host_ptr)
+    : USMHostTensor(std::move(tensor)), m_host_ptr(host_ptr) {}
+
+void* UserMemoryHostTensor::data() {
+    return m_host_ptr;
+}
+
+void* UserMemoryHostTensor::data(const element::Type& /*type*/) {
+    return m_host_ptr;
+}
+
+void* UserMemoryHostTensor::data_rw() {
+    return m_host_ptr;
+}
+
+void* UserMemoryHostTensor::data_rw(const element::Type& /*type*/) {
+    return m_host_ptr;
+}
+
+const void* UserMemoryHostTensor::data() const {
+    return m_host_ptr;
+}
+
+const void* UserMemoryHostTensor::data(const element::Type& /*type*/) const {
+    return m_host_ptr;
+}
+
 }  // namespace ov::intel_gpu
