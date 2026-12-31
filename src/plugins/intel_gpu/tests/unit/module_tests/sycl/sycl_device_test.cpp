@@ -423,6 +423,8 @@ INSTANTIATE_TEST_SUITE_P(sycl_devices_test, sycl_device_creation, ::testing::Val
     return info.param.name;
 });
 
+namespace {
+
 // A device which cannot be identified is still a candidate, and the next devices are still enumerated
 TEST(sycl_devices_test, enumerate_platform_candidates_keeps_device_failing_identification) {
     const auto candidates = cldnn::sycl::enumerate_platform_candidates(
@@ -473,5 +475,7 @@ TEST(sycl_devices_test, enumerate_platform_candidates_skips_device_failing_confi
     EXPECT_EQ(candidates[0].identity.uuid->uuid, uuid_a.uuid);
     EXPECT_EQ(candidates[0].identity.pci_address, std::optional<pci_bus_info>{pci_card0});
 }
+
+}  // namespace
 
 #endif  // OV_GPU_WITH_SYCL_RT
