@@ -36,13 +36,18 @@ SubtractFusion::SubtractFusion() {
 
     auto p_add_input = pattern::any_input();
     auto p_add = pattern::wrap_type<v1::Add>({p_add_input, p_mul_or_neg});
+    auto p_add_input_reversed = pattern::any_input();
+    auto p_add_reversed = pattern::wrap_type<v1::Add>({p_mul_or_neg, p_add_input_reversed});
+    auto p_add_or_reversed = std::make_shared<pattern::op::Or>(OutputVector({p_add, p_add_reversed}));
 
     matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
-        const auto& minuend_input = pattern_to_output.at(p_add_input);
+        const bool is_reversed = pattern_to_output.count(p_add_input_reversed) != 0;
+        const auto& minuend_input =
+            is_reversed ? pattern_to_output.at(p_add_input_reversed) : pattern_to_output.at(p_add_input);
         const auto& subtrahend_input = pattern_to_output.at(p_input);
 
-        const auto& add = pattern_to_output.at(p_add).get_node_shared_ptr();
+        const auto& add = pattern_to_output.at(p_add_or_reversed).get_node_shared_ptr();
 
         NodeVector nodes_to_replace{add};
 
@@ -58,13 +63,17 @@ SubtractFusion::SubtractFusion() {
         }
 
         auto sub = register_new_node<v1::Subtract>(minuend_input, subtrahend_input);
+        // Fusing can drop dimensions introduced by broadcasting the Multiply or Negative.
+        if (sub->get_output_partial_shape(0) != add->get_output_partial_shape(0)) {
+            return false;
+        }
         sub->set_friendly_name(add->get_friendly_name());
         copy_runtime_info(nodes_to_replace, sub);
         replace_node(add, sub);
         return true;
     };
 
-    auto m = std::make_shared<pattern::Matcher>(p_add, matcher_name);
+    auto m = std::make_shared<pattern::Matcher>(p_add_or_reversed, matcher_name);
     register_matcher(m, callback);
 }
 
