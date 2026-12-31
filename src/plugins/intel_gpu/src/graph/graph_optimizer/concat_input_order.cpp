@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <memory>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "convolution_inst.h"
@@ -59,7 +61,7 @@ bool can_shuffle_features(program_node& node, program_node& concat_node, stream&
     return false;
 }
 
-void shuffle_weights(data_node& node, const std::vector<shuffle_range>& ranges, stream& stream) {
+memory::ptr shuffle_weights(data_node& node, const std::vector<shuffle_range>& ranges, stream& stream) {
     // Correct for shuffled features by shuffling input feature dimension in weights.
     // This allows to restore correct feature order on output and only changes calculation order.
     auto wei_layout = node.get_output_layout();
@@ -98,16 +100,26 @@ void shuffle_weights(data_node& node, const std::vector<shuffle_range>& ranges, 
         }
     }
 
-    node.attach_memory(new_weights_memory, false);
+    return new_weights_memory;
 }
 
 void shuffle_features(program_node& node, const std::vector<shuffle_range>& ranges, stream& stream) {
-    if (node.is_type<convolution>()) {
-        auto& conv = node.as<convolution>();
-        shuffle_weights(conv.weights().as<data>(), ranges, stream);
-    } else if (node.is_type<fully_connected>()) {
-        auto& fc = node.as<fully_connected>();
-        shuffle_weights(fc.weights().as<data>(), ranges, stream);
+    if (node.is_type<convolution>() || node.is_type<fully_connected>()) {
+        const size_t wei_idx = node.is_type<convolution>() ? (1 + node.as<convolution>().get_deform_conv_dep_offset()) : 1;
+        auto& weights = node.get_dependency(wei_idx);
+        auto shuffled = shuffle_weights(weights.as<data>(), ranges, stream);
+
+        // Create a dedicated data node for the permuted weights so other consumers are unaffected
+        // and the new constant does not inherit the original weights' weightless cache metadata.
+        auto& p = node.get_program();
+        auto id = weights.id() + "_shuffled_for_" + node.id();
+        while (p.has_node(id)) {
+            id += "_";
+        }
+        auto& replacement = p.get_or_create(std::make_shared<data>(id, std::move(shuffled)));
+        p.get_inputs().push_back(&replacement);
+        p.get_processing_order().insert(&node, &replacement);
+        node.replace_dependency(wei_idx, replacement);
     } else {
         // General case for pass-through layers
         for (const auto& user : node.get_users()) {
