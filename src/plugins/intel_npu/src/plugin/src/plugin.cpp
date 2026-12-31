@@ -89,7 +89,7 @@ void order_graphs_by_preference(std::vector<std::shared_ptr<IGraph>>& graphs) {
 
 void register_compiler_schedules(HSMSectionsRegistry& registry, std::vector<std::shared_ptr<IGraph>>& graphs) {
     std::vector<SectionID> priorityQueue;
-    std::map<SectionID, std::set<SectionID>> mainToInits;
+    std::map<SectionID, SectionID> mainToInits;
 
     order_graphs_by_preference(graphs);
 
@@ -106,7 +106,7 @@ void register_compiler_schedules(HSMSectionsRegistry& registry, std::vector<std:
             initSchedulesId = registry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
 
             priorityQueue.push_back(mainScheduleId.value());
-            mainToInits[mainScheduleId.value()].emplace(initSchedulesId.value());
+            mainToInits.emplace(mainScheduleId.value(), initSchedulesId.value());
             break;
         case GraphKind::Dynamic:
             priorityQueue.push_back(registry.register_section(std::make_shared<DynamicScheduleSection>(graph)));
@@ -116,7 +116,8 @@ void register_compiler_schedules(HSMSectionsRegistry& registry, std::vector<std:
         }
     }
 
-    registry.register_section(std::make_shared<CompilerSchedulesPackInfoSection>(priorityQueue, mainToInits));
+    registry.register_section(
+        std::make_shared<CompilerSchedulesPackInfoSection>(std::move(priorityQueue), std::move(mainToInits)));
 }
 
 /**

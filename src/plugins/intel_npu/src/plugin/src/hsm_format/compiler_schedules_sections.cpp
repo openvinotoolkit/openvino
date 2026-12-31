@@ -47,7 +47,7 @@ ELFMainScheduleSection::ELFMainScheduleSection(
     ov::Tensor&& main_schedule,
     const std::function<std::string(const std::string&)>& encryption_callback)
     : ISection(SectionTypeCode::ELF_MAIN_SCHEDULE, PAGE_ALIGNED_BEGINNING),
-      m_graph_or_schedule(std::move(main_schedule)),
+      m_graph_or_schedule(std::make_pair(std::move(main_schedule), std::nullopt)),
       m_encryption_callback(encryption_callback),
       m_logger("ELFMainScheduleSection", Logger::global().level()) {}
 

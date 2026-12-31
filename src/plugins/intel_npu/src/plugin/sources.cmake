@@ -39,6 +39,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/batch_size_section.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/hsm_sections_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/cre.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/compiler_schedules_pack_info_section.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/compiler_schedules_sections.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/compiler_schedule_instance_evaluator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/compiler_version_section.cpp
