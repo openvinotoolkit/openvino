@@ -437,6 +437,53 @@ void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
 #undef CAST
 }
 
+namespace {
+void unpack_small_groups(const ov::SoPtr<ov::ITensor>& from,
+                         const ov::SoPtr<ov::ITensor>& zerop,
+                         const ov::SoPtr<ov::ITensor>& scale,
+                         const ov::SoPtr<ov::ITensor>& to,
+                         const ov::npuw::util::UnpackOptions& options) {
+    const auto& shape = from->get_shape();
+    NPUW_ASSERT(shape.size() == 3 && scale->get_shape() == ov::Shape({shape[0], shape[1], 1}));
+    NPUW_ASSERT(from->is_continuous() && scale->is_continuous() && to->is_continuous());
+    NPUW_ASSERT(scale->get_element_type() == ov::element::f16 && to->get_element_type() == ov::element::f16);
+    NPUW_ASSERT(from->get_size() == to->get_size());
+    const auto* scales = scale->data<ov::float16>();
+    auto* result = to->data<ov::float16>();
+    const auto for_groups = [&](const auto& fn) {
+        if (options.bUseOvParallelFor) {
+            ov::parallel_for(scale->get_size(), fn);
+        } else {
+            ov::npuw::util::non_parallel_for(scale->get_size(), fn);
+        }
+    };
+    if (zerop) {
+        NPUW_ASSERT(zerop->is_continuous() && zerop->get_shape() == scale->get_shape() && shape[2] == 32);
+        const bool packed_zp = zerop->get_element_type() == ov::element::u4;
+        const auto* zp = static_cast<const uint8_t*>(zerop->data());
+        const auto* packed = static_cast<const uint8_t*>(from->data());
+        for_groups([&](size_t group) {
+            const float factor = scales[group];
+            const auto zero = packed_zp ? (zp[group / 2] >> (4 * (group % 2))) & 15 : zp[group];
+            for (size_t i = group * 32; i < (group + 1) * 32; i += 2) {
+                const auto pair = packed[i / 2];
+                result[i] = ov::float16(((pair & 15) - zero) * factor);
+                result[i + 1] = ov::float16(((pair >> 4) - zero) * factor);
+            }
+        });
+    } else {
+        NPUW_ASSERT(shape[2] == 16 || shape[2] == 32);
+        const auto* codes = from->data<int8_t>();
+        for_groups([&](size_t group) {
+            const float factor = scales[group];
+            for (size_t i = group * shape[2]; i < (group + 1) * shape[2]; ++i) {
+                result[i] = ov::float16(codes[i] * factor);
+            }
+        });
+    }
+}
+}  // namespace
+
 void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
                             const ov::SoPtr<ov::ITensor>& scale,
                             const ov::SoPtr<ov::ITensor>& to,
@@ -461,7 +508,13 @@ void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
             ov::npuw::util::XARCH::unpack_i4f16_scale(from, scale, to, unpack_options);
         }
     } else if (type_from == ov::element::i8) {
-        ov::npuw::util::XARCH::unpack_i8f16_scale(from, scale, to, unpack_options);
+        if (from_shape.size() == 3 && (from_shape[2] == 16 || from_shape[2] == 32) &&
+            scale_shape == ov::Shape{from_shape[0], from_shape[1], 1} &&
+            scale->get_element_type() == ov::element::f16) {
+            unpack_small_groups(from, {}, scale, to, unpack_options);
+        } else {
+            ov::npuw::util::XARCH::unpack_i8f16_scale(from, scale, to, unpack_options);
+        }
     } else if (type_from == ov::element::nf4) {
         unpack_nf4f16(from, scale, to, unpack_options);
     } else if (type_from == ov::element::f8e4m3 || type_from == ov::element::f8e5m2 ||
@@ -520,6 +573,12 @@ void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
     const auto type_to = to->get_element_type();
 
     if (type_from == ov::element::u4) {
+        const auto& shape = from->get_shape();
+        if ((type_zerop == ov::element::u8 || type_zerop == ov::element::u4) && shape.size() == 3 && shape[2] == 32 &&
+            type_scale == ov::element::f16 && zerop->get_shape() == ov::Shape{shape[0], shape[1], 1}) {
+            unpack_small_groups(from, zerop, scale, to, unpack_options);
+            return;
+        }
         NPUW_ASSERT(type_zerop == ov::element::u4 || type_zerop == ov::element::f16 || type_zerop == ov::element::f32);
         NPUW_ASSERT(type_scale == ov::element::f16 || type_scale == ov::element::f32);
         NPUW_ASSERT(type_to == ov::element::f16);

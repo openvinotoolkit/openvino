@@ -88,6 +88,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/transpose.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/transpose_vt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/unpack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/unpack_small_groups_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/unpack.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/untangle_const_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/util_f16_subnormal_test.cpp

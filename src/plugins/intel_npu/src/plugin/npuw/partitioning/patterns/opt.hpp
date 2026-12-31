@@ -230,6 +230,12 @@ public:
     DQUnpackDictMatMulCWf8(Context::Ref ctx);
 };
 
+class UnpackSmallGroups : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::UnpackSmallGroups");
+    explicit UnpackSmallGroups(Context::Ref ctx);
+};
+
 class DQUnpackDictMatMulGQi : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::DQUnpackDictMatMulGQi");

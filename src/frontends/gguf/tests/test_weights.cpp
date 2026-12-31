@@ -1061,6 +1061,34 @@ TEST(GGUFWeight, RejectsMissingAuxiliaryTensors) {
     EXPECT_THROW(make_weight_node(without_zero_point, GGUF_TYPE_Q4_K), ov::Exception);
 }
 
+TEST(GGUFWeight, PacksDenseU4ZeroPointsOnlyWhenLossless) {
+    using namespace ov::frontend::gguf;
+    WeightTensors tensors{ov::Tensor(ov::element::u32, {3, 4}),
+                          ov::Tensor(ov::element::f16, {3, 1}),
+                          ov::Tensor(ov::element::u8, {3, 1})};
+    std::memset(tensors.weight.data(), 0x32, tensors.weight.get_byte_size());
+    std::fill_n(tensors.scales.data<ov::float16>(), 3, ov::float16(0.5f));
+    for (const uint8_t last : {15, 16}) {
+        const std::vector<uint8_t> zeros{0, 7, last};
+        std::copy(zeros.begin(), zeros.end(), tensors.zero_point.data<uint8_t>());
+        auto weight = make_weight_node(tensors, GGUF_TYPE_Q4_1, "blk.0.attn_q.weight");
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
+        size_t found = 0;
+        for (const auto& node : model->get_ops()) {
+            const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            if (!zp || zp->get_shape() != ov::Shape{3, 1, 1} || zp->get_element_type() == ov::element::f16)
+                continue;
+            EXPECT_EQ(zp->get_element_type(), last == 15 ? ov::element::u4 : ov::element::u8);
+            EXPECT_EQ(zp->cast_vector<uint8_t>(), zeros);
+            ++found;
+        }
+        EXPECT_EQ(found, 1u);
+        const auto output = run_on_cpu(model, {});
+        for (size_t i = 0; i < output.get_size(); ++i)
+            EXPECT_EQ(output.data<const float>()[i], ((i % 2 ? 3 : 2) - zeros[i / 32]) * 0.5f);
+    }
+}
+
 TEST(GGUFWeight, UsesIntegerZeroPointForRequantizedMatmulWeights) {
     using namespace ov::frontend::gguf;
 

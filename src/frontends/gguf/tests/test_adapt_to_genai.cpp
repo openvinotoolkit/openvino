@@ -233,6 +233,25 @@ TEST(GGUFAdaptToGenAI, RewritesIOContract) {
     EXPECT_EQ(m.model->get_results()[0]->get_output_partial_shape(0).rank().get_length(), 3);
 }
 
+TEST(GGUFAdaptToGenAI, TokenLookupsUseConvertedInputIdsDirectly) {
+    auto m = build_minimal_gguf_model(4, 2, false, true);
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
+    const auto ids = find_parameter(m.model, "input_ids");
+    ASSERT_NE(ids, nullptr);
+    size_t lookups = 0;
+    for (const auto& node : m.model->get_ops()) {
+        const auto gather = ov::as_type_ptr<v8::Gather>(node);
+        if (!gather || gather->get_input_partial_shape(0) != ov::PartialShape{4, 2})
+            continue;
+        const auto indices = ov::as_type_ptr<v0::Convert>(gather->get_input_node_shared_ptr(1));
+        ASSERT_NE(indices, nullptr);
+        EXPECT_EQ(indices->get_input_node_shared_ptr(0), ids);
+        EXPECT_EQ(indices->get_element_type(), ov::element::i32);
+        ++lookups;
+    }
+    EXPECT_EQ(lookups, 2u);
+}
+
 TEST(GGUFAdaptToGenAI, EmbeddingLookupRetainsBorrowedWeightParameter) {
     auto m = build_minimal_gguf_model();
     std::shared_ptr<v8::Gather> lookup;
