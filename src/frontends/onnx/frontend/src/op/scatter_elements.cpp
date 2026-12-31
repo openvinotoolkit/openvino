@@ -27,11 +27,13 @@ ov::OutputVector scatter_elements(const ov::frontend::onnx::Node& node) {
             reduction_ov = v12::ScatterElementsUpdate::Reduction::MIN;
         } else if (reduction_onnx == "max") {
             reduction_ov = v12::ScatterElementsUpdate::Reduction::MAX;
+        } else if (reduction_onnx == "mean") {
+            reduction_ov = v12::ScatterElementsUpdate::Reduction::MEAN;
         } else {
             CHECK_VALID_NODE(node,
                              false,
                              "Unsupported value of attribute: `reduction`. "
-                             "Supported modes: `none`, `add`, `mul`, `min`, `max`, got: ",
+                             "Supported modes: `none`, `add`, `mul`, `min`, `max`, `mean`, got: ",
                              reduction_onnx);
         }
     } else {
