@@ -7,22 +7,29 @@
 #include <oneapi/dnnl/dnnl_types.h>
 
 #include <algorithm>
+#include <common/primitive_attr.hpp>
+#include <common/primitive_hashing.hpp>
+#include <common/utils.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <oneapi/dnnl/dnnl_threadpool.hpp>
 #include <oneapi/dnnl/dnnl_threadpool_iface.hpp>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "cpu_memory.h"
+#include "cpu_shape.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
 #include "dnnl_postops_composer.h"
+#include "memory_desc/cpu_blocked_memory_desc.h"
 #include "nodes/common/cpu_convert.h"
 #include "nodes/executors/debug_messages.hpp"
 #include "nodes/executors/executor.hpp"
@@ -78,6 +85,84 @@ bool hasOnlyActivationPostOps(const PostOps& postOps) {
         return op.type() == typeid(ActivationPostOp);
     });
 }
+
+struct DecompKernelKey {
+    WeightDecompConfig cfg;
+
+    [[nodiscard]] size_t hash() const {
+        using namespace dnnl::impl;
+        size_t seed = 0;
+        seed = hash_combine(seed, static_cast<size_t>(static_cast<ov::element::Type_t>(cfg.wei_prc)));
+        seed = hash_combine(seed, static_cast<size_t>(static_cast<ov::element::Type_t>(cfg.dst_prc)));
+        seed = hash_combine(seed, static_cast<size_t>(static_cast<ov::element::Type_t>(cfg.scale_prc)));
+        seed = hash_combine(seed, static_cast<size_t>(static_cast<ov::element::Type_t>(cfg.zp_prc)));
+        seed = hash_combine(seed, static_cast<size_t>(cfg.with_scales));
+        seed = hash_combine(seed, static_cast<size_t>(cfg.is_scalar_scale));
+        seed = hash_combine(seed, static_cast<size_t>(cfg.with_zp));
+        seed = hash_combine(seed, static_cast<size_t>(cfg.is_scalar_zp));
+        return seed;
+    }
+
+    bool operator==(const DecompKernelKey& rhs) const {
+        return cfg.wei_prc == rhs.cfg.wei_prc && cfg.dst_prc == rhs.cfg.dst_prc && cfg.scale_prc == rhs.cfg.scale_prc &&
+               cfg.zp_prc == rhs.cfg.zp_prc && cfg.with_scales == rhs.cfg.with_scales &&
+               cfg.is_scalar_scale == rhs.cfg.is_scalar_scale && cfg.with_zp == rhs.cfg.with_zp &&
+               cfg.is_scalar_zp == rhs.cfg.is_scalar_zp;
+    }
+};
+
+struct MatMulKey {
+    dnnl::memory::desc srcMd;
+    dnnl::memory::desc weiMd;
+    dnnl::memory::desc biasMd;
+    dnnl::memory::desc dstMd;
+    dnnl::primitive_attr attr;
+
+    [[nodiscard]] size_t hash() const {
+        using namespace dnnl::impl;
+        using namespace dnnl::impl::primitive_hashing;
+
+        size_t seed = 0;
+        for (const auto& md : {srcMd, weiMd, biasMd, dstMd}) {
+            if (md) {
+                seed = hash_combine(seed, get_md_hash(*md.get()));
+            }
+        }
+        seed = hash_combine(seed, get_attr_hash(*attr.get()));
+        return seed;
+    }
+
+    bool operator==(const MatMulKey& rhs) const {
+        return srcMd == rhs.srcMd && weiMd == rhs.weiMd && biasMd == rhs.biasMd && dstMd == rhs.dstMd &&
+               *attr.get() == *rhs.attr.get();
+    }
+};
+
+struct CachedMatMul {
+    dnnl::matmul::primitive_desc pd;
+    dnnl::matmul prim;
+};
+
+struct PostOpsKey {
+    dnnl::memory::desc dstMd;
+    dnnl::primitive_attr attr;
+
+    [[nodiscard]] size_t hash() const {
+        using namespace dnnl::impl;
+        using namespace dnnl::impl::primitive_hashing;
+
+        size_t seed = 0;
+        if (dstMd) {
+            seed = hash_combine(seed, get_md_hash(*dstMd.get()));
+        }
+        seed = hash_combine(seed, get_attr_hash(*attr.get()));
+        return seed;
+    }
+
+    bool operator==(const PostOpsKey& rhs) const {
+        return dstMd == rhs.dstMd && *attr.get() == *rhs.attr.get();
+    }
+};
 
 }  // namespace
 
@@ -138,7 +223,16 @@ DnnlDecompressedMatMulExecutor::DnnlDecompressedMatMulExecutor(FCAttrs attrs,
     cfg.is_scalar_scale = scalarScale;
     cfg.with_zp = hasZpMem;
     cfg.is_scalar_zp = scalarZp;
-    m_decompKernel = WeightDecompressionKernel::create(cfg);
+    if (const auto runtimeCache = m_context->getRuntimeCache()) {
+        m_decompKernel = runtimeCache
+                             ->getOrCreate(DecompKernelKey{cfg},
+                                           [](const DecompKernelKey& k) {
+                                               return WeightDecompressionKernel::create(k.cfg);
+                                           })
+                             .first;
+    } else {
+        m_decompKernel = WeightDecompressionKernel::create(cfg);
+    }
     m_nAlignment = m_decompKernel->nAlignment();
 
     // Pick N tile size (multiple of nAlignment) so one decompressed B tile [IC, N_blk] fits in L2 cache (~512 KB)
@@ -186,26 +280,47 @@ DnnlDecompressedMatMulExecutor::DnnlDecompressedMatMulExecutor(FCAttrs attrs,
 }
 
 void DnnlDecompressedMatMulExecutor::prepackWeights(const MemoryArgs& memory) {
-    const auto& weiMem = memory.at(ARG_WEI);
-    const auto* srcData = weiMem->getDataAs<const uint8_t>();
-
     const size_t totalBytes =
         m_tiles.empty() ? 0 : (m_tiles.back().wei_offset + m_IC * m_decompKernel->rowBytes(m_tiles.back().nb_stride));
-    m_packedWei.assign(totalBytes, 0);
+    if (totalBytes == 0) {
+        m_packedWei.reset();
+        return;
+    }
 
+    const auto& weiMem = memory.at(ARG_WEI);
     const bool nonTransposed = m_attrs.weightsNonTransposed;
 
-    parallel_for(m_tiles.size(), [&](size_t t) {
-        const auto& tile = m_tiles[t];
-        m_decompKernel->packTile(srcData,
-                                 m_packedWei.data() + tile.wei_offset,
-                                 m_OC,
-                                 m_IC,
-                                 tile.n0,
-                                 tile.nb,
-                                 tile.nb_stride,
-                                 nonTransposed);
-    });
+    auto create = [&]() {
+        const auto* srcData = weiMem->getDataAs<const uint8_t>();
+        auto mem =
+            std::make_shared<Memory>(m_context->getEngine(), CpuBlockedMemoryDesc(ov::element::u8, Shape{totalBytes}));
+        auto* dstData = mem->getDataAs<uint8_t>();
+        std::memset(dstData, 0, totalBytes);
+
+        parallel_for(m_tiles.size(), [&](size_t t) {
+            const auto& tile = m_tiles[t];
+            m_decompKernel->packTile(srcData,
+                                     dstData + tile.wei_offset,
+                                     m_OC,
+                                     m_IC,
+                                     tile.n0,
+                                     tile.nb,
+                                     tile.nb_stride,
+                                     nonTransposed);
+        });
+        return mem;
+    };
+
+    if (const auto weightCache = m_context->getWeightsCache()) {
+        const std::string key =
+            "dnnl_decompressed_matmul_" + m_weiPrc.get_type_name() + "_" + m_srcPrc.get_type_name() + "_" +
+            std::to_string(m_OC) + "_" + std::to_string(m_IC) + "_" + std::to_string(m_N_blk) + "_" +
+            std::to_string(m_nAlignment) + "_" + std::to_string(static_cast<int>(nonTransposed)) + "_" +
+            std::to_string(weiMem->getSize()) + "_" + std::to_string(reinterpret_cast<uintptr_t>(weiMem->getData()));
+        m_packedWei = MemoryPtr(*weightCache->findOrCreate(key, create));
+    } else {
+        m_packedWei = create();
+    }
 }
 
 void DnnlDecompressedMatMulExecutor::prepackScalesAndZp(const MemoryArgs& memory) {
@@ -296,7 +411,7 @@ void DnnlDecompressedMatMulExecutor::createMatMulPrimitives(size_t M, const Memo
     const auto biasDt =
         m_hasBias ? DnnlExtensionUtils::ElementTypeToDataType(m_biasPrc) : dnnl::memory::data_type::undef;
 
-    auto makePrimDesc = [&](size_t nb, size_t nbStride) {
+    auto getOrCreateMatMul = [&](size_t nb, size_t nbStride) {
         const dnnl::memory::dims srcDims{static_cast<dnnl::memory::dim>(M), static_cast<dnnl::memory::dim>(m_IC)};
         const dnnl::memory::dims weiDims{static_cast<dnnl::memory::dim>(m_IC), static_cast<dnnl::memory::dim>(nb)};
         const dnnl::memory::dims weiStrides{static_cast<dnnl::memory::dim>(nbStride), 1};
@@ -323,22 +438,32 @@ void DnnlDecompressedMatMulExecutor::createMatMulPrimitives(size_t M, const Memo
         }
         attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-        if (m_hasBias) {
-            return dnnl::matmul::primitive_desc(engine, srcMd, weiMd, biasMd, dstMd, attr);
+        const MatMulKey key{srcMd, weiMd, biasMd, dstMd, attr};
+        auto builder = [&engine](const MatMulKey& k) {
+            auto pd = k.biasMd ? dnnl::matmul::primitive_desc(engine, k.srcMd, k.weiMd, k.biasMd, k.dstMd, k.attr)
+                               : dnnl::matmul::primitive_desc(engine, k.srcMd, k.weiMd, k.dstMd, k.attr);
+            auto prim = dnnl::matmul(pd);
+            return std::make_shared<CachedMatMul>(CachedMatMul{std::move(pd), std::move(prim)});
+        };
+
+        if (const auto runtimeCache = m_context->getRuntimeCache()) {
+            return runtimeCache->getOrCreate(key, builder).first;
         }
-        return dnnl::matmul::primitive_desc(engine, srcMd, weiMd, dstMd, attr);
+        return builder(key);
     };
 
     const bool hasFullTile = !m_tiles.empty() && m_tiles.front().nb == m_N_blk;
     if (hasFullTile) {
-        m_bodyPd = makePrimDesc(m_N_blk, m_N_blk);
-        m_bodyPrim = dnnl::matmul(m_bodyPd);
+        const auto cached = getOrCreateMatMul(m_N_blk, m_N_blk);
+        m_bodyPd = cached->pd;
+        m_bodyPrim = cached->prim;
         m_implType = parse_impl_name(m_bodyPd.impl_info_str());
     }
     if (m_hasTail) {
         const auto& tail = m_tiles.back();
-        m_tailPd = makePrimDesc(tail.nb, tail.nb_stride);
-        m_tailPrim = dnnl::matmul(m_tailPd);
+        const auto cached = getOrCreateMatMul(tail.nb, tail.nb_stride);
+        m_tailPd = cached->pd;
+        m_tailPrim = cached->prim;
         if (!hasFullTile) {
             m_implType = parse_impl_name(m_tailPd.impl_info_str());
         }
@@ -359,8 +484,10 @@ void DnnlDecompressedMatMulExecutor::createMatMulPrimitives(size_t M, const Memo
 
     const size_t nthr = static_cast<size_t>(std::max(1, parallel_get_max_threads()));
     const size_t requiredScratch = nthr * (m_bTileBytesAligned + m_dnnlScratchBytesAligned);
-    if (m_threadScratch.size() < requiredScratch) {
-        m_threadScratch.resize(requiredScratch);
+    if (requiredScratch > 0 && (!m_threadScratch || requiredScratch > m_threadScratchBytes)) {
+        const auto scratchDesc = std::make_shared<CpuBlockedMemoryDesc>(ov::element::u8, Shape{requiredScratch});
+        m_threadScratch = m_context->getScratchPad()->createScratchPadMem(scratchDesc);
+        m_threadScratchBytes = requiredScratch;
     }
 }
 
@@ -375,15 +502,24 @@ void DnnlDecompressedMatMulExecutor::createPostOpsPrimitive(size_t M, const Memo
     const dnnl::memory::desc dstMd({static_cast<dnnl::memory::dim>(M), static_cast<dnnl::memory::dim>(m_OC)},
                                    dstDt,
                                    dnnl::memory::format_tag::ab);
-    const dnnl::eltwise_forward::primitive_desc pd(engine,
-                                                   dnnl::prop_kind::forward_inference,
-                                                   dnnl::algorithm::eltwise_linear,
-                                                   dstMd,
-                                                   dstMd,
-                                                   1.0F,
-                                                   0.0F,
-                                                   m_postOpsData->attr);
-    m_postOpsPrim = dnnl::eltwise_forward(pd);
+    const PostOpsKey key{dstMd, m_postOpsData->attr};
+    auto builder = [&engine](const PostOpsKey& k) {
+        const dnnl::eltwise_forward::primitive_desc pd(engine,
+                                                       dnnl::prop_kind::forward_inference,
+                                                       dnnl::algorithm::eltwise_linear,
+                                                       k.dstMd,
+                                                       k.dstMd,
+                                                       1.0F,
+                                                       0.0F,
+                                                       k.attr);
+        return std::make_shared<dnnl::eltwise_forward>(pd);
+    };
+
+    if (const auto runtimeCache = m_context->getRuntimeCache()) {
+        m_postOpsPrim = *runtimeCache->getOrCreate(key, builder).first;
+    } else {
+        m_postOpsPrim = *builder(key);
+    }
     m_postOpsArgs = m_postOpsData->dnnlArgs;
 }
 
@@ -419,6 +555,8 @@ void DnnlDecompressedMatMulExecutor::execute(const MemoryArgs& memory) {
     auto* dstPtr = static_cast<uint8_t*>(memory.at(ARG_DST)->getData());
     auto* biasPtr = m_hasBias ? static_cast<uint8_t*>(memory.at(ARG_BIAS)->getData()) : nullptr;
 
+    const auto* packedWeiData = m_packedWei->getDataAs<const uint8_t>();
+    auto* scratchBase = m_threadScratch->getDataAs<uint8_t>();
     const size_t dstElemSize = m_dstPrc.size();
     const size_t biasElemSize = m_hasBias ? m_biasPrc.size() : 0;
     const size_t bElemSize = m_srcPrc == ov::element::bf16 ? sizeof(uint16_t) : sizeof(float);
@@ -436,20 +574,34 @@ void DnnlDecompressedMatMulExecutor::execute(const MemoryArgs& memory) {
 
         auto& localStream = m_singleStreams[static_cast<size_t>(ithr)];
 
-        uint8_t* thrBase = m_threadScratch.data() + static_cast<size_t>(ithr) * perThrBytes;
+        uint8_t* thrBase = scratchBase + static_cast<size_t>(ithr) * perThrBytes;
         uint8_t* bTileBuf = thrBase;
         uint8_t* dnnlScratchBuf = thrBase + m_bTileBytesAligned;
 
-        std::unordered_map<int, dnnl::memory> primArgs;
+        const bool hasBodyInRange = !m_hasTail || (tStart + 1 < numTiles);
+        dnnl::memory bodyDstMem;
+        dnnl::memory bodyBiasMem;
+        std::unordered_map<int, dnnl::memory> bodyArgs;
+        if (hasBodyInRange) {
+            bodyArgs[DNNL_ARG_SRC] = dnnl::memory(m_bodyPd.src_desc(), engine, srcPtr);
+            bodyArgs[DNNL_ARG_WEIGHTS] = dnnl::memory(m_bodyPd.weights_desc(), engine, bTileBuf);
+            bodyDstMem = dnnl::memory(m_bodyPd.dst_desc(), engine, dstPtr);
+            bodyArgs[DNNL_ARG_DST] = bodyDstMem;
+            if (m_hasBias) {
+                bodyBiasMem = dnnl::memory(m_bodyPd.bias_desc(), engine, biasPtr);
+                bodyArgs[DNNL_ARG_BIAS] = bodyBiasMem;
+            }
+            if (m_dnnlScratchBytesAligned > 0) {
+                bodyArgs[DNNL_ARG_SCRATCHPAD] = dnnl::memory(m_bodyPd.scratchpad_desc(), engine, dnnlScratchBuf);
+            }
+        }
 
         for (size_t t = tStart; t < tEnd; ++t) {
             const auto& tile = m_tiles[t];
             const bool isTail = m_hasTail && (t + 1 == numTiles);
-            const auto& pd = isTail ? m_tailPd : m_bodyPd;
-            const auto& prim = isTail ? m_tailPrim : m_bodyPrim;
 
             // 1. Decompress weight tile via WeightDecompressionKernel into L2-resident buffer
-            const uint8_t* tileWei = m_packedWei.data() + tile.wei_offset;
+            const uint8_t* tileWei = packedWeiData + tile.wei_offset;
             const size_t weiRowBytes = m_decompKernel->rowBytes(tile.nb_stride);
             const size_t dstRowBytes = tile.nb_stride * bElemSize;
             const size_t nBlocks = tile.nb_stride / m_nAlignment;
@@ -480,18 +632,26 @@ void DnnlDecompressedMatMulExecutor::execute(const MemoryArgs& memory) {
             }
 
             // 2. Execute single-threaded oneDNN matmul on this tile
-            primArgs[DNNL_ARG_SRC] = dnnl::memory(pd.src_desc(), engine, srcPtr);
-            primArgs[DNNL_ARG_WEIGHTS] = dnnl::memory(pd.weights_desc(), engine, bTileBuf);
-            primArgs[DNNL_ARG_DST] = dnnl::memory(pd.dst_desc(), engine, dstPtr + tile.n0 * dstElemSize);
-            if (m_hasBias) {
-                void* tileBias = m_isScalarBias ? biasPtr : (biasPtr + tile.n0 * biasElemSize);
-                primArgs[DNNL_ARG_BIAS] = dnnl::memory(pd.bias_desc(), engine, tileBias);
+            if (isTail) {
+                std::unordered_map<int, dnnl::memory> tailArgs;
+                tailArgs[DNNL_ARG_SRC] = dnnl::memory(m_tailPd.src_desc(), engine, srcPtr);
+                tailArgs[DNNL_ARG_WEIGHTS] = dnnl::memory(m_tailPd.weights_desc(), engine, bTileBuf);
+                tailArgs[DNNL_ARG_DST] = dnnl::memory(m_tailPd.dst_desc(), engine, dstPtr + tile.n0 * dstElemSize);
+                if (m_hasBias) {
+                    void* tileBias = m_isScalarBias ? biasPtr : (biasPtr + tile.n0 * biasElemSize);
+                    tailArgs[DNNL_ARG_BIAS] = dnnl::memory(m_tailPd.bias_desc(), engine, tileBias);
+                }
+                if (m_dnnlScratchBytesAligned > 0) {
+                    tailArgs[DNNL_ARG_SCRATCHPAD] = dnnl::memory(m_tailPd.scratchpad_desc(), engine, dnnlScratchBuf);
+                }
+                m_tailPrim.execute(localStream, tailArgs);
+            } else {
+                bodyDstMem.set_data_handle(dstPtr + tile.n0 * dstElemSize);
+                if (m_hasBias && !m_isScalarBias) {
+                    bodyBiasMem.set_data_handle(biasPtr + tile.n0 * biasElemSize);
+                }
+                m_bodyPrim.execute(localStream, bodyArgs);
             }
-            if (m_dnnlScratchBytesAligned > 0) {
-                primArgs[DNNL_ARG_SCRATCHPAD] = dnnl::memory(pd.scratchpad_desc(), engine, dnnlScratchBuf);
-            }
-
-            prim.execute(localStream, primArgs);
         }
     });
 

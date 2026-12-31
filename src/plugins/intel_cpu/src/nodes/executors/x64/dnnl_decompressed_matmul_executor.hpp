@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cpu_memory.h"
 #include "nodes/executors/dnnl/dnnl_post_op_data.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/fullyconnected_config.hpp"
@@ -83,7 +84,7 @@ private:
     size_t m_groupSize = 1;
 
     std::vector<TileInfo> m_tiles;
-    std::vector<uint8_t> m_packedWei;
+    MemoryPtr m_packedWei;
     std::vector<float> m_packedScales;
     std::vector<float> m_packedZp;
 
@@ -110,7 +111,8 @@ private:
 
     size_t m_bTileBytesAligned = 0;
     size_t m_dnnlScratchBytesAligned = 0;
-    std::vector<uint8_t> m_threadScratch;
+    size_t m_threadScratchBytes = 0;
+    MemoryPtr m_threadScratch;
 };
 
 }  // namespace ov::intel_cpu

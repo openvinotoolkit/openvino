@@ -4,11 +4,15 @@
 
 #pragma once
 
+#include <xbyak/xbyak.h>
+
 #include <cpu/x64/cpu_isa_traits.hpp>
 #include <cpu/x64/jit_generator.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
+#include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "weight_decompression_kernel.hpp"
 
@@ -43,7 +47,12 @@ public:
 protected:
     // Must be called by the concrete subclass constructor after its members are initialized.
     void buildKernel() {
-        jit_generator_t::create_kernel();
+        const dnnl::impl::status_t code = jit_generator_t::create_kernel();
+        OPENVINO_ASSERT(code == dnnl::impl::status::success,
+                        "Could not create weight decompression kernel. Error code: ",
+                        std::to_string(code),
+                        ". Xbyak error code: ",
+                        Xbyak::ConvertErrorToString(Xbyak::GetError()));
         ker_ = reinterpret_cast<decltype(ker_)>(const_cast<uint8_t*>(jit_ker()));
     }
 
