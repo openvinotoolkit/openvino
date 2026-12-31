@@ -31,14 +31,18 @@ SoftmaxFusion::SoftmaxFusion() {
 
     auto data_pattern = pattern::any_input(pattern::has_static_rank());
     auto reduce_max_axes_pattern = pattern::wrap_type<v0::Constant>();
-    auto reduce_max_pattern = pattern::wrap_type<v1::ReduceMax>({data_pattern, reduce_max_axes_pattern});
+    // Softmax keeps reduced axes; skip fusion when keep_dims=false so NumPy-style
+    // broadcasting of the reduction output is not rewritten as a per-axis Softmax.
+    auto reduce_max_pattern =
+        pattern::wrap_type<v1::ReduceMax>({data_pattern, reduce_max_axes_pattern}, {{"keep_dims", true}});
     auto sub_pattern = pattern::wrap_type<v1::Subtract>({data_pattern, reduce_max_pattern});
 
     auto exp_input = std::make_shared<pattern::op::Or>(OutputVector{sub_pattern, data_pattern});
     auto exp_pattern = pattern::wrap_type<v0::Exp>({exp_input});
 
     auto reduce_sum_axes_pattern = pattern::wrap_type<v0::Constant>();
-    auto reduce_sum_pattern = pattern::wrap_type<v1::ReduceSum>({exp_pattern, reduce_sum_axes_pattern});
+    auto reduce_sum_pattern =
+        pattern::wrap_type<v1::ReduceSum>({exp_pattern, reduce_sum_axes_pattern}, {{"keep_dims", true}});
     auto div_pattern = pattern::wrap_type<v1::Divide>({exp_pattern, reduce_sum_pattern});
 
     matcher_pass_callback callback = [=, this](pattern::Matcher& m) {

@@ -99,6 +99,7 @@ class TRANSFORMATIONS_API SoftmaxFusion;
  *
  * * Restrictions:
  *   - ReduceMax and ReduceSum axes must be scalar constants and they have to point to the same axis
+ *   - ReduceMax and ReduceSum must have keep_dims=true so fusion does not change broadcast semantics
  */
 
 class ov::pass::SoftmaxFusion : public ov::pass::MatcherPass {
