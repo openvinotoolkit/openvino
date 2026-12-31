@@ -4,6 +4,8 @@
 
 #include "openvino/frontend/pytorch/node_context.hpp"
 
+#include <algorithm>
+
 #include "helper_ops/internal_op.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -127,6 +129,60 @@ void NodeContext::mutate_input(const std::string& name, Output<Node> ov_output) 
 void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const std::string& name) const {
     auto tensor_it = m_tensor_map->find(input_id);
     FRONT_END_GENERAL_CHECK(tensor_it != m_tensor_map->end(), "No tensor corresponding input: ", input_id, " exist.");
+    const auto op_type = normalize_op_type(get_op_type());
+    const bool conditional_reverse =
+        op_type == "prim::If" && ov_output.get_rt_info().count(conditional_list_reverse_key);
+    // Packed scalar lists can change from a SequenceMark to a tensor when reversed.
+    if (conditional_reverse || op_type == "aten::reverse") {
+        auto& aliases = m_translate_session->m_may_be_alias;
+        std::set<size_t> list_ids{input_id};
+        std::vector<size_t> pending{input_id};
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            for (const auto& [alias_id, info] : aliases) {
+                if ((alias_id == id || info.base_id == id) &&
+                    (info.same_tensor ||
+                     (info.output == info.base_value && info.decoder->get_schema().find('!') != std::string::npos))) {
+                    const auto related = alias_id == id ? info.base_id : alias_id;
+                    if (list_ids.insert(related).second) {
+                        pending.push_back(related);
+                    }
+                }
+            }
+        }
+        for (auto& [alias_id, info] : aliases) {
+            if (!list_ids.count(alias_id) && info.element_ids.empty() && list_ids.count(info.base_id)) {
+                // Keep previously extracted tensors attached to their original members.
+                resolve_tensor(alias_id);
+                info.base_value = ov_output;
+            }
+        }
+        m_translate_session->encode_tensor_name(ov_output, input_id, {name});
+        for (const auto id : list_ids) {
+            const auto alias = aliases.find(id);
+            if (alias != aliases.end()) {
+                auto& info = alias->second;
+                if (list_ids.count(info.base_id)) {
+                    info.base_value = ov_output;
+                }
+                info.output = ov_output;
+                if (conditional_reverse) {
+                    // The output holds the runtime order. The original element IDs cannot describe it.
+                    if (!info.element_ids.empty()) {
+                        info.element_ids.clear();
+                        info.base_value = {};
+                    }
+                } else {
+                    std::reverse(info.element_ids.begin(), info.element_ids.end());
+                }
+            }
+            (*m_tensor_map)[id] = ov_output;
+            m_mutated_tensors->insert(id);
+        }
+        return;
+    }
+
     static const std::set<std::string> metadata_ops{"aten::unsqueeze_",
                                                     "aten::squeeze_",
                                                     "aten::transpose_",
