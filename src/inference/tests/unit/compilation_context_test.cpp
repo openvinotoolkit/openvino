@@ -6,18 +6,25 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <vector>
 
 #include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/rt_info/primitives_priority_attribute.hpp"
 
@@ -406,4 +413,178 @@ TEST(NetworkContext, HashOfSameModelWithClone) {
 
     auto model2_clone = model2->clone();
     ASSERT_EQ(ov::ModelCache::compute_hash(model2, {}), ov::ModelCache::compute_hash(model2_clone, {}));
+}
+
+class NetworkContextMultiByteTensorHashTest : public TestWithParam<ov::element::Type> {};
+
+TEST_P(NetworkContextMultiByteTensorHashTest, TailDiffChangesHashAndMatchesReadOnlyView) {
+    const auto type = GetParam();
+    const ov::Shape shape{17};
+    ov::Tensor tensor_a(type, shape);
+    ov::Tensor tensor_b(type, shape);
+    const size_t byte_size = tensor_a.get_byte_size();
+    const size_t elem_count = tensor_a.get_size();
+    ASSERT_GT(byte_size, elem_count);
+
+    std::memset(tensor_a.data(), 0x11, byte_size);
+    std::memset(tensor_b.data(), 0x11, byte_size);
+    static_cast<uint8_t*>(tensor_b.data())[byte_size - 1] ^= 0xff;
+
+    const auto hash_a = ov::ModelCache::compute_hash("model1", tensor_a, {});
+    const auto hash_b = ov::ModelCache::compute_hash("model1", tensor_b, {});
+    EXPECT_NE(hash_a, hash_b);
+
+    const void* const_ptr = static_cast<const ov::Tensor&>(tensor_a).data();
+    ov::Tensor read_only_view(type, shape, const_ptr);
+    EXPECT_EQ(hash_a, ov::ModelCache::compute_hash("model1", read_only_view, {}));
+}
+
+INSTANTIATE_TEST_SUITE_P(NetworkContext_ModelName,
+                         NetworkContextMultiByteTensorHashTest,
+                         Values(ov::element::f16,
+                                ov::element::bf16,
+                                ov::element::i16,
+                                ov::element::u16,
+                                ov::element::f32,
+                                ov::element::i32,
+                                ov::element::u32,
+                                ov::element::i64,
+                                ov::element::u64,
+                                ov::element::f64),
+                         [](const TestParamInfo<ov::element::Type>& info) {
+                             return info.param.get_type_name();
+                         });
+
+class NetworkContextSubByteTensorHashTest : public TestWithParam<ov::element::Type> {};
+
+TEST_P(NetworkContextSubByteTensorHashTest, DoesNotReadPastByteSize) {
+    const auto type = GetParam();
+    for (const ov::Shape& shape : {ov::Shape{5}, ov::Shape{16}}) {
+        SCOPED_TRACE(shape.to_string());
+        std::vector<uint8_t> buf_a(32, 0xaa);
+        std::vector<uint8_t> buf_b(32, 0x55);
+
+        ov::Tensor tensor_a(type, shape, buf_a.data());
+        ov::Tensor tensor_b(type, shape, buf_b.data());
+        const size_t byte_size = tensor_a.get_byte_size();
+        ASSERT_GT(byte_size, 0u);
+        ASSERT_LT(byte_size, tensor_a.get_size());
+        ASSERT_LT(byte_size, buf_a.size());
+
+        std::memset(buf_a.data(), 0x33, byte_size);
+        std::memset(buf_b.data(), 0x33, byte_size);
+
+        EXPECT_EQ(ov::ModelCache::compute_hash("model1", tensor_a, {}),
+                  ov::ModelCache::compute_hash("model1", tensor_b, {}));
+
+        buf_b[byte_size - 1] ^= 0x0f;
+        EXPECT_NE(ov::ModelCache::compute_hash("model1", tensor_a, {}),
+                  ov::ModelCache::compute_hash("model1", tensor_b, {}));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(NetworkContext_ModelName,
+                         NetworkContextSubByteTensorHashTest,
+                         Values(ov::element::u1,
+                                ov::element::u2,
+                                ov::element::u3,
+                                ov::element::u4,
+                                ov::element::i4,
+                                ov::element::u6,
+                                ov::element::nf4,
+                                ov::element::f4e2m1),
+                         [](const TestParamInfo<ov::element::Type>& info) {
+                             return info.param.get_type_name();
+                         });
+
+TEST(NetworkContext_ModelName, HashWithRawBytesEquivalentAcrossTypes) {
+    std::array<uint8_t, 16> raw{};
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<uint8_t>(i * 17 + 3);
+    }
+
+    ov::Tensor t_u8(ov::element::u8, ov::Shape{16}, raw.data());
+    ov::Tensor t_f32(ov::element::f32, ov::Shape{4}, raw.data());
+    ov::Tensor t_u4(ov::element::u4, ov::Shape{32}, raw.data());
+    const void* const_raw = raw.data();
+    ov::Tensor t_f32_ro(ov::element::f32, ov::Shape{4}, const_raw);
+    ASSERT_EQ(t_u8.get_byte_size(), 16u);
+    ASSERT_EQ(t_f32.get_byte_size(), 16u);
+    ASSERT_EQ(t_u4.get_byte_size(), 16u);
+    ASSERT_EQ(t_f32_ro.get_byte_size(), 16u);
+
+    const auto hash_u8 = ov::ModelCache::compute_hash("model1", t_u8, {});
+    EXPECT_EQ(hash_u8, ov::ModelCache::compute_hash("model1", t_f32, {}));
+    EXPECT_EQ(hash_u8, ov::ModelCache::compute_hash("model1", t_u4, {}));
+    EXPECT_EQ(hash_u8, ov::ModelCache::compute_hash("model1", t_f32_ro, {}));
+}
+
+TEST(NetworkContext_ModelName, HashWithUnalignedTensorPointer) {
+    alignas(16) std::array<uint8_t, 32> aligned_buf{};
+    alignas(16) std::array<uint8_t, 32> unaligned_buf{};
+    for (size_t i = 0; i < 20; ++i) {
+        aligned_buf[i] = static_cast<uint8_t>(i * 13 + 7);
+    }
+
+    ov::Tensor aligned_u8(ov::element::u8, ov::Shape{19}, aligned_buf.data());
+    const auto expected_u8 = ov::ModelCache::compute_hash("model1", aligned_u8, {});
+    for (size_t offset : {1u, 3u, 7u}) {
+        SCOPED_TRACE(offset);
+        std::memcpy(unaligned_buf.data() + offset, aligned_buf.data(), 19);
+        ov::Tensor unaligned_u8(ov::element::u8, ov::Shape{19}, unaligned_buf.data() + offset);
+        EXPECT_EQ(expected_u8, ov::ModelCache::compute_hash("model1", unaligned_u8, {}));
+    }
+
+    ov::Tensor aligned_f32(ov::element::f32, ov::Shape{5}, aligned_buf.data());
+    std::memcpy(unaligned_buf.data() + 1, aligned_buf.data(), 20);
+    ov::Tensor unaligned_f32(ov::element::f32, ov::Shape{5}, unaligned_buf.data() + 1);
+    EXPECT_EQ(ov::ModelCache::compute_hash("model1", aligned_f32, {}),
+              ov::ModelCache::compute_hash("model1", unaligned_f32, {}));
+}
+
+TEST(NetworkContext_ModelName, HashWithMultiBlockTensorTailDiff) {
+    const ov::Shape f32_shape{6000000};
+    ov::Tensor f32_a(ov::element::f32, f32_shape);
+    ov::Tensor f32_b(ov::element::f32, f32_shape);
+    ASSERT_GT(f32_a.get_byte_size(), 20000000u);
+
+    std::memset(f32_a.data(), 0x22, f32_a.get_byte_size());
+    std::memset(f32_b.data(), 0x22, f32_b.get_byte_size());
+    f32_b.data<float>()[f32_shape[0] - 1] = 123.5f;
+
+    EXPECT_NE(ov::ModelCache::compute_hash("model1", f32_a, {}), ov::ModelCache::compute_hash("model1", f32_b, {}));
+
+    const ov::Shape exact_block_shape{10000000};
+    ov::Tensor u8_a(ov::element::u8, exact_block_shape);
+    ov::Tensor u8_b(ov::element::u8, exact_block_shape);
+    std::memset(u8_a.data(), 0x44, u8_a.get_byte_size());
+    std::memset(u8_b.data(), 0x44, u8_b.get_byte_size());
+    static_cast<uint8_t*>(u8_b.data())[exact_block_shape[0] - 1] ^= 0x01;
+
+    EXPECT_NE(ov::ModelCache::compute_hash("model1", u8_a, {}), ov::ModelCache::compute_hash("model1", u8_b, {}));
+}
+
+TEST(NetworkContext_ModelName, HashWithEmptyAndUninitializedTensors) {
+    ov::Tensor empty_handle;
+    ov::Tensor zero_u8(ov::element::u8, ov::Shape{0});
+    ov::Tensor zero_u8_null(ov::element::u8, ov::Shape{0}, static_cast<void*>(nullptr));
+    ov::Tensor zero_u4(ov::element::u4, ov::Shape{0});
+    const auto empty_hash = ov::ModelCache::compute_hash("model1", empty_handle, {});
+    const auto zero_hash = ov::ModelCache::compute_hash("model1", zero_u8, {});
+    EXPECT_EQ(empty_hash, ov::ModelCache::compute_hash("model1", empty_handle, {}));
+    EXPECT_EQ(zero_hash, ov::ModelCache::compute_hash("model1", zero_u8, {}));
+    EXPECT_EQ(zero_hash, ov::ModelCache::compute_hash("model1", zero_u8_null, {}));
+    EXPECT_EQ(zero_hash, ov::ModelCache::compute_hash("model1", zero_u4, {}));
+    EXPECT_NE(empty_hash, zero_hash);
+}
+
+TEST(NetworkContext_ModelName, HashRejectsStringTensor) {
+    ov::Tensor non_empty_str(ov::element::string, ov::Shape{2});
+    ov::Tensor empty_str(ov::element::string, ov::Shape{0});
+    OV_EXPECT_THROW(std::ignore = ov::ModelCache::compute_hash("model1", non_empty_str, {}),
+                    ov::AssertFailure,
+                    HasSubstr("string tensors"));
+    OV_EXPECT_THROW(std::ignore = ov::ModelCache::compute_hash("model1", empty_str, {}),
+                    ov::AssertFailure,
+                    HasSubstr("string tensors"));
 }
