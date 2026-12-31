@@ -114,6 +114,7 @@ KERNEL(paged_gated_delta_net_short)
  int v_token_stride,
  int v_head_stride,
  int g_token_stride,
+ int g_head_stride,
  int g_offset,
  int b_token_stride,
  int b_offset) {

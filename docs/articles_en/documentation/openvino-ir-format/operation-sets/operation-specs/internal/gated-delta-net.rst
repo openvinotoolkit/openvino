@@ -19,7 +19,8 @@ that combines the delta rule memory update with a gating mechanism.
 `arXiv:2412.06464 <https://arxiv.org/abs/2412.06464>`__. It processes a sequence of
 query, key, and value vectors using the delta rule to update a hidden state matrix,
 controlled by a per-token forget ``gate`` (applied as ``exp(g)``) and a per-token
-write gate ``beta``. Queries are scaled by ``1 / sqrt(key_head_dim)`` before being used
+write gate ``beta``. The forget gate holds one value per head or one value per head and
+key dimension. Queries are scaled by ``1 / sqrt(key_head_dim)`` before being used
 to compute the output. The following PyTorch-equivalent code illustrates the full
 computation:
 
@@ -50,7 +51,11 @@ computation:
            q_t = query[:, i]
            k_t = key[:, i]
            v_t = value[:, i]
-           g_t = gate[:, i].exp().unsqueeze(-1).unsqueeze(-1)
+           g_t = gate[:, i].exp()
+           if gate.dim() == 4:
+               g_t = g_t.unsqueeze(-1)  # [B, H, K, 1]: row k of the state decays by its own value
+           else:
+               g_t = g_t.unsqueeze(-1).unsqueeze(-1)  # [B, H, 1, 1]: one decay for the head
            beta_t = beta[:, i].unsqueeze(-1)
 
            output_recurrent_state = output_recurrent_state * g_t
@@ -107,9 +112,13 @@ computation:
 * **4**: ``recurrent_state`` - 4D tensor of type *T* and shape
   ``[batch_size, v_num_heads, key_head_dim, value_head_dim]``, the recurrent (initially all-zeros) hidden state matrix.  **Required.**
 
-* **5**: ``gate`` - 3D tensor of type *T* and shape ``[batch_size, seq_len, v_num_heads]``,
-  the forget gate in log-space. Applied as ``exp(g)`` at each time step to decay the
-  hidden state before the delta update. **Required.**
+* **5**: ``gate`` - tensor of type *T*, the forget gate in log-space. Applied as ``exp(g)`` at each
+  time step to decay the hidden state before the delta update. **Required.** One of:
+
+  * 3D, ``[batch_size, seq_len, v_num_heads]``: one decay for the whole state of a head.
+  * 4D, ``[batch_size, seq_len, v_num_heads, key_head_dim]``: one decay per key dimension. Value ``k``
+    scales row ``k`` of the ``[key_head_dim, value_head_dim]`` state. Every dimension must match the
+    other inputs; the gate is not broadcast.
 
 * **6**: ``beta`` - 3D tensor of type *T* and shape ``[batch_size, seq_len, v_num_heads]``,
   the write gate controlling how much of the delta correction is applied to the hidden
