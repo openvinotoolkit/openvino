@@ -571,6 +571,17 @@ static void propagate_padding_to_opt_out_users(program_node& node, cldnn::paddin
 
     for (auto* user : node.get_users()) {
         if (user->can_be_optimized()) {
+            if (user->is_type<reorder>()) {
+                auto& r_node = user->as<reorder>();
+                auto merged_layout = r_node.get_output_layout();
+                merged_layout.data_padding = padding::max(merged_layout.data_padding, padding_data);
+                const auto& in_layout = node.get_output_layout();
+                if (merged_layout != in_layout && !merged_layout.compatible(in_layout)) {
+                    r_node.can_be_optimized(false);
+                    r_node.requires_reinterpret(false);
+                    continue;
+                }
+            }
             user->merge_output_padding(padding_data);
             propagate_padding_to_opt_out_users(*user, padding_data);
         }
