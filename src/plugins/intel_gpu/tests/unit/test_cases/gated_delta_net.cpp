@@ -293,12 +293,10 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
         }
     }
 
-    void execute(gated_delta_net_test_params& p, const bool is_caching_test = false) {
-        cldnn::network::ptr net;
+    void execute(gated_delta_net_test_params& p, const bool is_caching_test, cldnn::network::ptr& net) {
         auto cldnn_precision = cldnn::element_type_to_data_type(p.precision);
-        float tolerance = 0.02f;
         if (p.precision == ov::element::f16) {
-            execute_t<ov::float16>(p, cldnn_precision, tolerance, is_caching_test, net);
+            execute_t<ov::float16>(p, cldnn_precision, 1e-3f, is_caching_test, net);
             return;
         }
 
@@ -334,7 +332,8 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
 
 TEST_P(gated_delta_net_gpu_test, basic) {
     auto p = GetParam();
-    execute(p, p.is_caching_test);
+    cldnn::network::ptr net;
+    execute(p, p.is_caching_test, net);
 }
 
 struct gated_delta_net_stages_gpu_test : public gated_delta_net_gpu_test {};
@@ -346,13 +345,15 @@ TEST_P(gated_delta_net_stages_gpu_test, take_turns) {
     for (const int32_t tokens : {p.t, 1, p.t}) {
         p.t = tokens;
         T = tokens;
-        execute_t<ov::float16>(p, data_types::f16, 0.02f, p.is_caching_test, net);
+        execute(p, p.is_caching_test, net);
     }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_gated_delta_net_gpu_test,
                          gated_delta_net_stages_gpu_test,
-                         ::testing::Values(gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f16}),
+                         ::testing::Values(gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f16},
+                                           gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f32},
+                                           gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f16, true}),
                          gated_delta_net_gpu_test::PrintToStringParamName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_gated_delta_net_gpu_test,

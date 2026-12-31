@@ -4,6 +4,9 @@
 
 #include "openvino/op/gated_delta_net.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
@@ -64,6 +67,14 @@ protected:
             }
             inputs[params[i]] = ov::test::utils::create_and_fill_tensor(params[i]->get_element_type(), params[i]->get_shape(), in_data);
         }
+        if (!std::get<2>(GetParam())) {
+            // Longer keys than about unit length make the state grow with every token until it overflows.
+            auto& key = inputs[params[1]];
+            const float scale = 1.f / std::sqrt(static_cast<float>(key.get_shape().back()));
+            std::transform(key.data<float>(), key.data<float>() + key.get_size(), key.data<float>(), [&](float value) {
+                return value * scale;
+            });
+        }
         return inputs;
     }
 
@@ -110,6 +121,8 @@ const std::vector<std::vector<ov::Shape>> static_shapes = {
     {{2, 1, 8, 64}, {2, 1, 8, 64}, {2, 1, 8, 64}, {2, 8, 64, 64}, {2, 1, 8}, {2, 1, 8}},
     // B=1, S=4, qk_H=2, v_H=8, D=16, Dv=16 (GQA: v_H is multiple of qk_H)
     {{1, 4, 2, 16}, {1, 4, 2, 16}, {1, 4, 8, 16}, {1, 8, 16, 16}, {1, 4, 8}, {1, 4, 8}},
+    // B=1, S=37, qk_H=2, v_H=4, D=128, Dv=64 (prompt that is not a multiple of the token batch, different D and Dv)
+    {{1, 37, 2, 128}, {1, 37, 2, 128}, {1, 37, 4, 64}, {1, 4, 128, 64}, {1, 37, 4}, {1, 37, 4}},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_GatedDeltaNetStatic,

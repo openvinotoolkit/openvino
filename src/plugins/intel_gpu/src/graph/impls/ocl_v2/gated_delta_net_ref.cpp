@@ -32,11 +32,12 @@ size_t get_subgroup_size(gpu_arch arch) {
     }
 }
 
-// Whether the opt stage, which a work group runs on several tokens at a time, supports the head sizes.
+// Whether the opt stage, which a work group runs on several tokens at a time, supports the head sizes. The V columns have
+// to fill at least two subgroups, which share the inputs.
 bool supports_opt_stage(const RuntimeParams& params) {
     const auto& k_head_dim = params.get_input_layout(0).get_partial_shape()[3];
     const auto& v_head_dim = params.get_input_layout(2).get_partial_shape()[3];
-    return k_head_dim == 128 && v_head_dim.is_static() && v_head_dim.get_length() % v_block_size == 0;
+    return k_head_dim == 128 && v_head_dim.is_static() && v_head_dim.get_length() % (2 * v_block_size) == 0;
 }
 
 // The larger work groups of the opt stage start later, which pays off from about one full batch of tokens: decode, also of

@@ -4,9 +4,6 @@
 
 #include "include/batch_headers/common.cl"
 #include "include/batch_headers/fetch_data.cl"
-#include "include/batch_headers/sub_group_block_read.cl"
-#include "include/batch_headers/sub_group_block_write.cl"
-#include "include/batch_headers/sub_group_shuffle.cl"
 
 // The subgroups of a work group hold neighbouring V columns of one head and need the same q, k, g and beta. Those are read
 // and normalized once per work group, TOKEN_BATCH tokens at a time, and shared through SLM with the V values and outputs.
