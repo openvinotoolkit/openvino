@@ -6,12 +6,14 @@
 
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -371,6 +373,17 @@ static T reduction_neutral_value(const ScatterUpdate::Reduction reduction_type) 
     default:
         OPENVINO_THROW("Neutral value not available for this type of reduction");
         return 0;
+    }
+}
+
+// For integer types the mean is rounded down (towards negative infinity), as required by the operation specification.
+template <typename T>
+static T arithmetic_mean(const T sum, const int64_t count) {
+    const auto mean = static_cast<double>(sum) / static_cast<double>(count);
+    if constexpr (std::is_integral_v<T>) {
+        return static_cast<T>(std::floor(mean));
+    } else {
+        return static_cast<T>(mean);
     }
 }
 
@@ -768,7 +781,7 @@ void ScatterUpdate::scatterElementsUpdate(const MemoryPtr& mem_data,
                 for (const auto& counter : mean_reduction_counters) {
                     auto dst = &dataPtr[offsets[0] + counter.first * dataBlock_axisplus1];
                     const auto N = counter.second + static_cast<int32_t>(use_init_val);
-                    *dst = static_cast<DataType>(static_cast<double>(*dst) / static_cast<double>(N));
+                    *dst = arithmetic_mean(*dst, N);
                 }
 
                 // increment
@@ -825,7 +838,7 @@ void ScatterUpdate::scatterElementsUpdate(const MemoryPtr& mem_data,
             for (const auto& counter : mean_reduction_counters) {
                 auto* dst = counter.first;
                 const auto N = counter.second + static_cast<int32_t>(use_init_val);
-                *dst = static_cast<DataType>(static_cast<double>(*dst) / N);
+                *dst = arithmetic_mean(*dst, N);
             }
         }
     });
