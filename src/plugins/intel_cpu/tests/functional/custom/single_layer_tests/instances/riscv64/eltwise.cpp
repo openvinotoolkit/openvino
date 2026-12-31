@@ -40,6 +40,13 @@ const std::vector<ElementType>& modNetTypes() {
     return netTypes;
 }
 
+const std::vector<ElementType>& divideNetTypes() {
+    static const std::vector<ElementType> netTypes = ov::intel_cpu::riscv64::mayiuse(ov::intel_cpu::riscv64::gv)
+                                                         ? std::vector<ElementType>{ElementType::i32}
+                                                         : std::vector<ElementType>{};
+    return netTypes;
+}
+
 const std::vector<ov::AnyMap>& config_infer_prc_f32() {
     static const std::vector<ov::AnyMap> additionalConfig = {
         {{ov::hint::inference_precision.name(), ov::element::f32}},
@@ -66,7 +73,7 @@ protected:
             } else if (funcInput.get_element_type() == ov::element::f32) {
                 fillInput(input.data<float>());
             } else {
-                FAIL() << "Unsupported MOD input precision: " << funcInput.get_element_type();
+                FAIL() << "Unsupported input precision: " << funcInput.get_element_type();
             }
             inputs.insert({funcInput.get_node_shared_ptr(), std::move(input)});
         }
@@ -90,27 +97,34 @@ const std::vector<std::vector<ov::Shape>>& modInputShapes() {
     return inputShapes;
 }
 
-auto makeModParams(const std::vector<ElementType>& netTypes, bool enforceSnippets) {
+auto makeNegativeEltwiseParams(utils::EltwiseTypes op, const std::vector<ElementType>& netTypes, bool enforceSnippets) {
     return ::testing::Combine(
-        ::testing::Combine(
-            ::testing::ValuesIn(static_shapes_to_test_representation(modInputShapes())),
-            ::testing::Values(utils::EltwiseTypes::MOD),
-            ::testing::Values(utils::InputLayerType::PARAMETER),
-            ::testing::Values(ov::test::utils::OpType::VECTOR),
-            ::testing::ValuesIn(netTypes),
-            ::testing::Values(ov::element::dynamic),
-            ::testing::Values(ov::element::dynamic),
-            ::testing::Values(ov::test::utils::DEVICE_CPU),
-            ::testing::Values(ov::AnyMap{})),
+        ::testing::Combine(::testing::ValuesIn(static_shapes_to_test_representation(modInputShapes())),
+                           ::testing::Values(op),
+                           ::testing::Values(utils::InputLayerType::PARAMETER),
+                           ::testing::Values(ov::test::utils::OpType::VECTOR),
+                           ::testing::ValuesIn(netTypes),
+                           ::testing::Values(ov::element::dynamic),
+                           ::testing::Values(ov::element::dynamic),
+                           ::testing::Values(ov::test::utils::DEVICE_CPU),
+                           ::testing::Values(ov::AnyMap{})),
         ::testing::ValuesIn(filterCPUSpecificParams(cpuParams_4D())),
         ::testing::Values(emptyFusingSpec),
         ::testing::Values(enforceSnippets));
 }
 
-const auto modParams = makeModParams(modNetTypes(), false);
-const auto modSnippetsParams = makeModParams(modNetTypes(), true);
+const auto modParams = makeNegativeEltwiseParams(utils::EltwiseTypes::MOD, modNetTypes(), false);
+const auto modSnippetsParams = makeNegativeEltwiseParams(utils::EltwiseTypes::MOD, modNetTypes(), true);
+const auto divideParams = makeNegativeEltwiseParams(utils::EltwiseTypes::DIVIDE, divideNetTypes(), false);
+const auto divideSnippetsParams = makeNegativeEltwiseParams(utils::EltwiseTypes::DIVIDE, divideNetTypes(), true);
+
+class EltwiseDivideNegativeCPUTest : public EltwiseModNegativeCPUTest {};
 
 TEST_P(EltwiseModNegativeCPUTest, CompareWithRefs) {
+    run();
+}
+
+TEST_P(EltwiseDivideNegativeCPUTest, CompareWithRefs) {
     run();
 }
 
@@ -118,6 +132,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_ModNegative, EltwiseModNegativeCPUTest, modParams
 INSTANTIATE_TEST_SUITE_P(smoke_ModNegativeSnippets,
                          EltwiseModNegativeCPUTest,
                          modSnippetsParams,
+                         EltwiseLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_DivideNegative,
+                         EltwiseDivideNegativeCPUTest,
+                         divideParams,
+                         EltwiseLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_DivideNegativeSnippets,
+                         EltwiseDivideNegativeCPUTest,
+                         divideSnippetsParams,
                          EltwiseLayerCPUTest::getTestCaseName);
 
 const auto params_4D_jit = ::testing::Combine(

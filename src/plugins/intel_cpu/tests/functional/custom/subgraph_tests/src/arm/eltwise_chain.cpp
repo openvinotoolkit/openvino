@@ -5,6 +5,7 @@
 #include "custom/subgraph_tests/src/classes/eltwise_chain.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -17,6 +18,7 @@
 #include "custom/single_layer_tests/classes/comparison.hpp"
 #include "internal_properties.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/floor.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -282,6 +284,63 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         chain_case({tail, tail, tail}, threeI32Inputs, mulAdd, ElementType::dynamic, InputLayerType::CONSTANT)),
     EltwiseChainTest::getTestCaseName);
+
+// An i8 Divide chain is upcast to i32 by the jit kernel, where the emitter must
+// honor is_pythondiv: floor division for Python-style division, truncation otherwise.
+class EltwiseChainI8DivideTest : public testing::WithParamInterface<bool>,
+                                 virtual public SubgraphBaseTest,
+                                 public CPUTestsBase {
+protected:
+    void SetUp() override {
+        const bool pythondiv = GetParam();
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        init_input_shapes({tail, tail});
+
+        ov::ParameterVector parameters;
+        for (const auto& shape : inputDynamicShapes) {
+            parameters.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::i8, shape));
+        }
+        auto divide = std::make_shared<ov::op::v1::Divide>(parameters[0], parameters[1], pythondiv);
+        function = std::make_shared<ov::Model>(ov::OutputVector{divide}, parameters, "EltwiseChainI8Divide");
+
+        // Exact comparison catches rounding differences in integer division.
+        abs_threshold = rel_threshold = 0;
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK));
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        // Mixed-sign operands with non-exact quotients distinguish floor division
+        // from truncation. Divisors are non-zero to keep the reference checks happy.
+        static constexpr std::array<std::array<int8_t, 4>, 2> values = {{{-7, -6, 5, 7}, {2, 3, -2, -3}}};
+        const auto& modelInputs = function->inputs();
+        for (size_t i = 0; i < modelInputs.size(); ++i) {
+            ov::Tensor tensor(ov::element::i8, targetInputStaticShapes[i]);
+            const auto& input = values[i];
+            for (size_t j = 0; j < tensor.get_size(); ++j) {
+                tensor.data<int8_t>()[j] = input[j % input.size()];
+            }
+            inputs.insert({modelInputs[i].get_node_shared_ptr(), std::move(tensor)});
+        }
+    }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        // The chain must run as a subgraph to cover the jit Divide emitter.
+        CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
+    }
+};
+
+TEST_P(EltwiseChainI8DivideTest, CompareWithRefs) {
+    run();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I8Divide,
+                         EltwiseChainI8DivideTest,
+                         ::testing::Values(false, true),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "PythonDiv" : "TruncateDiv";
+                         });
 #endif
 
 }  // namespace

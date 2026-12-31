@@ -27,6 +27,7 @@
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/clamp.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/elu.hpp"
 #include "openvino/op/is_finite.hpp"
 #include "openvino/op/is_inf.hpp"
@@ -212,12 +213,20 @@ std::set<std::vector<element::Type>> jit_clamp_emitter::get_supported_precisions
 jit_divide_emitter::jit_divide_emitter(dnnl::impl::cpu::aarch64::jit_generator_t* host,
                                        dnnl::impl::cpu::aarch64::cpu_isa_t host_isa,
                                        const std::shared_ptr<ov::Node>& node)
-    : jit_emitter(host, host_isa, node, get_arithmetic_binary_exec_precision(node)) {}
+    : jit_emitter(host, host_isa, node, get_arithmetic_binary_exec_precision(node)),
+      m_pythondiv(ov::as_type_ptr<ov::op::v1::Divide>(node)->is_pythondiv()) {}
 
 jit_divide_emitter::jit_divide_emitter(dnnl::impl::cpu::aarch64::jit_generator_t* host,
                                        dnnl::impl::cpu::aarch64::cpu_isa_t host_isa,
                                        const ov::element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {}
+
+jit_divide_emitter::jit_divide_emitter(dnnl::impl::cpu::aarch64::jit_generator_t* host,
+                                       dnnl::impl::cpu::aarch64::cpu_isa_t host_isa,
+                                       bool pythondiv,
+                                       const ov::element::Type exec_prc)
+    : jit_emitter(host, host_isa, exec_prc),
+      m_pythondiv(pythondiv) {}
 
 size_t jit_divide_emitter::get_inputs_count() const {
     return 2;
@@ -252,7 +261,11 @@ void jit_divide_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->scvtf(dst.s, src0.s);
         h->scvtf(aux.s, aux.s);
         h->fdiv(dst.s, dst.s, aux.s);
-        h->frintz(dst.s, dst.s);
+        if (m_pythondiv) {
+            h->frintm(dst.s, dst.s);
+        } else {
+            h->frintz(dst.s, dst.s);
+        }
         h->fcvtzs(dst.s, dst.s);
     } else {
         OV_CPU_JIT_EMITTER_THROW("unsupported precision: " + exec_prc_.to_string());

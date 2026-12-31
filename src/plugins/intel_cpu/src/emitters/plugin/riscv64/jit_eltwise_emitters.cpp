@@ -25,6 +25,7 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/elu.hpp"
 #include "openvino/op/is_inf.hpp"
 #include "openvino/op/relu.hpp"
@@ -348,15 +349,27 @@ std::set<std::vector<element::Type>> jit_clamp_emitter::get_supported_precisions
 jit_divide_emitter::jit_divide_emitter(ov::intel_cpu::riscv64::jit_generator_t* host,
                                        ov::intel_cpu::riscv64::cpu_isa_t host_isa,
                                        const std::shared_ptr<ov::Node>& node)
-    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)),
+      m_pythondiv(ov::as_type_ptr<ov::op::v1::Divide>(node)->is_pythondiv()) {}
 
 jit_divide_emitter::jit_divide_emitter(ov::intel_cpu::riscv64::jit_generator_t* host,
                                        ov::intel_cpu::riscv64::cpu_isa_t host_isa,
                                        ov::element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {}
 
+jit_divide_emitter::jit_divide_emitter(ov::intel_cpu::riscv64::jit_generator_t* host,
+                                       ov::intel_cpu::riscv64::cpu_isa_t host_isa,
+                                       bool pythondiv,
+                                       ov::element::Type exec_prc)
+    : jit_emitter(host, host_isa, exec_prc),
+      m_pythondiv(pythondiv) {}
+
 size_t jit_divide_emitter::get_inputs_num() const {
     return 2;
+}
+
+size_t jit_divide_emitter::aux_vecs_count() const {
+    return exec_prc_ == ov::element::i32 && m_pythondiv ? 2 : 0;
 }
 
 void jit_divide_emitter::emit_impl(const std::vector<size_t>& in_vec_idxs,
@@ -381,6 +394,18 @@ void jit_divide_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         break;
     case ov::element::i32:
         h->vdiv_vv(dst, src0, src1);
+        if (m_pythondiv) {
+            // vdiv truncates, python division floors: decrement the quotient when the
+            // remainder is non-zero and the operands have different signs
+            auto rem = VReg(aux_vec_idxs[0]);
+            auto mask = VReg(aux_vec_idxs[1]);
+            h->vrem_vv(rem, src0, src1);
+            h->vmsne_vi(mask, rem, 0);
+            h->vxor_vv(rem, rem, src1);
+            h->vmslt_vx(rem, rem, zero);
+            h->vmand_mm(mask_vreg(), mask, rem);
+            h->vadd_vi(dst, dst, -1, VM::masked);
+        }
         break;
     default:
         OV_CPU_JIT_EMITTER_THROW("Unsupported precision: ", exec_prc_);
