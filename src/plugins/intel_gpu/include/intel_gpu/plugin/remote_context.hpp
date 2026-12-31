@@ -27,6 +27,10 @@
 #include <mutex>
 #include <unordered_map>
 
+namespace cldnn::mp {
+class Communicator;
+}  // namespace cldnn::mp
+
 namespace ov::intel_gpu {
 
 class RemoteContextImpl : public ov::IRemoteContext {
@@ -57,6 +61,18 @@ public:
      * Always creates an initialized context.
      */
     RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const ov::AnyMap& params);
+
+    /**
+     * @brief Constructs the context of one rank of a collective group.
+     *
+     * @param known_contexts Map of existing in Plugin contexts.
+     * @param communicator This rank's communicator; the context runs on the communicator's rank device and owns
+     *                     the communicator, so every model compiled or imported with the context binds to it.
+     */
+    RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, std::shared_ptr<cldnn::mp::Communicator> communicator);
+
+    /// The MP communicator of this context; null for a context created without MP parameters.
+    const std::shared_ptr<cldnn::mp::Communicator>& get_mp_communicator() const { return m_mp_communicator; }
 
     const std::string& get_device_name() const override;
 
@@ -124,6 +140,9 @@ private:
 
     void init_properties();
 
+    // Declared first so it is destroyed last: the device and the engine below sit on the
+    // device-group context the communicator keeps alive.
+    std::shared_ptr<cldnn::mp::Communicator> m_mp_communicator;
     std::shared_ptr<cldnn::device> m_device;
     std::shared_ptr<cldnn::engine> m_engine;
     ov::intel_gpu::gpu_handle_param m_va_display = nullptr;

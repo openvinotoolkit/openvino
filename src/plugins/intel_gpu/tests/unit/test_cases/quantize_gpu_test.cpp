@@ -1283,6 +1283,10 @@ struct quantize_random_test : testing::TestWithParam<quantize_random_test_params
 };
 
 struct quantize_random_test_param_generator : std::vector<quantize_random_test_params> {
+    quantize_random_test_param_generator& single_shape_params(data_types input_type, data_types output_type, format::type input_format, format::type output_format, int32_t inputs_num) {
+        push_back(quantize_random_test_params{ input_type, output_type, {1, 16, 10, 10}, input_format, output_format, inputs_num});
+        return *this;
+    }
     quantize_random_test_param_generator& simple_params(data_types input_type, data_types output_type, format::type input_format, format::type output_format, int32_t inputs_num) {
         push_back(quantize_random_test_params{ input_type, output_type, {1, 32, 2, 2}, input_format, output_format, inputs_num});
         push_back(quantize_random_test_params{ input_type, output_type, {1, 16, 10, 10}, input_format, output_format, inputs_num});
@@ -1313,12 +1317,8 @@ INSTANTIATE_TEST_SUITE_P(quantize_smoke,
                             .simple_params(data_types::f16, data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, 5)
                         ));
 
-#ifdef RUN_ALL_MODEL_CACHING_TESTS
-TEST_P(quantize_random_test, random_cached) {
-    auto param = GetParam();
-    execute_compare(param, true, true);
-}
-#else
+// Export/import of the compiled network does not depend on the data shape, so the cached variant
+// runs a single shape for every data type / format combination of the base suite.
 using quantize_random_test_cached = quantize_random_test;
 
 TEST_P(quantize_random_test_cached, random) {
@@ -1328,10 +1328,16 @@ TEST_P(quantize_random_test_cached, random) {
 
 INSTANTIATE_TEST_SUITE_P(quantize_smoke,
                         quantize_random_test_cached,
-                        testing::Values(
-                            quantize_random_test_params{ data_types::f32, data_types::u8, {1, 16, 10, 10}, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32, 5}
+                        testing::ValuesIn(
+                            quantize_random_test_param_generator()
+                            .single_shape_params(data_types::f32, data_types::u8, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32, 5)
+                            .single_shape_params(data_types::f32, data_types::u8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, 5)
+                            .single_shape_params(data_types::f32, data_types::u8, format::bfyx, format::bfyx, 5)
+                            .single_shape_params(data_types::f16, data_types::u8, format::bs_fs_yx_bsv16_fsv32, format::bs_fs_yx_bsv16_fsv32, 5)
+                            .single_shape_params(data_types::bf16, data_types::u8, format::bs_fs_yx_bsv16_fsv32, format::bs_fs_yx_bsv16_fsv32, 5)
+                            .single_shape_params(data_types::f32, data_types::bf16, format::bfyx, format::bfyx, 5)
+                            .single_shape_params(data_types::f16, data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, 5)
                         ));
-#endif
 
 // Ranges of rank >= 5 that vary along spatial dimensions (e.g. weight FakeQuantize ranges [C,1,1,1,KW]
 // produced by NNCF for depthwise GroupConvolution) must be broadcast per dimension when

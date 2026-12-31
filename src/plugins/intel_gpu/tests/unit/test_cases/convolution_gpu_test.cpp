@@ -13,6 +13,7 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/runtime/compilation_context.hpp>
 
 #include "openvino/reference/convolution.hpp"
 
@@ -25,7 +26,10 @@
 #include <type_traits>
 #include <fstream>
 #include <tuple>
+#include <stdexcept>
 
+#include "convolution/convolution_kernel_winograd_2x3_s1_fused.h"
+#include "convolution/convolution_kernel_winograd_6x3_s1_fused.h"
 #include "convolution_inst.h"
 #include "primitive_inst_test_helper.h"
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -38,18 +42,6 @@ using namespace ::tests;
 
 namespace {
 const std::string no_bias = "";
-template<typename T>
-T kahan_summation(std::vector<T> &input) {
-    T sum = 0;
-    T c = 0;
-    for (T x : input) {
-        T y = x - c;
-        T t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    return sum;
-}
 }  // namespace
 
 template <typename InputT>
@@ -66,6 +58,25 @@ template <>
 struct convolution_accumulator<uint8_t> {
     using type = int;
 };
+
+// Offsets of a whole x-row of a layout. For these formats the offset is linear in x, so the real
+// layout::get_linear_offset is called at x=0, 1, nx/2 and nx-1 only; the rest is computed from the stride.
+// The sampled points are cross-checked, so a non-linear format fails loudly instead of reading a wrong element.
+inline void x_row_offsets(const cldnn::layout& lay, size_t b, size_t f, size_t y, size_t nx, std::vector<size_t>& out) {
+    out.resize(nx);
+    auto at = [&](size_t x) {
+        return lay.get_linear_offset(tensor(batch(b), feature(f), spatial(x, y, 0, 0)));
+    };
+    if (nx <= 4) {
+        for (size_t x = 0; x < nx; ++x) out[x] = at(x);
+        return;
+    }
+    const size_t base = at(0);
+    const size_t stride = at(1) - base;
+    for (size_t x = 0; x < nx; ++x) out[x] = base + stride * x;
+    if (at(nx / 2) != out[nx / 2] || at(nx - 1) != out[nx - 1])
+        throw std::runtime_error("Offset is not linear in x");
+}
 
 template<typename InputT, typename OutputT = InputT, typename WeightsT = InputT,  typename AccT = typename convolution_accumulator<InputT>::type>
 VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
@@ -90,49 +101,98 @@ VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
     VVVF<OutputT> output(output_z, VVF<OutputT>(output_y, VF<OutputT>(output_x, 0)));
     size_t filter_begin = f_begin ? f_begin : 0;
     size_t filter_end = f_end ? f_end : filter.size();
+    const size_t fil_z = filter[0].size();
+    const size_t fil_y = filter[0][0].size();
+    const size_t fil_x = filter[0][0][0].size();
+    const size_t in_z = input[0].size();
+    const size_t in_y = input[0][0].size();
+    const size_t in_x = input[0][0][0].size();
+    const size_t out_nz = output_z - 2 * output_padding_z;
+    const size_t out_ny = output_y - 2 * output_padding_y;
+    const size_t out_nx = output_x - 2 * output_padding_x;
+    const AccT weights_zp_acc = static_cast<AccT>(weights_zp);
+
+    // Per-axis tap tables: for every output coordinate, the valid (input index, filter index) pairs in
+    // ascending filter order. This keeps the order of products identical to the straightforward loops
+    // while removing the bounds checks and index math from the inner loops.
+    struct tap_t {
+        size_t in;
+        size_t flt;
+    };
+    auto build_taps = [](size_t out_n, size_t fil_n, int dil, int stride, int pad, size_t in_n) {
+        std::vector<std::vector<tap_t>> taps(out_n);
+        for (size_t o = 0; o < out_n; ++o) {
+            taps[o].reserve(fil_n);
+            for (size_t fi = 0; fi < fil_n; ++fi) {
+                int i = -pad + static_cast<int>(fi) * dil + stride * static_cast<int>(o);
+                if (i >= 0 && static_cast<int>(in_n) > i) {
+                    taps[o].push_back({static_cast<size_t>(i), fi});
+                }
+            }
+        }
+        return taps;
+    };
+    const auto taps_z = build_taps(out_nz, fil_z, dilation_z, stride_z, input_padding_z, in_z);
+    const auto taps_y = build_taps(out_ny, fil_y, dilation_y, stride_y, input_padding_y, in_y);
+    const auto taps_x = build_taps(out_nx, fil_x, dilation_x, stride_x, input_padding_x, in_x);
+
+    // Flat copies converted to AccT once per feature, with zero points already subtracted
+    // (the same AccT subtraction that was done per tap before).
+    std::vector<AccT> in_flat(in_z * in_y * in_x);
+    std::vector<AccT> flt_flat(fil_z * fil_y * fil_x);
+    // Products are stored in a buffer and summed in a separate pass, as the original code did with its
+    // `values` vector, so multiply and Kahan update stay separate operations.
+    std::vector<AccT> prods(fil_z * fil_y * fil_x);
+
     for (size_t f = filter_begin; f < filter_end; ++f) {
-        for (size_t z = 0; z < (output_z - 2 * output_padding_z); ++z) {
-            for (size_t y = 0; y < (output_y - 2 * output_padding_y); ++y) {
-                for (size_t x = 0; x < (output_x - 2 * output_padding_x); ++x) {
-                    VF<AccT> values;
-                    values.reserve(filter[0].size() * filter[0][0].size() * filter[0][0][0].size());
-                    for (size_t zf = 0; zf < filter[0].size(); ++zf) {
-                        int zi = -input_padding_z + (int)zf * dilation_z + stride_z * (int)z;
-                        bool zi_inside = zi >= 0 && (int)input[0].size() > zi;
-                        if (!zi_inside) continue;
-                        for (size_t yf = 0; yf < filter[0][0].size(); ++yf) {
-                            int yi = -input_padding_y + (int)yf * dilation_y + stride_y * (int)y;
-                            bool yi_inside = yi >= 0 && (int)input[0][0].size() > yi;
-                            if (!yi_inside) continue;
-                            for (size_t xf = 0; xf < filter[0][0][0].size(); ++xf) {
-                                int xi = -input_padding_x + (int)xf * dilation_x + stride_x * (int)x;
-                                bool xi_inside = xi >= 0 && (int)input[0][0][0].size() > xi;
-                                if (!xi_inside) continue;
-
-                                auto input_val = static_cast<AccT>(input[f][zi][yi][xi]);
-
-                                if (asymm_data) {
-                                    input_val = input_val - static_cast<AccT>(data_zp[f]);
-                                }
-
-                                AccT weights_val;
-                                if (!depthwise && !grouped) {
-                                    weights_val = static_cast<AccT>(filter[f][zf][yf][xf]);
-                                } else if (grouped) {
-                                    weights_val = static_cast<AccT>(filter[f - filter_begin][zf][yf][xf]);
-                                } else {
-                                    weights_val = static_cast<AccT>(filter[0][zf][yf][xf]);
-                                }
-
-                                if (asymm_weights) {
-                                    weights_val = weights_val - static_cast<AccT>(weights_zp);
-                                }
-
-                                values.push_back(input_val * weights_val);
+        const auto& in_f = input[f];
+        const auto& flt = (!depthwise && !grouped) ? filter[f] : (grouped ? filter[f - filter_begin] : filter[0]);
+        const AccT data_zp_acc = asymm_data ? static_cast<AccT>(data_zp[f]) : static_cast<AccT>(0);
+        for (size_t iz = 0, k = 0; iz < in_z; ++iz) {
+            for (size_t iy = 0; iy < in_y; ++iy) {
+                for (size_t ix = 0; ix < in_x; ++ix, ++k) {
+                    AccT v = static_cast<AccT>(in_f[iz][iy][ix]);
+                    if (asymm_data) {
+                        v = v - data_zp_acc;
+                    }
+                    in_flat[k] = v;
+                }
+            }
+        }
+        for (size_t zf = 0, k = 0; zf < fil_z; ++zf) {
+            for (size_t yf = 0; yf < fil_y; ++yf) {
+                for (size_t xf = 0; xf < fil_x; ++xf, ++k) {
+                    AccT w = static_cast<AccT>(flt[zf][yf][xf]);
+                    if (asymm_weights) {
+                        w = w - weights_zp_acc;
+                    }
+                    flt_flat[k] = w;
+                }
+            }
+        }
+        for (size_t z = 0; z < out_nz; ++z) {
+            for (size_t y = 0; y < out_ny; ++y) {
+                for (size_t x = 0; x < out_nx; ++x) {
+                    size_t n = 0;
+                    for (const auto& tz : taps_z[z]) {
+                        for (const auto& ty : taps_y[y]) {
+                            const AccT* in_p = &in_flat[(tz.in * in_y + ty.in) * in_x];
+                            const AccT* w_p = &flt_flat[(tz.flt * fil_y + ty.flt) * fil_x];
+                            for (const auto& tx : taps_x[x]) {
+                                prods[n++] = in_p[tx.in] * w_p[tx.flt];
                             }
                         }
                     }
-                    output[z + output_padding_z][y + output_padding_y][x + output_padding_x] += static_cast<OutputT>(kahan_summation<AccT>(values));
+                    // Kahan summation.
+                    AccT sum = 0;
+                    AccT c = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        AccT yk = prods[i] - c;
+                        AccT t = sum + yk;
+                        c = (t - sum) - yk;
+                        sum = t;
+                    }
+                    output[z + output_padding_z][y + output_padding_y][x + output_padding_x] += static_cast<OutputT>(sum);
                 }
             }
         }
@@ -154,22 +214,17 @@ VVF<OutputT> reference_convolve(VVVF<InputT> &input, VVVF<WeightsT> &filter, int
         int output_padding_x = 0, size_t f_begin = 0, size_t f_end = 0, bool depthwise = false, bool grouped = false,
         const VF<InputT>& data_zp = {}, const WeightsT& weights_zp = 0)
 {
-    VVVVF<InputT> input_extended(input.size(), VVVF<InputT>(1, VVF<InputT>(input[0].size(), VF<InputT>(input[0][0].size(), 0))));
+    // Add a singleton z dimension. Rows are copied as whole vectors.
+    VVVVF<InputT> input_extended(input.size());
     for (size_t fi = 0; fi < input.size(); fi++) {
-        for (size_t yi = 0; yi < input[0].size(); yi++) {
-            for (size_t xi = 0; xi < input[0][0].size(); xi++) {
-                input_extended[fi][0][yi][xi] = input[fi][yi][xi];
-            }
-        }
+        input_extended[fi].resize(1);
+        input_extended[fi][0] = input[fi];
     }
 
-    VVVVF<WeightsT> filter_extended(filter.size(), VVVF<WeightsT>(1, VVF<WeightsT>(filter[0].size(), VF<WeightsT>(filter[0][0].size(), 0))));
+    VVVVF<WeightsT> filter_extended(filter.size());
     for (size_t fi = 0; fi < filter.size(); fi++) {
-        for (size_t yi = 0; yi < filter[0].size(); yi++) {
-            for (size_t xi = 0; xi < filter[0][0].size(); xi++) {
-                filter_extended[fi][0][yi][xi] = filter[fi][yi][xi];
-            }
-        }
+        filter_extended[fi].resize(1);
+        filter_extended[fi][0] = filter[fi];
     }
 
     VVVF<OutputT> output = reference_convolve<InputT, OutputT, WeightsT, AccT>(input_extended, filter_extended,
@@ -181,13 +236,8 @@ VVF<OutputT> reference_convolve(VVVF<InputT> &input, VVVF<WeightsT> &filter, int
         f_begin, f_end, depthwise, grouped,
         data_zp, weights_zp);
 
-    VVF<OutputT> output_shrinked(output[0].size(), VF<OutputT>(output[0][0].size(), 0));
-
-    for (size_t yi = 0; yi < output[0].size(); yi++) {
-        for (size_t xi = 0; xi < output[0][0].size(); xi++) {
-            output_shrinked[yi][xi] = output[0][yi][xi];
-        }
-    }
+    // output[0] already has the 2D result type, so move it out.
+    VVF<OutputT> output_shrinked = std::move(output[0]);
 
     return output_shrinked;
 }
@@ -9124,14 +9174,14 @@ public:
         auto input_lay = layout(input_type(), format::bfyx, input_size(), padding_size());
         auto input_mem = engine.allocate_memory(input_lay);
         std::vector<InputT> input_flat(input_lay.get_linear_size(), static_cast<InputT>(0));
+        std::vector<size_t> row_offs;
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < input_features(); ++fi)
-                for (size_t yi = 0; yi < input_y(); ++yi)
-                    for (size_t xi = 0; xi < input_x(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = input_lay.get_linear_offset(coords);
-                        input_flat[offset] = _input[bi][fi][yi][xi];
-                    }
+                for (size_t yi = 0; yi < input_y(); ++yi) {
+                    x_row_offsets(input_lay, bi, fi, yi, input_x(), row_offs);
+                    for (size_t xi = 0; xi < input_x(); ++xi)
+                        input_flat[row_offs[xi]] = _input[bi][fi][yi][xi];
+                }
         set_values(input_mem, input_flat);
 
         net.set_input_data("input", input_mem);
@@ -9161,10 +9211,10 @@ public:
 
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < output_features(); ++fi)
-                for (size_t yi = 0; yi < expected[0][0].size(); ++yi)
+                for (size_t yi = 0; yi < expected[0][0].size(); ++yi) {
+                    x_row_offsets(out_lay, bi, fi, yi, expected[0][0][0].size(), row_offs);
                     for (size_t xi = 0; xi < expected[0][0][0].size(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = out_lay.get_linear_offset(coords);
+                        size_t offset = row_offs[xi];
                         if (is_output_fp) {
                             // Use relative tolerance for large values where absolute 1e-5 is too tight.
                             // IMAD kernels may reorder f32 accumulation, causing magnitude-proportional diffs.
@@ -9179,6 +9229,7 @@ public:
                                 << description.str();
                         }
                     }
+                }
     }
 
     void set_input(format::type fmt, VVVVF<InputT> input) {
@@ -9606,14 +9657,14 @@ public:
         auto input_lay = layout(this->input_type(), format::b_fs_yx_fsv4,  this->input_size(), this->padding_size());
         auto input_mem = engine.allocate_memory(input_lay);
         std::vector<InputT> input_flat(input_lay.get_linear_size(), static_cast<InputT>(0));
+        std::vector<size_t> row_offs;
         for (size_t bi = 0; bi < this->batch_num(); ++bi)
             for (size_t fi = 0; fi < this->input_features(); ++fi)
-                for (size_t yi = 0; yi < this->input_y(); ++yi)
-                    for (size_t xi = 0; xi < this->input_x(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = input_lay.get_linear_offset(coords);
-                        input_flat[offset] = this->_input[bi][fi][yi][xi];
-                    }
+                for (size_t yi = 0; yi < this->input_y(); ++yi) {
+                    x_row_offsets(input_lay, bi, fi, yi, this->input_x(), row_offs);
+                    for (size_t xi = 0; xi < this->input_x(); ++xi)
+                        input_flat[row_offs[xi]] = this->_input[bi][fi][yi][xi];
+                }
         set_values(input_mem, input_flat);
 
         net.set_input_data("input", input_mem);
@@ -9643,10 +9694,10 @@ public:
 
         for (size_t bi = 0; bi < this->batch_num(); ++bi)
             for (size_t fi = 0; fi < this->output_features(); ++fi)
-                for (size_t yi = 0; yi < expected[0][0].size(); ++yi)
+                for (size_t yi = 0; yi < expected[0][0].size(); ++yi) {
+                    x_row_offsets(out_lay, bi, fi, yi, expected[0][0][0].size(), row_offs);
                     for (size_t xi = 0; xi < expected[0][0][0].size(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = out_lay.get_linear_offset(coords);
+                        size_t offset = row_offs[xi];
                         if (is_output_fp) {
                             ASSERT_NEAR(out_ptr[offset], expected[bi][fi][yi][xi], 1e-5f)
                                 << "at b= " << bi << ", f= " << fi << ", y= " << yi << ", x= " << xi << std::endl
@@ -9657,6 +9708,7 @@ public:
                                 << description.str();
                         }
                     }
+                }
     }
 };
 
@@ -9713,6 +9765,8 @@ protected:
 };
 
 class convolution_random_smoke_test : public testing::TestWithParam<convolution_random_test_all_params> {};
+class convolution_random_smoke_forced_ref_test : public testing::TestWithParam<convolution_random_test_all_params> {};
+class convolution_random_smoke_fsv4_input_u8_test : public testing::TestWithParam<convolution_random_test_all_params> {};
 class convolution_random_fsv32_test : public testing::TestWithParam<convolution_random_test_all_params> {};
 
 using convolution_random_test_s8s8f32 = convolution_random_test_base<int8_t, int8_t, float>;
@@ -9883,39 +9937,9 @@ struct params_generator : std::vector<convolution_random_test_all_params> {
     }
 };
 
-TEST_P(convolution_random_smoke_test, u8s8f32) {
-    convolution_random_test_u8s8f32 test;
-    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
-}
-
-TEST_P(convolution_random_smoke_test, u8u8f32_forced_ref) {
-    convolution_random_test_u8u8f32 test;
-    const auto p = GetParam();
-    ov::intel_gpu::ImplForcingMap force_map{ { "conv", { p.input_format, "convolution_gpu_ref" } } };
-    test.set_forced_impl(force_map);
-    ASSERT_NO_FATAL_FAILURE(test.run_random(p));
-}
-
-TEST_P(convolution_random_smoke_test, u8s8f32_scale) {
-    convolution_scale_random_test_u8s8f32 test;
-    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
-}
-
-TEST_P(convolution_random_smoke_test, s8s8f32_fsv4_input) {
-    convolution_random_test_fsv4_input_s8s8f32 test;
-    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
-}
-
-TEST_P(convolution_random_smoke_test, u8s8f32_fsv4_input) {
-    convolution_random_test_fsv4_input_u8s8f32 test;
-    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    basic,
-    convolution_random_smoke_test,
-    testing::ValuesIn(
-        params_generator()
+// Full smoke grid shared by the convolution_random_smoke* suites (the forced-ref and fsv4-input suites filter it).
+static std::vector<convolution_random_test_all_params> convolution_smoke_params() {
+    return params_generator()
         .smoke_test_params(format::b_fs_yx_fsv4)
         .smoke_test_params(format::bfyx)
         .smoke_test_params(format::b_fs_yx_fsv32)
@@ -9930,8 +9954,107 @@ INSTANTIATE_TEST_SUITE_P(
         .smoke_test_params(format::b_fs_yx_fsv16, false, false, true)
         .smoke_test_params(format::b_fs_yx_fsv16, false, false, true, true)
         .bs_test_params(format::bs_fs_yx_bsv16_fsv16)
-        .bs_test_params(format::b_fs_yx_fsv16, false, true, false, false, true)
+        .bs_test_params(format::b_fs_yx_fsv16, false, true, false, false, true);
+}
+
+TEST_P(convolution_random_smoke_test, u8s8f32) {
+    convolution_random_test_u8s8f32 test;
+    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
+}
+
+TEST_P(convolution_random_smoke_test, u8s8f32_scale) {
+    convolution_scale_random_test_u8s8f32 test;
+    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
+}
+
+TEST_P(convolution_random_smoke_test, s8s8f32_fsv4_input) {
+    convolution_random_test_fsv4_input_s8s8f32 test;
+    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    basic,
+    convolution_random_smoke_test,
+    testing::ValuesIn(
+        convolution_smoke_params()
     ),
+    to_string_convolution_all_params
+);
+
+// u8 input from b_fs_yx_fsv4 followed by a reorder to the convolution input format. The signed variant runs on the full grid
+// (s8s8f32_fsv4_input); for u8 the convolution kernels are already covered by u8s8f32, so only the fsv4 -> input_format
+// reorder with the unsigned type needs checking: batch 1 and 2, all first convolutions with 3 or 4 input features (padded to the
+// fsv4 block) and the plain 3x3 32->48 convolution (aligned features) are kept for every format and flag configuration.
+static std::vector<convolution_random_test_all_params> fsv4_input_u8_params(const std::vector<convolution_random_test_all_params>& all) {
+    std::vector<convolution_random_test_all_params> res;
+    for (const auto& p : all) {
+        const bool first_conv = p.input_features <= 4;
+        const bool plain = p.input_features == 32 && p.filter_xy == std::array<size_t, 2>{3, 3} && p.stride_xy == std::array<int, 2>{1, 1} &&
+                           p.input_xy == std::array<size_t, 2>{14, 14};
+        // blocked-batch formats (bs_fs_yx_bsv16_fsv16): batch 16, one 3x3 stride-1 shape
+        const bool blocked_batch = p.batch == 16 && p.filter_xy == std::array<size_t, 2>{3, 3} && p.stride_xy == std::array<int, 2>{1, 1} &&
+                                   p.input_xy == std::array<size_t, 2>{9, 9};
+        if (first_conv || plain || blocked_batch)
+            res.push_back(p);
+    }
+    return res;
+}
+
+TEST_P(convolution_random_smoke_fsv4_input_u8_test, u8s8f32_fsv4_input) {
+    convolution_random_test_fsv4_input_u8s8f32 test;
+    ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    basic,
+    convolution_random_smoke_fsv4_input_u8_test,
+    testing::ValuesIn(fsv4_input_u8_params(
+        convolution_smoke_params()
+    )),
+    to_string_convolution_all_params
+);
+
+// Batch > 1 changes the reference kernel code path (SKIP_BATCH is defined only for batch == 1) and the batch/feature
+// indexing, which depends on the feature count, the group count and the block alignment. All batch-1 cases are kept.
+// For batch 2 one stride-1 representative per interaction is kept:
+//  - plain 3x3, 32->48 (full convolution, 48 is not a multiple of 32);
+//  - depthwise 3x3, 64->64, g=64 (groups combined with batch);
+//  - dilated 3x3, 32->24 (dilation, output features not a multiple of 16);
+//  - all first convolutions with 3 or 4 input features (unaligned input features, bfyx input with a blocked output).
+// Stride is independent of the batch index computation, so stride-2 variants are covered by batch 1 only.
+static std::vector<convolution_random_test_all_params> forced_ref_smoke_params(const std::vector<convolution_random_test_all_params>& all) {
+    std::vector<convolution_random_test_all_params> res;
+    for (const auto& p : all) {
+        if (p.batch != 2) {
+            res.push_back(p);
+            continue;
+        }
+        const bool stride1 = p.stride_xy == std::array<int, 2>{1, 1};
+        const bool plain = p.filter_xy == std::array<size_t, 2>{3, 3} && p.input_xy == std::array<size_t, 2>{14, 14} && p.input_features == 32;
+        const bool depthwise = p.groups == 64 && p.dilation_xy == std::array<int, 2>{1, 1};
+        const bool dilated = p.groups == 1 && p.input_features == 32 && p.output_features == 24;
+        // First convolution (3 input features): the reference kernel is selected with a bfyx input and a blocked output.
+        const bool first_conv = p.input_features <= 4;
+        if ((stride1 && (plain || depthwise || dilated)) || first_conv)
+            res.push_back(p);
+    }
+    return res;
+}
+
+TEST_P(convolution_random_smoke_forced_ref_test, u8u8f32_forced_ref) {
+    convolution_random_test_u8u8f32 test;
+    const auto p = GetParam();
+    ov::intel_gpu::ImplForcingMap force_map{ { "conv", { p.input_format, "convolution_gpu_ref" } } };
+    test.set_forced_impl(force_map);
+    ASSERT_NO_FATAL_FAILURE(test.run_random(p));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    basic,
+    convolution_random_smoke_forced_ref_test,
+    testing::ValuesIn(forced_ref_smoke_params(
+        convolution_smoke_params()
+    )),
     to_string_convolution_all_params
 );
 
@@ -11001,7 +11124,8 @@ TEST(convolution_gpu_onednn, spatial_1d_quantize_post_ops_blocked_format) {
 struct convolution_gpu_onednn_both_shapes : public ::testing::TestWithParam<bool> {
 };
 
-INSTANTIATE_TEST_SUITE_P(quantized_onednn_convolution_u8s8f32_asymmetric_activations_per_tensor,
+// A single instantiation runs every TEST_P of this fixture; separate instantiations would run each body repeatedly.
+INSTANTIATE_TEST_SUITE_P(quantized_onednn_convolution_u8s8f32,
                         convolution_gpu_onednn_both_shapes,
                         ::testing::Values(true, false)
 );
@@ -11089,11 +11213,6 @@ TEST_P(convolution_gpu_onednn_both_shapes, quantized_onednn_convolution_u8s8f32_
             }
         }
 }
-
-INSTANTIATE_TEST_SUITE_P(quantized_onednn_convolution_u8s8f32_asymmetric_activations_per_channel,
-                        convolution_gpu_onednn_both_shapes,
-                        ::testing::Values(true, false)
-);
 
 TEST_P(convolution_gpu_onednn_both_shapes, quantized_onednn_convolution_u8s8f32_asymmetric_activations_per_channel) {
     auto& engine = get_test_engine();
@@ -11204,11 +11323,6 @@ TEST_P(convolution_gpu_onednn_both_shapes, quantized_onednn_convolution_u8s8f32_
             }
         }
 }
-
-INSTANTIATE_TEST_SUITE_P(quantized_onednn_convolution_u8s8f32_weights_zp,
-                        convolution_gpu_onednn_both_shapes,
-                        ::testing::Values(true, false)
-);
 
 TEST_P(convolution_gpu_onednn_both_shapes, quantized_onednn_convolution_u8s8f32_weights_zp) {
     auto& engine = get_test_engine();
@@ -11735,6 +11849,104 @@ TEST(convolution_gpu_onednn, eltw_and_bin_double_shift_in_blob_cache) {
     auto result_cache = run(true);
 
     EXPECT_NEAR(result_no_cache, result_cache, 1e-3f);
+}
+
+namespace {
+constexpr int64_t shift_fold_ifm = 16, shift_fold_ofm = 32, shift_fold_spatial = 4;
+constexpr float shift_fold_shift = 128.0f;
+
+// The topology of eltw_and_bin_double_shift_in_blob_cache with a dynamic batch: the constant shift and the shift of the
+// quantize output become a binary_add and an eltwise_linear post-op of the oneDNN convolution. A static node would fold
+// the eltwise into the shift buffer; the shift must be applied exactly once either way
+program::ptr build_shift_fold_program(engine& engine) {
+    const int64_t ifm = shift_fold_ifm, ofm = shift_fold_ofm;
+    auto weights = engine.allocate_memory({{ofm, ifm, 1, 1}, data_types::i8, format::bfyx});
+    set_values(weights, std::vector<int8_t>(weights->count(), 1));
+
+    const layout ch_layout{{1, ofm, 1, 1}, data_types::f32, format::bfyx};
+    const layout scalar_layout{{1, 1, 1, 1}, data_types::f32, format::bfyx};
+    auto shift = engine.allocate_memory(ch_layout);
+    auto in_lo = engine.allocate_memory(scalar_layout);
+    auto in_hi = engine.allocate_memory(scalar_layout);
+    auto out_lo = engine.allocate_memory(ch_layout);
+    auto out_hi = engine.allocate_memory(ch_layout);
+    set_values(shift, std::vector<float>(ofm, shift_fold_shift));
+    set_values(in_lo, {0.0f});
+    set_values(in_hi, {255.0f});
+    set_values(out_lo, std::vector<float>(ofm, -128.0f));
+    set_values(out_hi, std::vector<float>(ofm, 127.0f));
+
+    topology topology(
+        input_layout("input", layout{{ov::Dimension::dynamic(), ifm, shift_fold_spatial, shift_fold_spatial}, data_types::u8, format::bfyx}),
+        input_layout("binary_add_input", ch_layout),
+        reorder("reorder_in", input_info("input"), format::b_fs_yx_fsv32, data_types::u8),
+        data("weights", weights),
+        convolution("conv", input_info("reorder_in"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+        eltwise("add_bin", {input_info("conv"), input_info("binary_add_input")}, eltwise_mode::sum),
+        data("fq_in_shift", shift),
+        eltwise("add_shift", {input_info("add_bin"), input_info("fq_in_shift")}, eltwise_mode::sum),
+        data("in_lo", in_lo),
+        data("in_hi", in_hi),
+        data("out_lo", out_lo),
+        data("out_hi", out_hi),
+        quantize("q", input_info("add_shift"), input_info("in_lo"), input_info("in_hi"), input_info("out_lo"), input_info("out_hi"), 256, data_types::i8),
+        reorder("output", input_info("q"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    return program::build_program(engine, topology, config);
+}
+
+// Runs a network of build_shift_fold_program() with an input of all 1. All weights are 1, and the quantize maps [0, 255]
+// to [-128, 127], so every output is ifm + shift - 128
+void run_shift_fold(network& network, int64_t batch) {
+    auto& engine = network.get_engine();
+    auto bin_in = engine.allocate_memory({{1, shift_fold_ofm, 1, 1}, data_types::f32, format::bfyx});
+    set_values(bin_in, std::vector<float>(shift_fold_ofm, 0.0f));
+    auto input = engine.allocate_memory({{batch, shift_fold_ifm, shift_fold_spatial, shift_fold_spatial}, data_types::u8, format::bfyx});
+    set_values(input, std::vector<uint8_t>(input->count(), 1));
+    network.set_input_data("binary_add_input", bin_in);
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+
+    const auto conv_inst = network.get_primitive("conv");
+    ASSERT_TRUE(conv_inst->get_impl()->is_onednn());
+    ASSERT_EQ(conv_inst->get_impl_params()->fused_desc.size(), 3u) << "Expected add_bin, add_shift and q to be fused into the convolution";
+
+    const float expected = static_cast<float>(shift_fold_ifm) + shift_fold_shift - 128.0f;
+    auto output = outputs.at("output").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output->count(), static_cast<size_t>(batch * shift_fold_ofm * shift_fold_spatial * shift_fold_spatial));
+    for (size_t j = 0; j < output->count(); ++j)
+        ASSERT_EQ(expected, output_ptr[j]) << "batch " << batch << " index " << j;
+}
+}  // namespace
+
+TEST(convolution_gpu_onednn, eltw_and_bin_shift_applied_once_with_dynamic_shape) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    network network(build_shift_fold_program(engine), 0);
+    // Every batch change builds the oneDNN attributes of the convolution again; the last batch returns to an earlier shape
+    for (int64_t batch : {1, 2, 1})
+        ASSERT_NO_FATAL_FAILURE(run_shift_fold(network, batch));
+}
+
+TEST(convolution_gpu_onednn, eltw_and_bin_shift_applied_once_with_two_networks) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    // The networks of one program share its constants, as the streams of a compiled model do, and each one builds the
+    // oneDNN attributes of the convolution on its first run
+    auto program = build_shift_fold_program(engine);
+    network network0(program, 0);
+    network network1(program, 1);
+    ASSERT_NO_FATAL_FAILURE(run_shift_fold(network0, 1));
+    ASSERT_NO_FATAL_FAILURE(run_shift_fold(network1, 1));
+    ASSERT_NO_FATAL_FAILURE(run_shift_fold(network0, 1));
 }
 
 TEST(convolution_gpu_onednn, has_proper_synchronization) {
@@ -13617,6 +13829,106 @@ TEST_P(conv_3d_test_mmad, convolution_gpu_b_fs_zyx_mmad) {
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
+// With f32 or dynamic (the model's own) inference precision, or the ACCURACY execution mode, an f32 oneDNN convolution must request
+// the deterministic implementations (also after a model cache export/import), as the FullyConnected does; the default config and
+// f16 data keep the default ones.
+// A dynamic convolution's oneDNN impls are static, built per shape by create_onednn_primitive_attributes, which every creation path
+// (build, update_impl, create_static_impls_ahead) uses.
+TEST(convolution_gpu_onednn, deterministic_attribute_when_accuracy_is_prioritized) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN convolution requires a device with immad";
+
+    const int64_t ic = 16, oc = 16, kernel = 3;
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto k = rg.generate_random_1d<float>(oc * ic * kernel * kernel, -1.0f, 1.0f, 1 << 8);
+    auto weights_mem = engine.allocate_memory({{oc, ic, kernel, kernel}, data_types::f32, format::bfyx});
+    set_values(weights_mem, k);
+
+    struct spatial_input {
+        int64_t h, w;
+        std::vector<float> x;
+        memory::ptr mem;
+    };
+    // A static convolution runs the first input, a dynamic one each input in turn
+    std::vector<spatial_input> inputs = {{8, 8, {}, nullptr}, {10, 10, {}, nullptr}};
+    for (auto& in : inputs) {
+        in.x = rg.generate_random_1d<float>(ic * in.h * in.w, -1.0f, 1.0f, 1 << 8);
+        in.mem = engine.allocate_memory({{1, ic, in.h, in.w}, data_types::f32, format::bfyx});
+        set_values(in.mem, in.x);
+    }
+
+    struct test_case {
+        std::string name;
+        ov::AnyMap properties;
+        bool deterministic;
+    };
+    const std::vector<test_case> cases = {
+        {"default", {}, false},
+        {"f32_inference_precision", {ov::hint::inference_precision(ov::element::f32)}, true},
+        {"dynamic_inference_precision", {ov::hint::inference_precision(ov::element::dynamic)}, true},
+        {"accuracy_execution_mode", {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)}, true},
+        {"accuracy_execution_mode_f16_inference_precision",
+         {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::inference_precision(ov::element::f16)},
+         true},
+    };
+    for (const auto& c : cases) {
+        for (const bool is_dynamic : {false, true}) {
+            for (const bool is_caching_test : {false, true}) {
+                SCOPED_TRACE(c.name + (is_dynamic ? " dynamic" : " static") + (is_caching_test ? " cached" : ""));
+                const auto in_shape = is_dynamic ? ov::PartialShape{-1, ic, -1, -1} : inputs[0].mem->get_layout().get_partial_shape();
+                topology topology(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}),
+                                  data("weights", weights_mem),
+                                  convolution("conv", input_info("input"), "weights", no_bias, 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+
+                auto config = get_test_default_config(engine);
+                config.set_property(ov::intel_gpu::optimize_data(true));
+                if (is_dynamic)
+                    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+                // Also applies to the static impls a dynamic convolution gets per shape
+                config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", {format::bfyx, "", impl_types::onednn}}}));
+                config.set_user_property(c.properties);
+
+                auto net = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+                for (size_t s = 0; s < (is_dynamic ? inputs.size() : 1); ++s) {
+                    const auto& in = inputs[s];
+                    SCOPED_TRACE(std::to_string(in.h) + "x" + std::to_string(in.w));
+                    net->set_input_data("input", in.mem);
+                    auto outputs = net->execute();
+                    if (is_dynamic) {
+                        // Take the impl for this shape, also if it was compiled in the background
+                        net->get_program()->get_compilation_context().wait_all();
+                        outputs = net->execute();
+                    }
+
+                    auto* impl = dynamic_cast<cldnn::onednn::typed_primitive_onednn_impl<cldnn::convolution>*>(net->get_primitive("conv")->get_impl());
+                    ASSERT_NE(impl, nullptr) << "conv is not a oneDNN primitive implementation";
+                    ASSERT_FALSE(impl->is_dynamic());
+                    ASSERT_NE(impl->_attrs, nullptr);
+                    EXPECT_EQ(impl->_attrs->get_deterministic(), c.deterministic);
+
+                    const int64_t out_h = in.h - kernel + 1, out_w = in.w - kernel + 1;
+                    cldnn::mem_lock<float> out(outputs.at("conv").get_memory(), get_test_stream());
+                    ASSERT_GE(out.size(), static_cast<size_t>(oc * out_h * out_w));
+                    for (int64_t o = 0; o < oc; ++o) {
+                        for (int64_t y = 0; y < out_h; ++y) {
+                            for (int64_t xx = 0; xx < out_w; ++xx) {
+                                double ref = 0.0;
+                                for (int64_t i = 0; i < ic; ++i)
+                                    for (int64_t ky = 0; ky < kernel; ++ky)
+                                        for (int64_t kx = 0; kx < kernel; ++kx)
+                                            ref +=
+                                                static_cast<double>(in.x[(i * in.h + y + ky) * in.w + xx + kx]) * k[((o * ic + i) * kernel + ky) * kernel + kx];
+                                ASSERT_NEAR(out[(o * out_h + y) * out_w + xx], ref, 1e-3) << "at (" << o << ", " << y << ", " << xx << ")";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(convolution_gpu, onednn_custom_format_3d_weights) {
     auto& engine = get_test_engine();
 
@@ -14204,4 +14516,395 @@ TEST(convolution_onednn_dynamic_azp, impl_reuse_mixed_conv0_channel_conv1_tensor
 // The per-tensor flag is not set (e.g. the zero-point is not a Constant): uniform data must not make the impl per-tensor
 TEST(convolution_onednn_dynamic_azp, impl_reuse_no_flag_conv0_channel_conv1_uniform) {
     test_onednn_conv_dynamic_azp_impl_reuse(true, false, false);
+}
+
+// Winograd 6x3 is reached through the byxf format chosen by the layout optimizer on devices without immad.
+// Topology: pooling -> conv 1x1 -> conv 3x3 (bias, fused swish) -> pooling. The 1x1 neighbor also favors byxf, as in VGG.
+// Symmetric padding must keep winograd. Asymmetric padding must not use it: the kernel derives the output size from
+// padding_begin only. Negative padding must not use it either (the kernel pads are unsigned); as negative pads have no
+// defined result, only the kernel selection is checked for them.
+struct conv_winograd_padding_params {
+    const char* name;
+    ov::CoordinateDiff pad_begin;
+    ov::CoordinateDiff pad_end;
+    bool expect_winograd;
+    bool compare_values = true;
+};
+
+class convolution_gpu_winograd_padding : public ::testing::TestWithParam<conv_winograd_padding_params> {};
+
+TEST_P(convolution_gpu_winograd_padding, kernel_selection_and_accuracy) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16)
+        GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
+    // The winograd kernels require sub-group functions.
+    if (!engine.get_device_info().supports_intel_subgroups)
+        GTEST_SKIP() << "cl_intel_subgroups is not supported";
+    if (engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "Convolutions use oneDNN on devices with immad";
+
+    const auto& p = GetParam();
+    const int64_t features = 64;
+    const ov::Shape input_shape = {1, features, 32, 32};
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto input_mem = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    auto weights_1x1_mem = engine.allocate_memory({ov::Shape{features, features, 1, 1}, data_types::f16, format::bfyx});
+    auto weights_3x3_mem = engine.allocate_memory({ov::Shape{features, features, 3, 3}, data_types::f16, format::bfyx});
+    auto bias_mem = engine.allocate_memory({ov::Shape{1, features, 1, 1}, data_types::f16, format::bfyx});
+    set_values(input_mem, rg.generate_random_1d<ov::float16>(ov::shape_size(input_shape), -1, 1));
+    set_values(weights_1x1_mem, rg.generate_random_1d<ov::float16>(features * features, -0.25, 0.25, 64));
+    set_values(weights_3x3_mem, rg.generate_random_1d<ov::float16>(features * features * 9, -0.125, 0.125, 128));
+    set_values(bias_mem, rg.generate_random_1d<ov::float16>(features, -1, 1));
+
+    topology topology(
+        input_layout("input", input_mem->get_layout()),
+        data("weights_1x1", weights_1x1_mem),
+        data("weights_3x3", weights_3x3_mem),
+        data("bias", bias_mem),
+        pooling("pool_in", input_info("input"), pooling_mode::max, {1, 1}, {1, 1}),
+        convolution("conv_1x1", input_info("pool_in"), "weights_1x1", no_bias, 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+        convolution("conv_3x3", input_info("conv_1x1"), "weights_3x3", "bias", 1, {1, 1}, {1, 1}, p.pad_begin, p.pad_end, false),
+        activation("swish", input_info("conv_3x3"), activation_func::swish, {1.0f, 0.0f}),
+        pooling("pool_out", input_info("swish"), pooling_mode::max, {1, 1}, {1, 1}),
+        reorder("output", input_info("pool_out"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topology, config);
+    // Checked on the built network: the OV_GPU_DISABLE_WINOGRAD_CONVOLUTION env option is applied when the config is finalized.
+    if (net.get_config().get_disable_winograd_convolution())
+        GTEST_SKIP() << "Winograd convolution is disabled";
+
+    // The kernels are selected when the network is built: check the selection before anything is executed.
+    const auto primitives_info = net.get_primitives_info();
+    const auto conv_info = std::find_if(primitives_info.begin(), primitives_info.end(), [](const primitive_info& info) {
+        return info.original_id == "conv_3x3";
+    });
+    ASSERT_NE(conv_info, primitives_info.end());
+    const bool is_winograd = conv_info->kernel_id.find("convolution_gpu_winograd_6x3_s1_fused") != std::string::npos;
+    ASSERT_EQ(is_winograd, p.expect_winograd) << "conv_3x3 kernel: " << conv_info->kernel_id;
+    if (!p.compare_values)
+        return;
+
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+
+    // Reference: no layout optimization and no fusion, so neither winograd nor the fused activation is used.
+    ExecutionConfig config_ref = get_test_default_config(engine);
+    config_ref.set_property(ov::intel_gpu::optimize_data(false));
+    network net_ref(engine, topology, config_ref);
+    net_ref.set_input_data("input", input_mem);
+    auto outputs_ref = net_ref.execute();
+
+    // Winograd 6x3 in f16 deviates from the direct convolution by up to about 0.15 here (|output| <= 6), with or
+    // without padding. A wrong fused activation or wrong padding handling deviates by much more.
+    auto values = get_output_values_to_float(net, outputs.at("output"));
+    auto values_ref = get_output_values_to_float(net_ref, outputs_ref.at("output"));
+    ASSERT_EQ(values.size(), values_ref.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_NEAR(values[i], values_ref[i], 0.25f) << "i = " << i << ", conv_3x3 kernel: " << conv_info->kernel_id;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         convolution_gpu_winograd_padding,
+                         ::testing::Values(conv_winograd_padding_params{"pad_1_1", {1, 1}, {1, 1}, true},
+                                           conv_winograd_padding_params{"pad_2_2", {2, 2}, {2, 2}, true},
+                                           conv_winograd_padding_params{"pad_0_1", {0, 0}, {1, 1}, false},
+                                           conv_winograd_padding_params{"pad_1_0", {1, 1}, {0, 0}, false},
+                                           conv_winograd_padding_params{"pad_neg_1", {-1, -1}, {-1, -1}, false, false}),
+                         [](const testing::TestParamInfo<conv_winograd_padding_params>& info) {
+                             return std::string(info.param.name);
+                         });
+
+// The fused winograd kernels read the input as a dense byxf buffer from its start and take physical padding for the
+// zero padding of the convolution, and they derive the output size from padding_begin only. So they must be selected
+// only for an input without physical padding and with symmetric convolution padding. In a graph, physical padding
+// reaches a byxf convolution input through an in-place crop and holds data, so the test takes it from an in-place crop
+// of a larger input. The conv format is forced to byxf without naming a kernel, so that the kernel selector chooses.
+// The kernels take the output row count and pitch from the wrong byxf dims: no winograd for X/Y output padding either.
+// The stateless case compiles the kernels with enable_large_allocations, i.e. with 64-bit (stateless) buffer addressing
+// as on Xe-HPC and later GPUs: there the input offset of the top padding row (y < 0) must not wrap around 2^32.
+struct conv_winograd_input_padding_params {
+    const char* name;
+    data_types data_type;
+    std::vector<ov::Dimension::value_type> input_pad_lower;  // padding of the conv input left by the crop, bfyx order
+    std::vector<ov::Dimension::value_type> input_pad_upper;
+    ov::CoordinateDiff pad_begin;
+    ov::CoordinateDiff pad_end;
+    const char* expected_kernel;                                   // nullptr: no winograd kernel may be selected
+    std::vector<ov::Dimension::value_type> output_pad_lower = {};  // output padding of the conv, bfyx order
+    std::vector<ov::Dimension::value_type> output_pad_upper = {};
+    bool stateless = false;  // compile the kernels with ov::intel_gpu::hint::enable_large_allocations(true)
+};
+
+class convolution_gpu_winograd_input_padding : public ::testing::TestWithParam<conv_winograd_input_padding_params> {};
+
+template <typename T>
+void test_convolution_winograd_input_padding(const conv_winograd_input_padding_params& p) {
+    // The stateless cases need an engine of their own: building a network writes enable_large_allocations into its
+    // engine, and get_test_default_config() would then pass it on to all later tests on the shared test engine. It is
+    // created on the shared engine's device, so it shares its OpenCL context and set_values() can fill its buffers
+    // through the shared test stream.
+    auto& shared_engine = get_test_engine();
+    const auto stateless_engine =
+        p.stateless ? cldnn::engine::create(shared_engine.type(), shared_engine.runtime_type(), shared_engine.get_device()) : nullptr;
+    auto& engine = p.stateless ? *stateless_engine : shared_engine;
+    if (!engine.get_device_info().supports_fp16)
+        GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
+    // The winograd kernels require sub-group functions.
+    if (!engine.get_device_info().supports_intel_subgroups)
+        GTEST_SKIP() << "cl_intel_subgroups is not supported";
+    if (engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "Convolutions use oneDNN on devices with immad";
+
+    const size_t features = 64;
+    const size_t size = 32;
+    const ov::Shape conv_input_shape = {1, features, size, size};
+    const padding conv_input_padding(p.input_pad_lower, p.input_pad_upper);
+    const padding conv_output_padding(p.output_pad_lower, p.output_pad_upper);
+    const auto& pad_lower = conv_input_padding._lower_size;
+    const auto& pad_upper = conv_input_padding._upper_size;
+    // The crop takes the conv input from the middle of a larger input, so that the padding holds data.
+    ov::Shape input_shape = conv_input_shape;
+    for (size_t i = 0; i < input_shape.size(); ++i) {
+        input_shape[i] += static_cast<size_t>(pad_lower[i] + pad_upper[i]);
+    }
+    const ov::Shape weights_shape = {features, features, 3, 3};
+    const ov::Shape output_shape = {1,
+                                    features,
+                                    static_cast<size_t>(static_cast<int64_t>(size) - 2 + p.pad_begin[0] + p.pad_end[0]),
+                                    static_cast<size_t>(static_cast<int64_t>(size) - 2 + p.pad_begin[1] + p.pad_end[1])};
+
+    // Values exactly representable in f16, in bfyx order.
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto input_vals = rg.generate_random_1d<float>(ov::shape_size(input_shape), -1, 1);
+    const auto weights_vals = rg.generate_random_1d<float>(ov::shape_size(weights_shape), -0.125, 0.125, 128);
+
+    const auto input_index = [&input_shape](size_t b, size_t f, size_t y, size_t x) {
+        return ((b * input_shape[1] + f) * input_shape[2] + y) * input_shape[3] + x;
+    };
+    const layout in_layout(input_shape, p.data_type, format::byxf);
+    std::vector<T> input_buffer(in_layout.count());
+    for (size_t b = 0; b < input_shape[0]; ++b) {
+        for (size_t f = 0; f < input_shape[1]; ++f) {
+            for (size_t y = 0; y < input_shape[2]; ++y) {
+                for (size_t x = 0; x < input_shape[3]; ++x) {
+                    const auto offset = in_layout.get_linear_offset(tensor(batch(b), feature(f), spatial(x, y, 0, 0)));
+                    input_buffer[offset] = static_cast<T>(input_vals[input_index(b, f, y, x)]);
+                }
+            }
+        }
+    }
+    // The part of the input that the crop takes.
+    const auto b0 = static_cast<size_t>(pad_lower[0]);
+    const auto f0 = static_cast<size_t>(pad_lower[1]);
+    const auto y0 = static_cast<size_t>(pad_lower[2]);
+    const auto x0 = static_cast<size_t>(pad_lower[3]);
+    std::vector<float> conv_input_vals;
+    conv_input_vals.reserve(ov::shape_size(conv_input_shape));
+    for (size_t f = 0; f < features; ++f) {
+        for (size_t y = 0; y < size; ++y) {
+            for (size_t x = 0; x < size; ++x) {
+                conv_input_vals.push_back(input_vals[input_index(b0, f0 + f, y0 + y, x0 + x)]);
+            }
+        }
+    }
+    auto input_mem = engine.allocate_memory(in_layout);
+    set_values(input_mem, input_buffer);
+    auto weights_mem = engine.allocate_memory({weights_shape, p.data_type, format::bfyx});
+    set_values(weights_mem, std::vector<T>(weights_vals.begin(), weights_vals.end()));
+
+    const bool has_input_padding = static_cast<bool>(conv_input_padding);
+    topology topology(input_layout("input", in_layout), data("weights", weights_mem));
+    if (has_input_padding) {
+        // Offsets = lower padding, size = conv input: the in-place crop leaves the rest of the input as padding.
+        const tensor crop_size(batch(1), feature(features), spatial(size, size));
+        const tensor crop_offsets(batch(b0), feature(f0), spatial(x0, y0));
+        topology.add(crop("crop", input_info("input"), crop_size, crop_offsets));
+    }
+    auto conv = convolution("conv", input_info(has_input_padding ? "crop" : "input"), "weights", no_bias, 1, {1, 1}, {1, 1}, p.pad_begin, p.pad_end, false);
+    conv.output_paddings = {conv_output_padding};
+    topology.add(conv, reorder("output", input_info("conv"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    const ov::intel_gpu::ImplementationDesc conv_impl{format::byxf, "", impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    if (p.stateless) {
+        config.set_property(ov::intel_gpu::hint::enable_large_allocations(true));
+    }
+    network net(engine, topology, config);
+    // Checked on the built network: the OV_GPU_DISABLE_WINOGRAD_CONVOLUTION env option is applied when the config is finalized.
+    if (net.get_config().get_disable_winograd_convolution())
+        GTEST_SKIP() << "Winograd convolution is disabled";
+    if (p.stateless) {
+        ASSERT_TRUE(net.get_config().get_enable_large_allocations());
+    }
+
+    // The conv must read the crop's buffer itself, not a reorder of it.
+    if (has_input_padding) {
+        ASSERT_TRUE(net.get_primitive("crop")->can_be_optimized());
+    }
+    const auto conv_input_layout = net.get_primitive("conv")->get_input_layout(0);
+    ASSERT_EQ(conv_input_layout.format, format::byxf) << conv_input_layout.to_short_string();
+    ASSERT_EQ(conv_input_layout.data_padding, conv_input_padding) << conv_input_layout.to_short_string();
+    const auto conv_output_layout = net.get_primitive("conv")->get_output_layout();
+    ASSERT_EQ(conv_output_layout.format, format::byxf) << conv_output_layout.to_short_string();
+    ASSERT_EQ(conv_output_layout.data_padding, conv_output_padding) << conv_output_layout.to_short_string();
+
+    const auto primitives_info = net.get_primitives_info();
+    const auto conv_info = std::find_if(primitives_info.begin(), primitives_info.end(), [](const primitive_info& info) {
+        return info.original_id == "conv";
+    });
+    ASSERT_NE(conv_info, primitives_info.end());
+    if (p.expected_kernel != nullptr) {
+        ASSERT_NE(conv_info->kernel_id.find(p.expected_kernel), std::string::npos) << "conv kernel: " << conv_info->kernel_id;
+    } else {
+        ASSERT_EQ(conv_info->kernel_id.find("winograd"), std::string::npos) << "conv kernel: " << conv_info->kernel_id;
+    }
+
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+    auto output_mem = outputs.at("output").get_memory();
+    ASSERT_EQ(output_mem->get_layout().get_shape(), output_shape);
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, net.get_stream());
+
+    std::vector<float> output_ref(ov::shape_size(output_shape));
+    ov::reference::convolution(conv_input_vals.data(),
+                               weights_vals.data(),
+                               output_ref.data(),
+                               conv_input_shape,
+                               weights_shape,
+                               output_shape,
+                               {1, 1},
+                               {1, 1},
+                               p.pad_begin,
+                               p.pad_end);
+
+    // Winograd 6x3 in f16 deviates from the direct convolution by up to about 0.15 here. Reading the padding data as
+    // zeros or wrong pitches deviates by much more.
+    const float tolerance = p.data_type == data_types::f16 ? 0.25f : 1e-3f;
+    ASSERT_EQ(output_ptr.size(), output_ref.size());
+    for (size_t i = 0; i < output_ref.size(); ++i) {
+        ASSERT_NEAR(output_ptr[i], output_ref[i], tolerance) << "i = " << i << ", conv kernel: " << conv_info->kernel_id;
+    }
+}
+
+TEST_P(convolution_gpu_winograd_input_padding, kernel_selection_and_accuracy) {
+    if (GetParam().data_type == data_types::f16) {
+        test_convolution_winograd_input_padding<ov::float16>(GetParam());
+    } else {
+        test_convolution_winograd_input_padding<float>(GetParam());
+    }
+}
+
+// f16 reaches winograd 6x3, f32 reaches winograd 2x3 (the only winograd kernel with f32).
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    convolution_gpu_winograd_input_padding,
+    ::testing::Values(
+        // X/Y padding with data, also when it is exactly the convolution padding.
+        conv_winograd_input_padding_params{"f16_crop_pad_1_conv_pad_1", data_types::f16, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1}, {1, 1}, nullptr},
+        conv_winograd_input_padding_params{"f16_crop_pad_2_conv_pad_1", data_types::f16, {0, 0, 2, 2}, {0, 0, 2, 2}, {1, 1}, {1, 1}, nullptr},
+        conv_winograd_input_padding_params{"f32_crop_pad_1_conv_pad_1", data_types::f32, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1}, {1, 1}, nullptr},
+        // Feature and batch padding: dense feature and batch pitches.
+        conv_winograd_input_padding_params{"f16_crop_pad_f_conv_pad_1", data_types::f16, {0, 16, 0, 0}, {0, 16, 0, 0}, {1, 1}, {1, 1}, nullptr},
+        conv_winograd_input_padding_params{"f16_crop_pad_b_conv_pad_1", data_types::f16, {1, 0, 0, 0}, {1, 0, 0, 0}, {1, 1}, {1, 1}, nullptr},
+        // Y and X output padding: the winograd kernels would not write the last rows (Y) or misplace all rows (X).
+        conv_winograd_input_padding_params{"f16_out_pad_y_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 1, 0}, {0, 0, 1, 0}},
+        conv_winograd_input_padding_params{"f16_out_pad_x_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 0, 1}, {0, 0, 0, 1}},
+        conv_winograd_input_padding_params{"f32_out_pad_y_conv_pad_1", data_types::f32, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 1, 0}, {0, 0, 1, 0}},
+        conv_winograd_input_padding_params{"f32_out_pad_x_conv_pad_1", data_types::f32, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 0, 1}, {0, 0, 0, 1}},
+        // Asymmetric convolution padding: the output size is derived from padding_begin only.
+        conv_winograd_input_padding_params{"f16_no_pad_conv_pad_0_1", data_types::f16, {}, {}, {0, 0}, {1, 1}, nullptr},
+        conv_winograd_input_padding_params{"f16_no_pad_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, "convolution_gpu_winograd_6x3_s1_fused"},
+        // Stateless addressing: the top padding row must not make the kernel read 2^32 elements past the input.
+        conv_winograd_input_padding_params{"f16_no_pad_conv_pad_1_stateless", data_types::f16, {}, {}, {1, 1}, {1, 1},
+                                           "convolution_gpu_winograd_6x3_s1_fused", {}, {}, true}),
+    [](const testing::TestParamInfo<conv_winograd_input_padding_params>& info) {
+        return std::string(info.param.name);
+    });
+
+// The fused winograd kernels index the output, the weights (8x3 or 4x3 winograd values per input and output feature) and
+// the input relative to the first row of a tile (up to padding_begin.y rows above the input) with 32-bit unsigned offsets,
+// so Validate() must reject larger inputs, weights and outputs. Such f16 tensors take 8 GiB or more: the test calls
+// Validate() on kernel selector params, which allocate nothing.
+namespace {
+template <typename Kernel>
+class winograd_kernel_for_test : public Kernel {
+public:
+    using Kernel::Validate;
+};
+
+struct winograd_offset_range_case {
+    const char* name;
+    size_t in_f, out_f, x, y;  // input X and Y; the output is (x - 2 + 2 * pad) x (y - 2 + 2 * pad)
+    uint32_t pad;              // symmetric
+    bool accepted;
+};
+
+// byxf f16 input and output, batch 1, 3x3 weights, stride 1: all other conditions of Validate() hold.
+kernel_selector::convolution_params make_winograd_params(const winograd_offset_range_case& c) {
+    namespace ks = kernel_selector;
+    const size_t out_x = c.x - 2 + 2 * c.pad;
+    const size_t out_y = c.y - 2 + 2 * c.pad;
+    ks::convolution_params params;
+    params.layerID = c.name;
+    // Dims are listed innermost first: byxf is {f, x, y, b}, oiyx is {x, y, i, o}.
+    params.inputs = {ks::DataTensor(std::vector<size_t>{c.in_f, c.x, c.y, 1}, ks::Datatype::F16, ks::DataLayout::byxf)};
+    params.outputs = {ks::DataTensor(std::vector<size_t>{c.out_f, out_x, out_y, 1}, ks::Datatype::F16, ks::DataLayout::byxf)};
+    params.weights = ks::WeightsTensor(std::vector<size_t>{3, 3, c.in_f, c.out_f}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    params.filterSize = {3, 3};
+    params.stride = {1, 1};
+    params.dilation = {1, 1};
+    params.padding_begin = {c.pad, c.pad};
+    params.padding_end = {c.pad, c.pad};
+    return params;
+}
+
+// weights_cases: the weights bound depends on the kernel.
+template <typename Kernel>
+void test_winograd_offset_range(std::initializer_list<winograd_offset_range_case> weights_cases) {
+    // 2^32 elements are rejected. Input elements: (y + pad) * x * in_f.
+    std::vector<winograd_offset_range_case> cases = {
+        {"small", 64, 64, 32, 32, 1, true},
+        // Input of 8192 * 8192 * 64 = 2^32 elements (the output, 8190 * 8190 * 32, fits); 8191 rows fit.
+        {"input_2^32", 64, 32, 8192, 8192, 0, false},
+        {"input_below_2^32", 64, 32, 8192, 8191, 0, true},
+        // 1023 rows of 65536 * 64 (2^32 - 2^22 elements) fit, but not with the top padding row: (1023 + 1) * 2^22 = 2^32.
+        {"input_rows_below_2^32", 64, 64, 65536, 1023, 0, true},
+        {"input_rows_with_top_pad_2^32", 64, 64, 65536, 1023, 1, false},
+        // Output of 1024 * 65536 * 64 = 2^32 elements (the input, (1024 + 1) * 65536 * 32, fits); 1023 rows fit.
+        {"output_2^32", 32, 64, 65536, 1024, 1, false},
+        {"output_below_2^32", 32, 64, 65536, 1023, 1, true},
+    };
+    cases.insert(cases.end(), weights_cases);
+    winograd_kernel_for_test<Kernel> kernel;
+    for (const auto& c : cases) {
+        const auto params = make_winograd_params(c);
+        const auto& input = params.inputs[0];
+        ASSERT_EQ(std::make_tuple(input.Feature().v, input.X().v, input.Y().v), std::make_tuple(c.in_f, c.x, c.y)) << c.name;
+        EXPECT_EQ(kernel.Validate(params), c.accepted) << c.name;
+    }
+}
+}  // namespace
+
+TEST(convolution_gpu_winograd_offset_range, fused_6x3_validate) {
+    // 8 * 3 weights per input and output feature: 13376 * 13376 * 24 = 4,294,017,024 fit, 13408 * 13376 * 24 = 4,304,289,792
+    // (above 2^32) do not.
+    test_winograd_offset_range<kernel_selector::ConvolutionKernel_Winograd_6x3_s1_fused>({
+        {"weights_below_2^32", 13376, 13376, 32, 32, 1, true},
+        {"weights_above_2^32", 13408, 13376, 32, 32, 1, false},
+    });
+}
+
+TEST(convolution_gpu_winograd_offset_range, fused_2x3_validate) {
+    // 4 * 3 weights per input and output feature: 18912 * 18912 * 12 = 4,291,964,928 fit, 18944 * 18912 * 12 = 4,299,227,136
+    // (above 2^32) do not.
+    test_winograd_offset_range<kernel_selector::ConvolutionKernel_Winograd_2x3_s1_fused>({
+        {"weights_below_2^32", 18912, 18912, 32, 32, 1, true},
+        {"weights_above_2^32", 18944, 18912, 32, 32, 1, false},
+    });
 }

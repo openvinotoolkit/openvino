@@ -26,6 +26,7 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/string_aligned_buffer.hpp"
 #include "openvino/util/common_util.hpp"
+#include "openvino/util/stack_util.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "transformations/rt_info/attributes.hpp"
 
@@ -797,7 +798,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
                 ov::op::util::VariableInfo{ov::PartialShape::dynamic(), ov::element::dynamic, variable_id});
         }
         a->set(m_variables[variable_id]);
-    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
         std::string value;
         pugi::xml_node dn = m_node.child("data");
         auto type = pugixml::get_str_attr(m_node, "type");
@@ -880,7 +881,8 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<std:
     adapter.set(model);
 }
 
-void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>& adapter) {
+void XmlDeserializer::set_constant_num_buffer(
+    ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>& adapter) {
     OPENVINO_ASSERT(m_weights_provider, "Empty weights data in bin file or bin file cannot be found!");
     std::vector<int64_t> shape;
     std::string el_type_str;
@@ -921,6 +923,10 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
 }
 
 std::shared_ptr<ov::Model> XmlDeserializer::parse_function(const pugi::xml_node& root) {
+    // Nested subgraph bodies are parsed recursively, before any of them is validated.
+    OPENVINO_ASSERT(ov::util::has_stack_headroom(),
+                    "Stack is too small for the nested subgraphs or the nesting level is too big.");
+
     // OV_ITT_SCOPE_CHAIN(FIRST_INFERENCE, taskChain, itt::domains::V10Reader_RT, "V10Parser", "Parse");
 
     struct FunctionNodes {

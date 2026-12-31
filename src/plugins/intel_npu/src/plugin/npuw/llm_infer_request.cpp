@@ -994,6 +994,11 @@ void ov::npuw::LLMInferRequest::zero_prefill_staging() {
         per_layer_port != m_prefill_in_ports.end()) {
         uu::fill_tensor_bytes(m_prefill_request->get_tensor(per_layer_port->second), 0u);
     }
+
+    if (auto ngram_port = m_prefill_in_ports.find(layer_names::ngram_embeddings);
+        ngram_port != m_prefill_in_ports.end()) {
+        uu::fill_tensor_bytes(m_prefill_request->get_tensor(ngram_port->second), 0u);
+    }
 }
 
 void ov::npuw::LLMInferRequest::bind_generate_variant(int64_t prompt_length) {
@@ -1367,6 +1372,7 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
                                                       ov::SoPtr<ov::ITensor> position_ids,
                                                       ov::SoPtr<ov::ITensor> token_type_ids,
                                                       ov::SoPtr<ov::ITensor> per_layer_inputs,
+                                                      ov::SoPtr<ov::ITensor> ngram_embeddings,
                                                       ov::SoPtr<ov::ITensor> visual_pos_masks,
                                                       ov::SoPtr<ov::ITensor> deepstack_visual_embeds) {
     LOG_DEBUG("Calling chunked inference for prefill model.");
@@ -1378,7 +1384,6 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
     // For VLM, model accepts 3d inputs_embeds[BATCH, SEQ_LEN, EMB_SIZE]
     bool is_input_embeds = input_ids->get_shape().size() == 2 ? false : true;
 
-    const auto input_ids_elem_size = input_ids->get_element_type().size();
     auto input_ids_in_tensor = m_prefill_request->get_tensor(m_prefill_in_ports.at(m_input_ids_name));
     const uint64_t chunk_prompt_len = m_npuw_llm_compiled_model->m_prefill_chunk_size;
 
@@ -1436,7 +1441,8 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
         }
     }
     while (remaining_prompts > 0) {
-        // NB: input_ids can be either fp32(VLM) or i64(LLM)
+        // The caller provides f32 embeddings (VLM) or i64 IDs (LLM).
+        // Internal prefill embeddings use f16 when prefill F16IC is on.
         // The last chunk may not be completely filled if the actual length of the prompts is not evenly divisible by
         // the chunk size
         auto current_prompts_len = std::min(remaining_prompts, chunk_prompt_len);
@@ -1467,18 +1473,19 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
             // Caller tensors hold only the delta during a continued prefill, so they are
             // indexed relative to the absolute base the continuation started at. The
             // base is zero for an ordinary prefill, keeping this the absolute position.
-            auto current_prefill_bytes = current_prompts_len * input_ids_elem_size;
-            auto prefilled_bytes = (kvcache_desc.num_stored_tokens - m_continued_prefill_base) * input_ids_elem_size;
+            auto current_prefill_elements = current_prompts_len;
+            size_t prefilled_elements = kvcache_desc.num_stored_tokens - m_continued_prefill_base;
             if (is_input_embeds) {
-                current_prefill_bytes *= input_ids->get_shape().back();
-                prefilled_bytes *= input_ids->get_shape().back();
+                current_prefill_elements *= input_ids->get_shape().back();
+                prefilled_elements *= input_ids->get_shape().back();
             }
 
             ov::npuw::util::fill_tensor_bytes(input_ids_in_tensor, 0u);
-            std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()) + prefilled_bytes,
-                        current_prefill_bytes,
-                        reinterpret_cast<uint8_t*>(input_ids_in_tensor->data()) + input_ids_in_tensor->get_byte_size() -
-                            current_prefill_bytes);
+            ov::npuw::util::copy_tensor_elements(input_ids,
+                                                 input_ids_in_tensor,
+                                                 prefilled_elements,
+                                                 input_ids_in_tensor->get_size() - current_prefill_elements,
+                                                 current_prefill_elements);
 
             if (m_position_ids_present) {
                 // NB: Regular LLM uses 2D position_ids [BATCH, SEQ_LEN], Qwen2.5 VL/Omni, Qwen3.5 VL use 3D
@@ -1544,6 +1551,40 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
                 ov::npuw::util::copy_per_layer_inputs_chunk_to_right(
                     per_layer_inputs,
                     dst,
+                    kvcache_desc.num_stored_tokens - m_continued_prefill_base,
+                    static_cast<uint32_t>(current_prompts_len));
+            }
+
+            // Qwen4: stage the current chunk of ngram_embeddings right-aligned on the token axis, the
+            // same as input_ids above. This is ordinary chunked prefill: num_stored_tokens counts
+            // the previous chunks of the same prompt, and a continuation never reaches this point
+            // because linear-state ports disable continuous prefill (see
+            // LLMCompiledModel::can_continue_prefill), so the continuation base is always zero
+            // here. The n-gram token count must match the prompt, so that the chunk offsets select
+            // the embeddings of the same tokens as input_ids.
+            if (ngram_embeddings) {
+                OPENVINO_ASSERT(
+                    ngram_embeddings->get_shape().size() == 4u && ngram_embeddings->get_shape()[1] == input_prompt_len,
+                    "ngram_embeddings must be a rank-4 tensor whose token axis matches the prompt: "
+                    "expected ",
+                    input_prompt_len,
+                    " tokens, got shape ",
+                    ngram_embeddings->get_shape());
+                auto ngram_in_tensor =
+                    m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::ngram_embeddings));
+                const auto& ngram_src_shape = ngram_embeddings->get_shape();
+                const auto& ngram_dst_shape = ngram_in_tensor->get_shape();
+                OPENVINO_ASSERT(ngram_dst_shape.size() == 4u && ngram_src_shape[0] == ngram_dst_shape[0] &&
+                                    ngram_src_shape[2] == ngram_dst_shape[2] &&
+                                    ngram_src_shape[3] == ngram_dst_shape[3],
+                                "ngram_embeddings batch and per-token dimensions must match the prefill port: got ",
+                                ngram_src_shape,
+                                ", prefill port shape ",
+                                ngram_dst_shape);
+                ov::npuw::util::fill_tensor_bytes(ngram_in_tensor, 0u);
+                ov::npuw::util::copy_per_layer_inputs_chunk_to_right(
+                    ngram_embeddings,
+                    ngram_in_tensor,
                     kvcache_desc.num_stored_tokens - m_continued_prefill_base,
                     static_cast<uint32_t>(current_prompts_len));
             }
@@ -1629,18 +1670,17 @@ void ov::npuw::LLMInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor> input
                                                     ov::SoPtr<ov::ITensor> position_ids,
                                                     ov::SoPtr<ov::ITensor> token_type_ids,
                                                     ov::SoPtr<ov::ITensor> per_layer_inputs,
+                                                    ov::SoPtr<ov::ITensor> ngram_embeddings,
                                                     ov::SoPtr<ov::ITensor> visual_pos_masks,
                                                     ov::SoPtr<ov::ITensor> deepstack_visual_embeds) {
     LOG_DEBUG("Calling inference for prefill model in a single launch.");
     LOG_BLOCK();
 
     m_llm_profile["1/prefill:3a.prepare"].record([&]() {
-        // NB: padded_input can be either fp32(VLM) or i64(LLM)
+        // The caller provides f32 embeddings (VLM) or i64 IDs (LLM).
+        // Internal prefill embeddings use f16 when prefill F16IC is on.
         auto padded_input = m_prefill_request->get_tensor(m_prefill_in_ports.at(m_input_ids_name));
-        std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()),
-                    input_ids->get_byte_size(),
-                    reinterpret_cast<uint8_t*>(padded_input->data()) + padded_input->get_byte_size() -
-                        input_ids->get_byte_size());
+        ov::npuw::util::copy_to_right(input_ids, padded_input);
 
         auto padded_attention_mask = m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::attention_mask));
         if (m_npuw_llm_compiled_model->m_attention_mask_is_4d_float) {
@@ -1684,6 +1724,13 @@ void ov::npuw::LLMInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor> input
         if (per_layer_inputs) {
             auto dst = m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::per_layer_inputs));
             ov::npuw::util::copy_to_right(per_layer_inputs, dst);
+        }
+
+        if (ngram_embeddings) {
+            auto padded_ngram_embeddings =
+                m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::ngram_embeddings));
+            ov::npuw::util::fill_tensor_bytes(padded_ngram_embeddings, 0u);
+            ov::npuw::util::copy_to_right(ngram_embeddings, padded_ngram_embeddings);
         }
 
         m_swa_cache->fill_attention_masks(
@@ -1735,6 +1782,7 @@ void ov::npuw::LLMInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_ids,
                                               ov::SoPtr<ov::ITensor> position_ids,
                                               ov::SoPtr<ov::ITensor> token_type_ids,
                                               ov::SoPtr<ov::ITensor> per_layer_inputs,
+                                              ov::SoPtr<ov::ITensor> ngram_embeddings,
                                               ov::SoPtr<ov::ITensor> visual_pos_masks,
                                               ov::SoPtr<ov::ITensor> deepstack_visual_embeds) {
     LOG_DEBUG("Calling inference for prefill model...");
@@ -1777,6 +1825,7 @@ void ov::npuw::LLMInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_ids,
                                   position_ids,
                                   token_type_ids,
                                   per_layer_inputs,
+                                  ngram_embeddings,
                                   visual_pos_masks,
                                   deepstack_visual_embeds);
         } else {
@@ -1785,6 +1834,7 @@ void ov::npuw::LLMInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_ids,
                                 position_ids,
                                 token_type_ids,
                                 per_layer_inputs,
+                                ngram_embeddings,
                                 visual_pos_masks,
                                 deepstack_visual_embeds);
         }
@@ -1907,7 +1957,8 @@ void ov::npuw::LLMInferRequest::prepare_for_continued_prefill(uint32_t keep,
 void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                                                ov::SoPtr<ov::ITensor> attention_mask,
                                                ov::SoPtr<ov::ITensor> position_ids,
-                                               ov::SoPtr<ov::ITensor> per_layer_inputs) {
+                                               ov::SoPtr<ov::ITensor> per_layer_inputs,
+                                               ov::SoPtr<ov::ITensor> ngram_embeddings) {
     LOG_DEBUG("Calling inference for generate model...");
     LOG_BLOCK();
     auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
@@ -2030,6 +2081,13 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
             ov::npuw::util::copy_to_right(per_layer_inputs, dst);
         }
 
+        if (ngram_embeddings) {
+            auto kv_ngram_embeddings =
+                m_kvcache_request->get_tensor(m_kvcache_in_ports.at(layer_names::ngram_embeddings));
+            ov::npuw::util::fill_tensor_bytes(kv_ngram_embeddings, 0u);
+            ov::npuw::util::copy_to_right(ngram_embeddings, kv_ngram_embeddings);
+        }
+
         m_swa_cache->fill_attention_masks(m_kvcache_request,
                                           m_kvcache_in_ports,
                                           input_tokens_len,
@@ -2139,6 +2197,13 @@ void ov::npuw::LLMInferRequest::infer() {
         per_layer_inputs = get_tensor(per_layer_port.value());
     }
 
+    // Qwen4: extract ngram_embeddings if present
+    auto ngram_embeddings = ov::npuw::util::TensorPtr();
+    if (auto ngram_port = ov::npuw::util::find_port_by_name(inputs, layer_names::ngram_embeddings);
+        ngram_port.has_value()) {
+        ngram_embeddings = get_tensor(ngram_port.value());
+    }
+
     // NB: For VLM, the "inputs_embeds" contains float values (embeddings)
     OPENVINO_ASSERT(ov::element::f32 == input_ids->get_element_type() ||
                     ov::element::i64 == input_ids->get_element_type());
@@ -2231,6 +2296,7 @@ void ov::npuw::LLMInferRequest::infer() {
                       position_ids,
                       token_type_ids,
                       per_layer_inputs,
+                      ngram_embeddings,
                       visual_pos_masks,
                       deepstack_visual_embeds);
         if (m_continuation.enabled()) {
@@ -2248,7 +2314,7 @@ void ov::npuw::LLMInferRequest::infer() {
         if (position_ids->get_shape().size() < 3) {
             trim_kvcache_for_speculative_decoding(position_ids);
         }
-        infer_generate(input_ids, attention_mask, position_ids, per_layer_inputs);
+        infer_generate(input_ids, attention_mask, position_ids, per_layer_inputs, ngram_embeddings);
         if (m_continuation.enabled()) {
             // Generate-produced KV never advances the prefill watermark.
             m_continuation.publish_generate(m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens);

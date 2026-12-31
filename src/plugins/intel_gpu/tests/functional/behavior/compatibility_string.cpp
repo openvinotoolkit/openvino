@@ -79,6 +79,32 @@ TEST_F(CompatibilityStringGPU, GenerateAndCheckSupported) {
     ASSERT_EQ(result, ov::CompatibilityCheck::SUPPORTED);
 }
 
+// Each blob layout change that the descriptor content does not capture moves the outer
+// compatibility schema, so descriptors of a previous layout are reported as UNSUPPORTED:
+//   - meta=1.0 -> 1.1: custom primitives persist their shape-inference operation.
+//   - meta=1.1 -> 1.2: oneDNN primitives persist the deterministic attribute.
+TEST_F(CompatibilityStringGPU, CustomCacheSchemaRejectsLegacyRequirements) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU);
+    const auto requirements = compiled.get_property(ov::runtime_requirements);
+    const std::string current_schema = "meta=1.2;";
+    EXPECT_EQ(requirements.find(current_schema), 0u);
+    EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
+                               ov::compatibility_check,
+                               {{ov::runtime_requirements.name(), requirements}}),
+              ov::CompatibilityCheck::SUPPORTED);
+    for (const std::string legacy_schema : {"meta=1.1;", "meta=1.0;"}) {
+        auto legacy = requirements;
+        legacy.replace(0, current_schema.size(), legacy_schema);
+        EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
+                                   ov::compatibility_check,
+                                   {{ov::runtime_requirements.name(), legacy}}),
+                  ov::CompatibilityCheck::UNSUPPORTED)
+            << legacy_schema;
+    }
+}
+
 // A tampered descriptor is reported as UNSUPPORTED.
 TEST_F(CompatibilityStringGPU, TamperedRequirementsUnsupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
@@ -155,11 +181,12 @@ TEST_F(CompatibilityStringGPU, DescriptorBlockIsMagicGuardedInBlob) {
     ASSERT_GT(magic, static_cast<uint64_t>(1) << 32) << "magic must dwarf any realistic input count";
 }
 
-// A blob whose descriptor header is corrupted must be rejected by import rather than mis-parsed.
-// The corruption is byte-for-byte in place, so the blob size (and the graph's page alignment) is
-// unchanged and the failure comes purely from the magic/version guard. Covers both guard paths:
-//   - magic absent      -> "missing compatibility descriptor"
-//   - unrecognized version -> "unsupported compatibility descriptor version"
+// A blob whose descriptor header is corrupted, or carries the version of a previous blob layout,
+// must be rejected by import rather than mis-parsed. The corruption is byte-for-byte in place, so
+// the blob size (and the graph's page alignment) is unchanged and the failure comes purely from
+// the magic/version guard. Covers both guard paths:
+//   - magic absent                           -> "missing compatibility descriptor"
+//   - unrecognized or previous-layout version -> "unsupported compatibility descriptor version"
 TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
@@ -197,6 +224,16 @@ TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
         std::stringstream blob(corrupted);
         EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
     }
+
+    // Keep the magic but write version 4, the layout before oneDNN primitives persisted the
+    // deterministic attribute: import must fail instead of misreading the primitives.
+    {
+        std::string corrupted = original;
+        const uint32_t previous_layout_version = 4u;
+        std::memcpy(&corrupted[version_offset], &previous_layout_version, sizeof(previous_layout_version));
+        std::stringstream blob(corrupted);
+        EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
+    }
 }
 
 // import_model must reject a blob whose descriptor content doesn't match this device (a different
@@ -219,6 +256,7 @@ TEST_F(CompatibilityStringGPU, ImportRejectsMismatchedRuntimeRequirements) {
     const size_t descriptor_offset =
         sizeof(ov::CacheMode) + sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
     ASSERT_GT(data.size(), descriptor_offset);
+    ASSERT_EQ(data.substr(descriptor_offset, requirements.size()), requirements);
 
     // Sanity: the untouched blob imports cleanly.
     {
@@ -231,6 +269,43 @@ TEST_F(CompatibilityStringGPU, ImportRejectsMismatchedRuntimeRequirements) {
     data[descriptor_offset] ^= 0x01;
     std::stringstream blob(data);
     EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
+
+    const auto architecture = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::architecture);
+    if (architecture.find("vendor=0x10de") != std::string::npos &&
+        requirements.find("rt=SYCL") != std::string::npos) {
+        // Keep the driver and SM count identical while changing only compute capability.
+        const auto ip_field = requirements.find(";ip=");
+        ASSERT_NE(ip_field, std::string::npos);
+        const auto ip_begin = ip_field + std::string(";ip=").size();
+        const auto ip_end = requirements.find(';', ip_begin);
+        ASSERT_NE(ip_end, std::string::npos);
+        const auto compute_capability = requirements.substr(ip_begin, ip_end - ip_begin);
+        ASSERT_NE(compute_capability, "0.0.0") << "NVIDIA architecture must be included in the descriptor";
+
+        std::string different_compute_capability;
+        if (compute_capability == "7.5.0") {
+            different_compute_capability = "8.6.0";
+        } else if (compute_capability == "8.6.0") {
+            different_compute_capability = "7.5.0";
+        } else {
+            different_compute_capability = compute_capability;
+            const auto major_minor_separator = different_compute_capability.find('.');
+            ASSERT_NE(major_minor_separator, std::string::npos);
+            const auto minor_digit = major_minor_separator + 1;
+            ASSERT_LT(minor_digit, different_compute_capability.size());
+            ASSERT_GE(different_compute_capability[minor_digit], '0');
+            ASSERT_LE(different_compute_capability[minor_digit], '9');
+            different_compute_capability[minor_digit] = different_compute_capability[minor_digit] == '9' ? '8' : '9';
+        }
+        ASSERT_EQ(different_compute_capability.size(), compute_capability.size());
+
+        std::string different_architecture_data = good_blob.str();
+        different_architecture_data.replace(descriptor_offset + ip_begin,
+                                            compute_capability.size(),
+                                            different_compute_capability);
+        std::stringstream different_architecture_blob(different_architecture_data);
+        EXPECT_THROW((void)core.import_model(different_architecture_blob, ov::test::utils::DEVICE_GPU), ov::Exception);
+    }
 }
 
 // Mirror of the ONNX Runtime OrtCompiledModelCompatibility states that the GPU plugin

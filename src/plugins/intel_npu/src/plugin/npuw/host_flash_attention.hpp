@@ -434,7 +434,8 @@ struct HFARuntimeContext {
             // The masked tile model is the regular tile model with the mask input (inserted in front
             // of the dequantization inputs, if any).
             if (hfa_desc._compiled_masked_tile_model) {
-                const auto& mask_port = hfa_desc._compiled_masked_tile_model->inputs()[mask_input_idx];
+                const auto& masked_inputs = hfa_desc._compiled_masked_tile_model->inputs();
+                const auto& mask_port = masked_inputs[mask_input_idx];
                 m_masked_mask_tile_buffer = allocator(mask_port.get_element_type(), mask_port.get_shape(), device_name);
             }
             return;

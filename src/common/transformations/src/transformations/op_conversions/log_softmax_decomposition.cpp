@@ -29,7 +29,7 @@ ov::pass::LogSoftmaxDecomposition::LogSoftmaxDecomposition() {
     // Decomposes LogSoftmax(x, axis) op into sub-graph x - log(reduce_sum(exp(x), axis))
     auto log_softmax = ov::pass::pattern::wrap_type<v5::LogSoftmax>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto log_softmax_node =
             ov::as_type_ptr<v5::LogSoftmax>(pattern_to_output.at(log_softmax).get_node_shared_ptr());

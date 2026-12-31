@@ -7,6 +7,7 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/runtime/profiling_info.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 
 #include "intel_gpu/plugin/custom_layer.hpp"
@@ -165,9 +166,16 @@ public:
         return m_weight_sharing_source_buffers;
     }
 
-    // usm_host buffer of at least the given size that constants pass through on their way to usm_device memory
-    cldnn::memory::ptr get_constant_staging_buffer(size_t bytes);
+    // usm_host buffer that constants pass through on their way to usm_device memory, see cldnn::upload_through_staging
+    cldnn::memory::ptr& get_constant_staging_buffer() { return m_constant_staging; }
 
+    // Whether constants are uploaded to usm_device memory during the build
+    bool uploads_constants_to_device() const;
+    // Whether the constant stays a view of the model data until program::transfer_memory_to_device() uploads it
+    bool attaches_constant(const ov::op::v0::Constant& op) const;
+
+    /// Data of a constant that is registered in the weight-sharing context, nullptr for any other constant
+    std::shared_ptr<ov::AlignedBuffer> get_shared_constant_data(const ov::op::v0::Constant& op) const;
     /// Device memory of a weight-sharing constant, shared by all compiled models of the context (see RemoteContextImpl)
     cldnn::memory::ptr get_or_create_shared_constant(const std::shared_ptr<ov::AlignedBuffer>& source,
                                                      ov::weight_sharing::DataID constant_id,

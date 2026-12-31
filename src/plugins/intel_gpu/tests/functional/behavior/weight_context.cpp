@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <set>
 #include <tuple>
 #include <vector>
 
@@ -73,6 +74,23 @@ std::vector<std::shared_ptr<ov::op::v0::Constant>> collectConstants(ov::Model& m
     return constant_to_share;
 }
 
+// Records the offsets of the memory hints it gets, a file-backed buffer reads and releases its pages for them
+class HintRecordingBuffer : public ov::AlignedBuffer {
+public:
+    using ov::AlignedBuffer::AlignedBuffer;
+
+    void hint_evict(size_t offset, size_t) noexcept override {
+        evicted.insert(offset);
+    }
+    ov::util::PrefetchToken hint_prefetch(size_t offset, size_t) noexcept override {
+        prefetched.insert(offset);
+        return {};
+    }
+
+    std::set<size_t> prefetched;
+    std::set<size_t> evicted;
+};
+
 std::tuple<std::shared_ptr<ov::weight_sharing::Context>, std::shared_ptr<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>> makeWeightSharingContext(
     std::vector<std::shared_ptr<ov::op::v0::Constant>>&& constants,
     size_t alignment,
@@ -85,7 +103,7 @@ std::tuple<std::shared_ptr<ov::weight_sharing::Context>, std::shared_ptr<::ov::S
     }
 
     const size_t source_id = source_id_generator();
-    auto raw = std::make_shared<ov::AlignedBuffer>(source_buffer_size, alignment);
+    auto raw = std::make_shared<HintRecordingBuffer>(source_buffer_size, alignment);
 
     auto source_buffer = std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(raw->data_as<char>(),
                                                                                                   raw->size(),
@@ -222,6 +240,25 @@ TEST_F(WeightContextTest, smoke_weightContextInferenceWithSharedWeights) {
     ASSERT_EQ(
         std::memcmp(intact_inf_req.get_output_tensor().data(), mutated_inf_req.get_output_tensor().data(), intact_inf_req.get_output_tensor().get_byte_size()),
         0);
+}
+
+// Shared constants are read while the primitives are created, so the build has to prefetch and release their pages there
+TEST_F(WeightContextTest, smoke_weightContextPrefetchesAndReleasesSharedWeights) {
+    auto core = ov::Core();
+    const size_t weight_size = 1024;
+    auto [model, weight_count] = makeModelWithIndependentWeights(weight_size);
+    auto [weightCtx, sourceBuffer] = makeCorrectWeightSharingContext(collectConstants(*model), []() {
+        return 4;
+    });
+    const auto recorder = std::dynamic_pointer_cast<HintRecordingBuffer>(sourceBuffer->get_descriptor()->get_source_buffer());
+    ASSERT_NE(recorder, nullptr);
+
+    // No model cache, it reads the constants as well
+    const ov::internal::WeightSharingCtxPtr shared_ctx = weightCtx;
+    auto compiled = core.compile_model(model, "GPU", {{ov::internal::model_sharing_context.name(), ov::Any{shared_ctx}}});
+
+    ASSERT_EQ(recorder->prefetched.size(), weight_count);
+    ASSERT_EQ(recorder->evicted, recorder->prefetched);
 }
 
 TEST_F(WeightContextTest, smoke_weightContextSharesDeviceMemoryOnDiscreteGpu) {
