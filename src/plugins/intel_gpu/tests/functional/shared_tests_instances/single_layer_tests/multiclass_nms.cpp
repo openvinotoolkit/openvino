@@ -11,6 +11,7 @@
 #include "common_test_utils/test_enums.hpp"
 #include "common_test_utils/data_utils.hpp"
 #include "openvino/op/multiclass_nms.hpp"
+#include "smoke_nightly_split.hpp"
 
 namespace ov {
 namespace test {
@@ -407,50 +408,73 @@ const std::vector<bool> sortResDesc = {true, false};
 const std::vector<float> nmsEta = {0.6f, 1.0f};
 const std::vector<bool> normalized = {true, false};
 
-INSTANTIATE_TEST_SUITE_P(
-    smoke_MulticlassNmsLayerTest_v9_2inputs,
-    MulticlassNmsLayerTestGPU,
-    ::testing::Combine(::testing::ValuesIn(ov::test::static_shapes_to_test_representation(shapes2Inputs)),
-                       ::testing::Combine(::testing::Values(ov::element::f32), ::testing::Values(ov::element::i32)),
-                       ::testing::ValuesIn(nmsTopK),
-                       ::testing::Combine(::testing::ValuesIn(iouThreshold), ::testing::ValuesIn(scoreThreshold), ::testing::ValuesIn(nmsEta)),
-                       ::testing::ValuesIn(backgroundClass),
-                       ::testing::ValuesIn(keepTopK),
-                       ::testing::ValuesIn(outType),
-                       ::testing::ValuesIn(sortResultType),
-                       ::testing::Combine(::testing::ValuesIn(sortResDesc), ::testing::ValuesIn(normalized)),
-                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
-    MulticlassNmsLayerTestGPU::getTestCaseName);
+const auto multiclass_nms_params = [](const std::vector<std::vector<ov::Shape>>& shapes) {
+    return ::testing::Combine(::testing::ValuesIn(ov::test::static_shapes_to_test_representation(shapes)),
+                              ::testing::Combine(::testing::Values(ov::element::f32), ::testing::Values(ov::element::i32)),
+                              ::testing::ValuesIn(nmsTopK),
+                              ::testing::Combine(::testing::ValuesIn(iouThreshold),
+                                                 ::testing::ValuesIn(scoreThreshold),
+                                                 ::testing::ValuesIn(nmsEta)),
+                              ::testing::ValuesIn(backgroundClass),
+                              ::testing::ValuesIn(keepTopK),
+                              ::testing::ValuesIn(outType),
+                              ::testing::ValuesIn(sortResultType),
+                              ::testing::Combine(::testing::ValuesIn(sortResDesc), ::testing::ValuesIn(normalized)),
+                              ::testing::Values(ov::test::utils::DEVICE_GPU));
+};
 
-INSTANTIATE_TEST_SUITE_P(
-    smoke_MulticlassNmsLayerTest_v9_3inputs,
-    MulticlassNmsLayerTestGPU,
-    ::testing::Combine(::testing::ValuesIn(ov::test::static_shapes_to_test_representation(shapes3Inputs)),
-                       ::testing::Combine(::testing::Values(ov::element::f32), ::testing::Values(ov::element::i32)),
-                       ::testing::ValuesIn(nmsTopK),
-                       ::testing::Combine(::testing::ValuesIn(iouThreshold), ::testing::ValuesIn(scoreThreshold), ::testing::ValuesIn(nmsEta)),
-                       ::testing::ValuesIn(backgroundClass),
-                       ::testing::ValuesIn(keepTopK),
-                       ::testing::ValuesIn(outType),
-                       ::testing::ValuesIn(sortResultType),
-                       ::testing::Combine(::testing::ValuesIn(sortResDesc), ::testing::ValuesIn(normalized)),
-                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
-    MulticlassNmsLayerTestGPU::getTestCaseName);
+// The smoke instances cover one value of the options which only change the output type or the sort order,
+// the other instances cover the rest of the combinations.
+bool is_smoke_multiclass_nms(const MulticlassNmsParamsGPU& param) {
+    const auto& [sort_res_desc, normalized_unused] = std::get<8>(param);
+    (void)normalized_unused;
+    return std::get<6>(param) == ov::element::i32 && std::get<2>(std::get<3>(param)) == 1.0f && !sort_res_desc;
+}
 
-INSTANTIATE_TEST_SUITE_P(
-    smoke_MulticlassNmsLayerTest_v8,
-    MulticlassNmsLayerTestGPU8,
-    ::testing::Combine(::testing::ValuesIn(ov::test::static_shapes_to_test_representation(shapes2Inputs)),
-                       ::testing::Combine(::testing::Values(ov::element::f32), ::testing::Values(ov::element::i32)),
-                       ::testing::ValuesIn(nmsTopK),
-                       ::testing::Combine(::testing::ValuesIn(iouThreshold), ::testing::ValuesIn(scoreThreshold), ::testing::ValuesIn(nmsEta)),
-                       ::testing::ValuesIn(backgroundClass),
-                       ::testing::ValuesIn(keepTopK),
-                       ::testing::ValuesIn(outType),
-                       ::testing::ValuesIn(sortResultType),
-                       ::testing::Combine(::testing::ValuesIn(sortResDesc), ::testing::ValuesIn(normalized)),
-                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
-    MulticlassNmsLayerTestGPU8::getTestCaseName);
+using MulticlassNmsSplit = std::pair<std::vector<MulticlassNmsParamsGPU>, std::vector<MulticlassNmsParamsGPU>>;
+
+// Evaluated on first use, not during static initialization.
+const MulticlassNmsSplit& nms_2inputs() {
+    static const auto params =
+        split_smoke_nightly<MulticlassNmsParamsGPU>(multiclass_nms_params(shapes2Inputs), is_smoke_multiclass_nms);
+    return params;
+}
+
+const MulticlassNmsSplit& nms_3inputs() {
+    static const auto params =
+        split_smoke_nightly<MulticlassNmsParamsGPU>(multiclass_nms_params(shapes3Inputs), is_smoke_multiclass_nms);
+    return params;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_MulticlassNmsLayerTest_v9_2inputs,
+                         MulticlassNmsLayerTestGPU,
+                         ::testing::ValuesIn(nms_2inputs().first),
+                         MulticlassNmsLayerTestGPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(MulticlassNmsLayerTest_v9_2inputs,
+                         MulticlassNmsLayerTestGPU,
+                         ::testing::ValuesIn(nms_2inputs().second),
+                         MulticlassNmsLayerTestGPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MulticlassNmsLayerTest_v9_3inputs,
+                         MulticlassNmsLayerTestGPU,
+                         ::testing::ValuesIn(nms_3inputs().first),
+                         MulticlassNmsLayerTestGPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(MulticlassNmsLayerTest_v9_3inputs,
+                         MulticlassNmsLayerTestGPU,
+                         ::testing::ValuesIn(nms_3inputs().second),
+                         MulticlassNmsLayerTestGPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MulticlassNmsLayerTest_v8,
+                         MulticlassNmsLayerTestGPU8,
+                         ::testing::ValuesIn(nms_2inputs().first),
+                         MulticlassNmsLayerTestGPU8::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(MulticlassNmsLayerTest_v8,
+                         MulticlassNmsLayerTestGPU8,
+                         ::testing::ValuesIn(nms_2inputs().second),
+                         MulticlassNmsLayerTestGPU8::getTestCaseName);
 
 }  // namespace
 }  // namespace GPULayerTestsDefinitions

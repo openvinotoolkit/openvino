@@ -115,28 +115,28 @@ const auto GatherAxes4i8b2 = []() {
 };
 
 INSTANTIATE_TEST_SUITE_P(
-        smoke_Gather7Axes4i4b1,
+        Gather7Axes4i4b1,
         Gather7LayerTest,
         GatherAxes4i4b1(),
         Gather7LayerTest::getTestCaseName
 );
 
 INSTANTIATE_TEST_SUITE_P(
-        smoke_Gather7Axes4i4b2,
+        Gather7Axes4i4b2,
         Gather7LayerTest,
         GatherAxes4i4b1(),
         Gather7LayerTest::getTestCaseName
 );
 
 INSTANTIATE_TEST_SUITE_P(
-        smoke_Gather7Axes4i8b1,
+        Gather7Axes4i8b1,
         Gather7LayerTest,
         GatherAxes4i8b1(),
         Gather7LayerTest::getTestCaseName
 );
 
 INSTANTIATE_TEST_SUITE_P(
-        smoke_Gather7Axes4i8b2,
+        Gather7Axes4i8b2,
         Gather7LayerTest,
         GatherAxes4i8b2(),
         Gather7LayerTest::getTestCaseName

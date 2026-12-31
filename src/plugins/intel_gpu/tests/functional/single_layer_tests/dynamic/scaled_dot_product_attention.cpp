@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <utility>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_enums.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -81,6 +84,9 @@ void ScaledAttnLayerGPUTest::SetUp() {
     targetDevice = ov::test::utils::DEVICE_GPU;
 
     const auto& [inType, _inputShapes, _is_causal, _has_attn, _is_attn_const, _has_scale, _is_scale_const, input_transpose, _has_sink] = this->GetParam();
+    // The const flag of an absent input changes nothing, such cases duplicate the ones with the flag unset.
+    if ((!_has_attn && _is_attn_const) || (!_has_scale && _is_scale_const))
+        GTEST_SKIP();
     if (inType == ov::element::bf16) {
         const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
         if (std::find(capabilities.cbegin(), capabilities.cend(), ov::intel_gpu::capability::HW_MATMUL) == capabilities.cend())
@@ -712,19 +718,45 @@ const std::vector<std::vector<InputShape>> dynamic_shapes_4D {
 const std::vector<std::vector<int64_t>> transpose_value{{0, 1, 2, 3}, {0, 1, 2, 3}, {0, 2, 1, 3}};
 const std::vector<std::vector<int64_t>> transpose_all_4D{{0, 2, 1, 3}, {0, 2, 1, 3}, {0, 2, 1, 3}};
 
-const auto dynamic_shape_params_4D = testing::Combine(testing::Values(ov::element::f16, ov::element::bf16 /*, ov::element::f32 */),
-                                                   testing::ValuesIn(dynamic_shapes_4D),
-                                                   testing::Values(true, false),
-                                                   testing::Values(true, false),
-                                                   testing::Values(true, false),
-                                                   testing::Values(true, false),
-                                                   testing::Values(true, false),
-                                                   testing::ValuesIn({disable_transpose, transpose_value}),
-                                                   testing::Values(false));
+const auto dynamic_shape_params_4D = [](const std::vector<ov::element::Type>& types,
+                                        const std::vector<std::vector<InputShape>>& shapes) {
+    return testing::Combine(testing::ValuesIn(types),
+                            testing::ValuesIn(shapes),
+                            testing::Values(true, false),
+                            testing::Values(true, false),
+                            testing::Values(true, false),
+                            testing::Values(true, false),
+                            testing::Values(true, false),
+                            testing::ValuesIn({disable_transpose, transpose_value}),
+                            testing::Values(false));
+};
+
+// Indices in dynamic_shapes_4D of the shape sets which are slow or similar to other ones: they run in the nightly job only.
+const std::vector<size_t> nightly_only_shapes_4D_ids = {4, 6, 7, 9, 10, 11};
+
+const auto split_shapes_4D = [] {
+    std::pair<std::vector<std::vector<InputShape>>, std::vector<std::vector<InputShape>>> smoke_and_nightly;
+    for (size_t i = 0; i < dynamic_shapes_4D.size(); i++) {
+        const bool nightly_only = std::find(nightly_only_shapes_4D_ids.begin(), nightly_only_shapes_4D_ids.end(), i) !=
+                                  nightly_only_shapes_4D_ids.end();
+        (nightly_only ? smoke_and_nightly.second : smoke_and_nightly.first).push_back(dynamic_shapes_4D[i]);
+    }
+    return smoke_and_nightly;
+}();
 
 INSTANTIATE_TEST_SUITE_P(smoke_ScaledAttnDynamic4D_GPU,
                          ScaledAttnLayerGPUTest,
-                         dynamic_shape_params_4D,
+                         dynamic_shape_params_4D({ov::element::f16}, split_shapes_4D.first),
+                         ScaledAttnLayerGPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(ScaledAttnDynamic4D_bf16_GPU,
+                         ScaledAttnLayerGPUTest,
+                         dynamic_shape_params_4D({ov::element::bf16}, dynamic_shapes_4D),
+                         ScaledAttnLayerGPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(ScaledAttnDynamic4D_extra_shapes_GPU,
+                         ScaledAttnLayerGPUTest,
+                         dynamic_shape_params_4D({ov::element::f16}, split_shapes_4D.second),
                          ScaledAttnLayerGPUTest::getTestCaseName);
 
 
