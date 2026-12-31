@@ -121,6 +121,10 @@ void ov::intel_cpu::ReadValueWithSubgraph::validate_and_infer_types() {
 
         auto node_result = m_bodies[0]->get_results().at(desc->m_body_value_index)->input_value(0);
 
-        set_output_type(output_index, node_result.get_element_type(), node_result.get_partial_shape());
+        // the body describes the initial value only, the Variable defines all the shapes the state may take
+        const auto& init_shape = node_result.get_partial_shape();
+        const auto& variable_shape = m_variable->get_info().data_shape;
+        const bool use_variable_shape = variable_shape.rank().is_static() && variable_shape.relaxes(init_shape);
+        set_output_type(output_index, node_result.get_element_type(), use_variable_shape ? variable_shape : init_shape);
     }
 }

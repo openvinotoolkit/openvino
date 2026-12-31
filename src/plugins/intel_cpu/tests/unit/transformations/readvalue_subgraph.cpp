@@ -263,3 +263,16 @@ TEST(TransformationTests, ReadValueWithSubgraph_Serialize) {
     std::stringstream weights_ss;
     ASSERT_NO_THROW(ov::pass::Serialize(model_ss, weights_ss).run_on_model(model));
 }
+
+TEST(TransformationTests, ReadValueWithSubgraphHasVariableShape) {
+    const ov::element::Type type = ov::element::f32;
+    const ov::PartialShape variable_shape{-1, -1, 2};
+    auto variable =
+        std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{variable_shape, type, "var_id"});
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(type, ov::PartialShape{-1, 0, 2});
+    auto readvalue = constructRVWithSubGraph(input, type, variable);
+
+    EXPECT_EQ(readvalue->get_output_partial_shape(0), variable_shape);
+    EXPECT_EQ(readvalue->clone_with_new_inputs({input})->get_output_partial_shape(0), variable_shape);
+}

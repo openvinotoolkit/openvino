@@ -124,6 +124,8 @@ protected:
     void assignExtMemory(const MemoryPtr& mem, const MemoryDescPtr& memDesc) override;
 
 private:
+    void resizeAssignedMemory();
+
     MemoryPtr assignedMem = nullptr;
     MemoryDescPtr extMemDesc = nullptr;  // used for resize
     ProxyMemoryBlockPtr memBlock = nullptr;
@@ -249,6 +251,7 @@ private:
     std::shared_ptr<ov::Model> body = nullptr;
     std::unique_ptr<ov::intel_cpu::Graph> subGraph = nullptr;
     std::vector<MemoryPtr> subgraphMemoryPtrs;
+    bool shareSubgraphOutput = true;
 
     ProxyMemoryBlockPtr memBlock = nullptr;
 };
