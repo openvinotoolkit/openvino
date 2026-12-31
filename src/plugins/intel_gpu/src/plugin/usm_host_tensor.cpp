@@ -6,6 +6,7 @@
 #include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include <memory>
+#include <utility>
 
 namespace ov::intel_gpu {
 
@@ -64,31 +65,35 @@ std::shared_ptr<RemoteTensorImpl> USMHostTensor::get_impl() const {
     return m_impl;
 }
 
-UserMemoryHostTensor::UserMemoryHostTensor(std::shared_ptr<RemoteTensorImpl> tensor, void* host_ptr)
-    : USMHostTensor(std::move(tensor)), m_host_ptr(host_ptr) {}
+UserMemoryHostTensor::UserMemoryHostTensor(std::shared_ptr<RemoteTensorImpl> tensor, std::shared_ptr<ov::AlignedBuffer> buffer)
+    : detail::HostBufferHolder(std::move(buffer)), USMHostTensor(std::move(tensor)) {}
 
 void* UserMemoryHostTensor::data() {
-    return m_host_ptr;
+    return m_buffer->data();
 }
 
 void* UserMemoryHostTensor::data(const element::Type& /*type*/) {
-    return m_host_ptr;
+    return m_buffer->data();
 }
 
 void* UserMemoryHostTensor::data_rw() {
-    return m_host_ptr;
+    return m_buffer->data();
 }
 
 void* UserMemoryHostTensor::data_rw(const element::Type& /*type*/) {
-    return m_host_ptr;
+    return m_buffer->data();
 }
 
 const void* UserMemoryHostTensor::data() const {
-    return m_host_ptr;
+    return std::as_const(*m_buffer).data();
 }
 
 const void* UserMemoryHostTensor::data(const element::Type& /*type*/) const {
-    return m_host_ptr;
+    return std::as_const(*m_buffer).data();
+}
+
+const std::shared_ptr<ov::AlignedBuffer>& UserMemoryHostTensor::get_buffer() const {
+    return m_buffer;
 }
 
 }  // namespace ov::intel_gpu

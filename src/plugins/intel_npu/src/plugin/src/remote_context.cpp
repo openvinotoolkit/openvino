@@ -124,18 +124,16 @@ ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::
 
 ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::Type type,
                                                              const ov::Shape& shape,
-                                                             void* host_ptr,
-                                                             const size_t size) {
+                                                             const std::shared_ptr<ov::AlignedBuffer>& buffer) {
     if (type == ov::element::string) {
-        return ov::IRemoteContext::create_host_tensor(type, shape, host_ptr, size);
+        return ov::IRemoteContext::create_host_tensor(type, shape, buffer);
     }
-    OPENVINO_ASSERT(host_ptr != nullptr, "Host memory pointer must not be null");
+    OPENVINO_ASSERT(buffer != nullptr && buffer->data() != nullptr, "Host memory buffer must not be null");
     return {std::make_shared<ZeroHostTensor>(get_this_shared_ptr(),
                                              _init_structs,
                                              type,
                                              shape,
-                                             host_ptr,
-                                             size,
+                                             buffer,
                                              _tensor_type_object.value_or(ov::intel_npu::TensorType::BINDED))};
 }
 

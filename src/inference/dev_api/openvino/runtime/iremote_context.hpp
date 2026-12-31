@@ -14,6 +14,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/common.hpp"
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/so_ptr.hpp"
@@ -67,28 +68,37 @@ public:
 
     /**
      * @brief This method is used to create a host tensor object friendly for the device in current context
-     * on top of user-allocated host memory. The memory is not copied: the device plugin may import it into the
-     * device context (e.g. so the device can access it directly), which allows avoiding extra copies.
-     * The default implementation only wraps the provided memory into a regular host tensor.
+     * on top of an already allocated host memory buffer. The memory is not copied: the device plugin may import it
+     * into the device context (e.g. so the device can access it directly), which allows avoiding extra copies.
+     * The default implementation only wraps the buffer memory into a regular host tensor.
+     *
+     * The buffer can be an ov::AlignedBuffer or any class derived from it. In particular, it can be an
+     * ov::SharedBuffer<T>, which wraps memory allocated elsewhere (user memory, memory of a memory-mapped file,
+     * a part of another ov::AlignedBuffer, etc.) without copying it and keeps the owner of that memory (the shared
+     * object of type T) alive.
+     *
+     * The returned tensor stores the buffer, so the buffer memory stays valid while the tensor exists (and while it
+     * is used by inference requests).
+     *
      * @note Limitations:
-     *  - The memory is neither copied nor owned by the tensor: it must stay valid for the whole lifetime of the
-     *    returned tensor (and of any inference request it is set to), and it is never freed by OpenVINO.
-     *  - Device plugins may have additional requirements for the memory pointer alignment and size, and may throw
-     *    if the memory cannot be imported into the device context. See the documentation of the plugin overrides.
+     *  - Despite the name of the base class, the memory of an ov::SharedBuffer is not necessarily aligned: its data()
+     *    is the pointer it was created with. Device plugins may have additional requirements for the memory address
+     *    alignment and size, and throw if the memory cannot be imported into the device context.
+     *    See the documentation of the plugin overrides.
+     *  - The buffer size (ov::AlignedBuffer::size()) must not be smaller than the tensor byte size.
+     *  - The buffer memory must not be modified by the user while an inference which uses the tensor is running.
      *  - The tensor shape cannot be enlarged beyond the shape the tensor was created with via set_shape().
      *  - Remote context implementations which do not override this method (e.g. the proxy plugin context, which
      *    doesn't forward the call to the hardware plugin) use the default implementation, so the memory is only
      *    wrapped and not imported into the device context.
      * @param type Tensor element type.
      * @param shape Tensor shape.
-     * @param host_ptr Pointer to the user-allocated host memory.
-     * @param size Size of the user-allocated host memory in bytes. Must not be smaller than the tensor byte size.
+     * @param buffer Buffer with the host memory: ov::AlignedBuffer or a derived class like ov::SharedBuffer<T>.
      * @return A tensor instance with device friendly memory.
      */
     virtual ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type,
                                                       const ov::Shape& shape,
-                                                      void* host_ptr,
-                                                      const size_t size);
+                                                      const std::shared_ptr<ov::AlignedBuffer>& buffer);
 };
 
 }  // namespace ov

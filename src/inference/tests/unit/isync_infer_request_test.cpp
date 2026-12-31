@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
@@ -15,6 +16,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icompiled_model.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_iplugin.hpp"
 
@@ -193,58 +195,94 @@ TEST_F(ISyncInferRequestStringBatchTest, ConvertBatchedNumericTensorsStillUsesFa
     EXPECT_EQ(remote_context->host_tensor_creation_count(), 1);
 }
 
-TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationWrapsUserMemory) {
+TEST(IRemoteContextHostTensorFromBufferTest, DefaultImplementationWrapsAlignedBuffer) {
     auto remote_context = std::make_shared<TrackingRemoteContext>();
     ov::IRemoteContext& context = *remote_context;
 
-    std::vector<float> memory{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    auto buffer = std::make_shared<ov::AlignedBuffer>(6 * sizeof(float));
+    auto* buffer_data = reinterpret_cast<float*>(buffer->data());
+    for (size_t i = 0; i < 6; ++i) {
+        buffer_data[i] = static_cast<float>(i + 1);
+    }
+
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32,
-                                                           ov::Shape{2, 3},
-                                                           memory.data(),
-                                                           memory.size() * sizeof(float)));
+    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, buffer));
     ASSERT_TRUE(tensor);
-    EXPECT_EQ(tensor->data(), memory.data());
+    EXPECT_EQ(tensor->data(), buffer->data());
+    EXPECT_EQ(std::as_const(*tensor).data(), buffer->data());
     EXPECT_EQ(tensor->get_shape(), (ov::Shape{2, 3}));
     EXPECT_EQ(tensor->get_element_type(), ov::element::f32);
     EXPECT_EQ(tensor->data<float>()[5], 6.0f);
-    // the user memory is wrapped, so the overload for allocating a new host tensor is not called
+    // the buffer memory is wrapped, so the overload for allocating a new host tensor is not called
     EXPECT_EQ(remote_context->host_tensor_creation_count(), 0);
+
+    // the tensor stores the buffer
+    EXPECT_GT(buffer.use_count(), 1);
+    tensor = {};
+    EXPECT_EQ(buffer.use_count(), 1);
 }
 
-TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationAcceptsBiggerMemory) {
+TEST(IRemoteContextHostTensorFromBufferTest, DefaultImplementationWrapsSharedBufferAndKeepsOwnerAlive) {
     auto remote_context = std::make_shared<TrackingRemoteContext>();
     ov::IRemoteContext& context = *remote_context;
 
-    std::vector<float> memory(12, 0.0f);
+    auto memory = std::make_shared<std::vector<float>>(std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+    std::weak_ptr<std::vector<float>> memory_observer = memory;
+    float* memory_data = memory->data();
+    std::shared_ptr<ov::AlignedBuffer> buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<std::vector<float>>>>(reinterpret_cast<char*>(memory_data),
+                                                                                memory->size() * sizeof(float),
+                                                                                memory);
+
     ov::SoPtr<ov::ITensor> tensor;
-    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32,
-                                                           ov::Shape{2, 3},
-                                                           memory.data(),
-                                                           memory.size() * sizeof(float)));
+    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, buffer));
     ASSERT_TRUE(tensor);
-    EXPECT_EQ(tensor->data(), memory.data());
+    EXPECT_EQ(tensor->data(), memory_data);
+    EXPECT_EQ(tensor->data<float>()[5], 6.0f);
+
+    // the tensor keeps the buffer and, through it, the memory owner alive
+    memory = {};
+    buffer = {};
+    ASSERT_FALSE(memory_observer.expired());
+    EXPECT_EQ(tensor->data<float>()[0], 1.0f);
+
+    tensor = {};
+    EXPECT_TRUE(memory_observer.expired());
+}
+
+TEST(IRemoteContextHostTensorFromBufferTest, DefaultImplementationAcceptsBiggerBuffer) {
+    auto remote_context = std::make_shared<TrackingRemoteContext>();
+    ov::IRemoteContext& context = *remote_context;
+
+    auto buffer = std::make_shared<ov::AlignedBuffer>(12 * sizeof(float));
+    ov::SoPtr<ov::ITensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, buffer));
+    ASSERT_TRUE(tensor);
+    EXPECT_EQ(tensor->data(), buffer->data());
     EXPECT_EQ(tensor->get_byte_size(), 6 * sizeof(float));
 }
 
-TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationThrowsOnSmallerMemory) {
+TEST(IRemoteContextHostTensorFromBufferTest, DefaultImplementationThrowsOnSmallerBuffer) {
     auto remote_context = std::make_shared<TrackingRemoteContext>();
     ov::IRemoteContext& context = *remote_context;
 
-    std::vector<float> memory(5, 0.0f);
-    OV_EXPECT_THROW(
-        context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, memory.data(), memory.size() * sizeof(float)),
-        ov::Exception,
-        ::testing::HasSubstr("is smaller than the tensor size"));
+    auto buffer = std::make_shared<ov::AlignedBuffer>(5 * sizeof(float));
+    OV_EXPECT_THROW(context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, buffer),
+                    ov::Exception,
+                    ::testing::HasSubstr("is smaller than the tensor size"));
 }
 
-TEST(IRemoteContextHostTensorFromUserMemoryTest, DefaultImplementationThrowsOnNullptr) {
+TEST(IRemoteContextHostTensorFromBufferTest, DefaultImplementationThrowsOnNullBuffer) {
     auto remote_context = std::make_shared<TrackingRemoteContext>();
     ov::IRemoteContext& context = *remote_context;
 
-    OV_EXPECT_THROW(context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, nullptr, 6 * sizeof(float)),
+    OV_EXPECT_THROW(context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, nullptr),
                     ov::Exception,
                     ::testing::HasSubstr("must not be null"));
+    OV_EXPECT_THROW(
+        context.create_host_tensor(ov::element::f32, ov::Shape{2, 3}, std::make_shared<ov::AlignedBuffer>()),
+        ov::Exception,
+        ::testing::HasSubstr("must not be null"));
 }
 
 }  // namespace ov::test

@@ -177,12 +177,16 @@ ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::
     return {ov::make_tensor(type, shape), nullptr};
 }
 
-ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::Type type, const ov::Shape& shape, void* host_ptr, const size_t size) {
+ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::Type type,
+                                                             const ov::Shape& shape,
+                                                             const std::shared_ptr<ov::AlignedBuffer>& buffer) {
     OPENVINO_ASSERT(m_is_initialized, "[GPU] create_host_tensor() called on uninitialized context. Please initialize the context before use");
     if (type == ov::element::string) {
-        return ov::IRemoteContext::create_host_tensor(type, shape, host_ptr, size);
+        return ov::IRemoteContext::create_host_tensor(type, shape, buffer);
     }
-    OPENVINO_ASSERT(host_ptr != nullptr, "[GPU] Host memory pointer must not be null");
+    OPENVINO_ASSERT(buffer != nullptr && buffer->data() != nullptr, "[GPU] Host memory buffer must not be null");
+    void* host_ptr = buffer->data();
+    const size_t size = buffer->size();
     const auto byte_size = ov::util::get_memory_size_safe(type, shape);
     OPENVINO_ASSERT(byte_size, "[GPU] Cannot calculate memory size for element type ", type, " and shape ", shape);
     OPENVINO_ASSERT(size >= *byte_size,
@@ -198,7 +202,7 @@ ov::SoPtr<ov::ITensor> RemoteContextImpl::create_host_tensor(const ov::element::
                                                      0,
                                                      ov::intel_gpu::SharedBufferHandle{},
                                                      VirtualAddressMemory{host_ptr, static_cast<int64_t>(size)});
-    return { std::make_shared<UserMemoryHostTensor>(tensor, host_ptr), nullptr };
+    return { std::make_shared<UserMemoryHostTensor>(tensor, buffer), nullptr };
 }
 
 ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element::Type& type, const ov::Shape& shape, const ov::AnyMap& params) {

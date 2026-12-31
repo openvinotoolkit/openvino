@@ -24,18 +24,21 @@ ZeroHostTensor::ZeroHostTensor(const std::shared_ptr<ov::IRemoteContext>& contex
                                const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                const ov::element::Type element_type,
                                const ov::Shape& shape,
-                               const void* host_ptr,
-                               const size_t size,
+                               const std::shared_ptr<ov::AlignedBuffer>& buffer,
                                ov::intel_npu::TensorType tensor_type)
-    : _impl(std::make_shared<ZeroRemoteTensor>(context,
-                                               init_structs,
-                                               element_type,
-                                               shape,
-                                               tensor_type,
-                                               ov::intel_npu::MemType::CPU_VA,
-                                               host_ptr,
-                                               std::nullopt,
-                                               size)) {}
+    : _buffer(buffer),
+      _impl([&]() {
+          OPENVINO_ASSERT(_buffer != nullptr && _buffer->data() != nullptr, "Host memory buffer must not be null");
+          return std::make_shared<ZeroRemoteTensor>(context,
+                                                    init_structs,
+                                                    element_type,
+                                                    shape,
+                                                    tensor_type,
+                                                    ov::intel_npu::MemType::CPU_VA,
+                                                    _buffer->data(),
+                                                    std::nullopt,
+                                                    _buffer->size());
+      }()) {}
 
 // Note: Override data() members to not used OpenVINO library code to improve performance
 void* ZeroHostTensor::data() {
