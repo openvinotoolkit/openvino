@@ -30,7 +30,7 @@ but use the *openvino-genai* package instead of *openvino*:
 NPM Installation
 ###############################
 
-Install the `openvino-genai-node` package from [NPM](https://www.npmjs.com/package/openvino-genai-node).
+Install the `openvino-genai-node` package from `NPM <https://www.npmjs.com/package/openvino-genai-node>`__.
 The package will automatically install the required `openvino-node` dependency with the matching version.
 
 .. code-block:: sh
