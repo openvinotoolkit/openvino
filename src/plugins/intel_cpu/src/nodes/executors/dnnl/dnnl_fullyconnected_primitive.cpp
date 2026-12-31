@@ -191,8 +191,12 @@ static bool useDynamicQuantizationImpl(size_t dqGroupSize,
     // For dynamic quantization, VNNI accumulation requires weight to be unsigned.
     // To support dynamic quantization with weights symmetrically quantized as i8/i4
     // w/o zero-point, we will transform weight to u8/u4 weight with zp 128/8.
+    // f4e2m1 weights without zero-point are mapped inside oneDNN (f32 src only).
+    const bool isSymmetricNoZp =
+        (any_of(weightsDesc->getPrecision(), ov::element::i8, ov::element::i4) && !zpPtr) ||
+        (weightsDesc->getPrecision() == ov::element::f4e2m1 && srcPrecision == ov::element::f32 && !zpPtr);
     if (none_of(weightsDesc->getPrecision(), ov::element::u8, ov::element::u4, ov::element::u2, ov::element::u3) &&
-        !((any_of(weightsDesc->getPrecision(), ov::element::i8, ov::element::i4) && !zpPtr))) {
+        !isSymmetricNoZp) {
         return false;
     }
     if (zpPtr) {
