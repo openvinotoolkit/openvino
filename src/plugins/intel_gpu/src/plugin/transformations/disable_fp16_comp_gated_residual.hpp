@@ -21,4 +21,17 @@ public:
     DisableFP16CompForQwenImageGatedResidualPattern();
 };
 
+/**
+ * @brief Keeps FLUX.2 gated residual arithmetic in FP32.
+ *
+ * Matches Add(residual, Multiply(gate, MatMul(...))), where gate is a gate output of
+ * the SiLU -> MatMul -> Unsqueeze -> VariadicSplit modulation path. Both the product
+ * and the sum can exceed the finite FP16 range.
+ */
+class DisableFP16CompForFlux2GatedResidualPattern : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("DisableFP16CompForFlux2GatedResidualPattern");
+    DisableFP16CompForFlux2GatedResidualPattern();
+};
+
 }  // namespace ov::intel_gpu
