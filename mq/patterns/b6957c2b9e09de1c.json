@@ -2,12 +2,13 @@
   "schema_version": "1.0",
   "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
   "signature_hash": "b6957c2b9e09de1c",
-  "title": "Build job fails uploading compile_commands artifact - CreateArtifact ECONNREFUSED",
+  "title": "Artifact upload fails with CreateArtifact ECONNREFUSED on self-hosted runner",
   "category": "Network",
-  "count": 11,
+  "count": 12,
   "first_seen": "2026-09-29T14:11:01Z",
-  "last_seen": "2026-12-24T00:24:01Z",
+  "last_seen": "2026-12-31T17:42:30Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52996083368",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51465958216",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50833223741",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50018877757",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/49361403219",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48986604922",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48607551751",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/48396556748",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/48396551002"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48396556748"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41706",
     "https://github.com/openvinotoolkit/openvino/pull/37459",
     "https://github.com/openvinotoolkit/openvino/pull/40578",
     "https://github.com/openvinotoolkit/openvino/pull/41101",
@@ -28,11 +29,10 @@
     "https://github.com/openvinotoolkit/openvino/pull/39980",
     "https://github.com/openvinotoolkit/openvino/pull/40981",
     "https://github.com/openvinotoolkit/openvino/pull/40860",
-    "https://github.com/openvinotoolkit/openvino/pull/40946",
-    "https://github.com/openvinotoolkit/openvino/pull/40630"
+    "https://github.com/openvinotoolkit/openvino/pull/40946"
   ],
   "recent_timestamps": [
-    "2026-12-24T00:24:01Z"
+    "2026-12-31T17:42:30Z"
   ],
   "rerun_search_string": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
 }

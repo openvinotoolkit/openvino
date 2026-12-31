@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-17-42-30-000-52996083368",
+  "timestamp": "2026-12-31T17:42:30Z",
+  "run_id": "52996083368",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52996083368",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41706",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41706",
+  "author": "Darsh-Nandu",
+  "category": "Network",
+  "title": "Artifact upload fails with CreateArtifact ECONNREFUSED on self-hosted runner",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "All tests passed (40 passed, 6 skipped); Upload Test Results step failed with CreateArtifact ECONNREFUSED"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregated status failed because of the NPU Models Tests job"
+    }
+  ],
+  "key_errors": [
+    "2026-12-31T17:30:51.0675879Z ================= 40 passed, 6 skipped in 1819.82s (0:30:19) ==================",
+    "2026-12-31T17:30:54.4826722Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
+  ],
+  "root_cause": "The pytest run passed completely; only the actions/upload-artifact step failed because the runner could not connect to the GitHub artifact service (ECONNREFUSED). Transient network issue on the self-hosted Windows runner, unrelated to the PR (PyTorch FE mean op change).",
+  "reproduction_steps": "N/A - transient runner network failure.",
+  "recommended_actions": [
+    "Re-run the failed NPU Models Tests job / re-queue the PR.",
+    "Escalate to CI infra if ECONNREFUSED artifact failures keep recurring."
+  ],
+  "prevention_strategies": "Add retry around artifact upload or monitor runner outbound connectivity.",
+  "historical_context": "Pattern b6957c2b9e09de1c seen 12 times now; same ECONNREFUSED artifact-service family (List/Finalize/Create) recorded repeatedly."
+}
