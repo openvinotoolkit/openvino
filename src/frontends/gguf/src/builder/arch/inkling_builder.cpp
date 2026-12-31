@@ -11,6 +11,7 @@
 #include "builder/api/metadata_store.hpp"
 #include "builder/graph_emitter.hpp"
 #include "builder/metadata_checks.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace ov::frontend::gguf {
 namespace {
@@ -95,9 +96,17 @@ public:
                  "cache_positions",
                  {save(reshape(positions, {1, -1, 1, 1})), "inp_kv_idx", "cache_positions"});
         graph.model_output_names.push_back("cache_positions");
-        auto ratio = scale(add(cast(positions, ov::element::f32), scalar(1.f)), 1.f / floor);
-        ratio = operation("GGML_OP_CLAMP", {ratio, scalar(1.f)});
-        tau = reshape(scale(operation("GGML_OP_LOG", {ratio}), static_cast<float>(*alpha), 1.f), {0, -1, 1, 1}, true);
+        auto pos_f32 = cast(positions, ov::element::f32);
+        auto pos_plus_one = add(pos_f32, scalar(1.f));
+        auto ratio = scale(pos_plus_one, 1.f / floor);
+        auto clamped = operation("GGML_OP_CLAMP", {ratio, scalar(1.f)});
+        auto logged = operation("GGML_OP_LOG", {clamped});
+        // Keep the position-to-log chain in FP32 so large positions (or ratios >= 65520
+        // for small log_scale_floor) do not overflow FP16_MAX (65504) when plugins lower
+        // the model to FP16.
+        for (const auto& v : {pos_f32, pos_plus_one, ratio, clamped, logged})
+            ov::disable_conversion(v.get_node_shared_ptr(), ov::element::f16);
+        tau = reshape(scale(logged, static_cast<float>(*alpha), 1.f), {0, -1, 1, 1}, true);
         distance = operation("GGML_OP_SUB",
                              {reshape(cast(positions, ov::element::i64), {0, 1, -1, 1}, true),
                               reshape(cast(e.value("cache_positions"), ov::element::i64), {0, 1, 1, -1}, true)});

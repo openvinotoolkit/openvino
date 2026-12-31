@@ -10,6 +10,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
@@ -28,6 +29,8 @@
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/convert_precision.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/symbolic_transformations/dereshape_matmul.hpp"
 
 namespace {
@@ -418,6 +421,35 @@ TEST_F(GGUFActivationShapes, LeavesUnprovenSingletonAxisWithoutBroadcasting) {
     const auto y = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, 1, 3, 8});
     const auto add = std::make_shared<v1::Add>(x, y, ov::op::AutoBroadcastType::NONE);
     model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{x, y});
+}
+
+TEST(GGUFActivationShapesPrecision, PreservesDisablePrecisionConversion) {
+    const auto pos = std::make_shared<v0::Parameter>(ov::element::i32, ov::PartialShape{1, 1, 1, -1});
+    const auto pos_f32 = std::make_shared<v0::Convert>(pos, ov::element::f32);
+    const auto one = v0::Constant::create(ov::element::f32, {}, {1.f});
+    const auto plus_one = std::make_shared<v1::Add>(pos_f32, one);
+    ov::disable_conversion(pos_f32, ov::element::f16);
+    ov::disable_conversion(plus_one, ov::element::f16);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{plus_one}, ov::ParameterVector{pos});
+
+    ASSERT_TRUE(ov::frontend::gguf::pass::SimplifyActivationShapes().run_on_model(model));
+    ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true).run_on_model(model);
+
+    bool found_convert = false;
+    bool found_add = false;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<v0::Convert>(op) && op->get_input_element_type(0) == ov::element::i32) {
+            found_convert = true;
+            EXPECT_TRUE(ov::is_conversion_disabled(op, ov::element::f16));
+            EXPECT_EQ(op->get_output_element_type(0), ov::element::f32);
+        } else if (ov::is_type<v1::Add>(op)) {
+            found_add = true;
+            EXPECT_TRUE(ov::is_conversion_disabled(op, ov::element::f16));
+            EXPECT_EQ(op->get_output_element_type(0), ov::element::f32);
+        }
+    }
+    EXPECT_TRUE(found_convert);
+    EXPECT_TRUE(found_add);
 }
 
 }  // namespace
