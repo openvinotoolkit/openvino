@@ -15,6 +15,53 @@ TEST_P(paged_attention_test, basic) {
     execute(p, p.run_reference);
 }
 
+class paged_attention_block_indices_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_block_indices_test, truncated_table) {
+    auto p = GetParam();
+    auto result = run_gpu_inference(*pam, p);
+    pam->block_indices.pop_back();
+    result.network->set_input_data("block_indices", pam->get_block_indices_memory());
+    OV_EXPECT_THROW_HAS_SUBSTRING(result.network->execute(), ov::Exception, "invalid block_indices range");
+}
+
+TEST_P(paged_attention_block_indices_test, short_second_segment) {
+    auto p = GetParam();
+    auto result = run_gpu_inference(*pam, p);
+    // Both tables have four entries, but sequence 1 needs three blocks for its 32 past tokens and one new token.
+    pam->block_indices_begins = {0, 3, 4};
+    result.network->set_input_data("block_indices_begins", pam->get_block_indices_begins_memory());
+    OV_EXPECT_THROW_HAS_SUBSTRING(result.network->execute(), ov::Exception, "invalid block_indices range");
+}
+
+TEST_P(paged_attention_block_indices_test, empty_decode_segment) {
+    auto p = GetParam();
+    auto result = run_gpu_inference(*pam, p);
+    pam->subsequence_begins = {0, 2, 2};
+    pam->block_indices_begins = {0, 1, 3};
+    pam->block_indices.pop_back();
+    result.network->set_input_data("subsequence_begins", pam->get_subsequence_begins_memory());
+    result.network->set_input_data("block_indices_begins", pam->get_block_indices_begins_memory());
+    result.network->set_input_data("block_indices", pam->get_block_indices_memory());
+    OV_EXPECT_THROW_HAS_SUBSTRING(result.network->execute(), ov::Exception, "expected one new token per sequence");
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention,
+                         paged_attention_block_indices_test,
+                         ::testing::Values(paged_attention_test_params{{{1, 0}, {1, 32}},
+                                                                       4,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       DYNAMIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2}));
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // The assertion below pins the DPAS MIXED kernel (sdpa_ocl, on its lane), so the test cannot silently run the
 // pa_multi_token fallback. The suite name is kept for existing repro filters.

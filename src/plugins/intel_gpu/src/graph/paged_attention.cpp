@@ -183,4 +183,49 @@ paged_attention_inst::typed_primitive_inst(network& network, const paged_attenti
         OPENVINO_ASSERT(v_head_size % pa_block_size == 0, "[GPU] v_head_size must be divisible by block_size");
     }
 }
+
+void paged_attention_inst::on_execute() {
+    // Offsets can change between inferences even when all input shapes stay the same.
+    const auto num_sequences = get_input_layout(PagedAttentionInputIdx::PAST_LENS).count();
+    const auto num_blocks = get_input_layout(PagedAttentionInputIdx::BLOCK_INDICES).count();
+    OPENVINO_ASSERT(get_input_layout(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS).count() == num_sequences + 1 &&
+                        get_input_layout(PagedAttentionInputIdx::BLOCK_INDICES_BEGINS).count() == num_sequences + 1,
+                    "[GPU] PagedAttention: subsequence_begins and block_indices_begins must each contain ",
+                    num_sequences + 1,
+                    " offsets");
+
+    const auto block_size = get_typed_desc<paged_attention>()->get_block_size();
+    // The decode kernel writes one token per sequence when the two batch dimensions match.
+    const auto query_tokens = get_input_layout(PagedAttentionInputIdx::QUERY).get_partial_shape()[0].get_length();
+    const bool is_decode = static_cast<size_t>(query_tokens) == num_sequences;
+    const auto& stream = get_impl_params()->get_stream();
+    mem_lock<int32_t, mem_lock_type::read> past_lens(past_lens_memory_ptr(), stream);
+    mem_lock<int32_t, mem_lock_type::read> subsequences(subsequence_begins_memory_ptr(), stream);
+    mem_lock<int32_t, mem_lock_type::read> offsets(block_indices_begins_memory_ptr(), stream);
+    for (size_t i = 0; i < num_sequences; ++i) {
+        OPENVINO_ASSERT(past_lens[i] >= 0 && subsequences[i] >= 0 && subsequences[i + 1] >= subsequences[i],
+                        "[GPU] PagedAttention: invalid past_lens or subsequence_begins for sequence ",
+                        i);
+        const auto new_tokens = subsequences[i + 1] - subsequences[i];
+        OPENVINO_ASSERT(!is_decode || new_tokens == 1,
+                        "[GPU] PagedAttention: expected one new token per sequence during decode, got ",
+                        new_tokens,
+                        " for sequence ",
+                        i);
+        const auto required = ceil_div(static_cast<uint64_t>(past_lens[i]) + new_tokens, block_size);
+        const auto begin = offsets[i];
+        const auto end = offsets[i + 1];
+        OPENVINO_ASSERT(begin >= 0 && end >= begin && static_cast<size_t>(end) <= num_blocks && static_cast<size_t>(end - begin) >= required,
+                        "[GPU] PagedAttention: invalid block_indices range [",
+                        begin,
+                        ", ",
+                        end,
+                        ") for sequence ",
+                        i,
+                        ". Required blocks: ",
+                        required,
+                        ", block_indices length: ",
+                        num_blocks);
+    }
+}
 }  // namespace cldnn
