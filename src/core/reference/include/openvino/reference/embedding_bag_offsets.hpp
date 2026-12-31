@@ -35,7 +35,7 @@ void embeddingBagOffsets(const T* emb_table,
         [&](size_t emb_index, const U*& indices_ref, size_t& indices_num, size_t& weights_idx, bool& with_weights) {
             if (emb_index >= offsets_size)
                 OPENVINO_THROW("Invalid embedding bag index.");
-            if (static_cast<size_t>(offsets[emb_index]) >= indices_count)
+            if (static_cast<size_t>(offsets[emb_index]) > indices_count)
                 OPENVINO_THROW(std::string("Offset value exceeds indices size in the model.\noffset: ") +
                                std::to_string(offsets[emb_index]) + "; indices size: " + std::to_string(indices_count));
 

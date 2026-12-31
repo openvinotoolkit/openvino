@@ -308,6 +308,44 @@ INSTANTIATE_TEST_SUITE_P(
             std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape(), std::vector<int32_t>{-1}))),
     ReferenceEmbeddingBagOffsetsLayerTest::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(
+    smoke_EmbeddingBagOffsets_EmptyBags,
+    ReferenceEmbeddingBagOffsetsLayerTest,
+    ::testing::Values(
+        // Trailing empty bag (offset == indices length)
+        EmbeddingBagOffsetsParams(
+            ov::Shape{5, 2},
+            ov::element::f32,
+            std::vector<float>{-0.2, -0.6, -0.1, -0.4, -1.9, -1.8, -1., 1.5, 0.8, -0.7},
+            ov::Shape{3, 2},
+            ov::element::f32,
+            std::vector<float>{-2.1, -2.4, -0.2, 0.8, 0.0, 0.0},
+            std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape({4}), std::vector<int32_t>{0, 2, 3, 4}),
+            std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape({3}), std::vector<int32_t>{0, 2, 4}),
+            ov::op::v15::EmbeddingBagOffsets::Reduction::SUM),
+        EmbeddingBagOffsetsParams(
+            ov::Shape{5, 2},
+            ov::element::f32,
+            std::vector<float>{-0.2, -0.6, -0.1, -0.4, -1.9, -1.8, -1., 1.5, 0.8, -0.7},
+            ov::Shape{3, 2},
+            ov::element::f32,
+            std::vector<float>{-1.05, -1.2, -0.1, 0.4, 0.0, 0.0},
+            std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape({4}), std::vector<int32_t>{0, 2, 3, 4}),
+            std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape({3}), std::vector<int32_t>{0, 2, 4}),
+            ov::op::v15::EmbeddingBagOffsets::Reduction::MEAN),
+        // Empty indices (offsets == 0 == indices length)
+        EmbeddingBagOffsetsParams(
+            ov::Shape{5, 2},
+            ov::element::f32,
+            std::vector<float>{-0.2, -0.6, -0.1, -0.4, -1.9, -1.8, -1., 1.5, 0.8, -0.7},
+            ov::Shape{2, 2},
+            ov::element::f32,
+            std::vector<float>{0.0, 0.0, 0.0, 0.0},
+            std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape({0}), std::vector<int32_t>{}),
+            std::make_shared<ov::op::v0::Constant>(element::i32, ov::Shape({2}), std::vector<int32_t>{0, 0}),
+            ov::op::v15::EmbeddingBagOffsets::Reduction::MEAN)),
+    ReferenceEmbeddingBagOffsetsLayerTest::getTestCaseName);
+
 class ReferenceEmbeddingBagOffsetsLayerNegativeTest : public ReferenceEmbeddingBagOffsetsLayerTest {};
 
 TEST_P(ReferenceEmbeddingBagOffsetsLayerNegativeTest, InvalidEmbeddingBagOffsetsThrows) {

@@ -134,6 +134,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_EmbeddingBagPacked_No_Weights,
                                             ::testing::ValuesIn(indPrecisions),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          EmbeddingBagPackedLayerCPUTest::getTestCaseName);
+
+const auto embBagPackedEmptyBags = ::testing::Combine(
+    ::testing::Values(InputShape{{5, 6}, {{5, 6}}}),
+    ::testing::Values(std::vector<std::vector<size_t>>{{}, {}}),
+    ::testing::Values(false),
+    ::testing::ValuesIn(reduction));
+
+INSTANTIATE_TEST_SUITE_P(smoke_EmbeddingBagPacked_EmptyBags,
+                         EmbeddingBagPackedLayerCPUTest,
+                         ::testing::Combine(embBagPackedEmptyBags,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(indPrecisions),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         EmbeddingBagPackedLayerCPUTest::getTestCaseName);
 }  // namespace
 }  // namespace test
 }  // namespace ov
