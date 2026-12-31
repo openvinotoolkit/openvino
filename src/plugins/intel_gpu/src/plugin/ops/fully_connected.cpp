@@ -70,17 +70,26 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
         fc.decompression_zero_point_scalar = zp_const->cast_vector<float>()[0];
     }
     if (zp_size > 1 && op->get_input_element_type(1) == ov::element::u4 && zp_const->get_element_type() == ov::element::f16) {
-        // Constant folding can store integer zero points as FP16. Keep the existing INT8 path
-        // when every zero point is exactly representable there.
+        // The FC primitive can receive U4 zero points as FP16 values.
+        // FP16 can also contain fractions, so check the values.
+        // Keep the INT8 path if every value fits in INT8 without rounding.
         const auto* values = zp_const->get_data_ptr<ov::float16>();
         fc.decompression_zero_point_is_integral = std::all_of(values, values + zp_size, [](ov::float16 zp) {
             const auto value = static_cast<float>(zp);
             return value >= std::numeric_limits<int8_t>::min() && value <= std::numeric_limits<int8_t>::max() && value == std::trunc(value);
         });
-        fc.decompression_zero_point_in_u4_range = !fc.decompression_zero_point_is_integral && std::all_of(values, values + zp_size, [](ov::float16 zp) {
-            const auto value = static_cast<float>(zp);
-            return value >= 0.0f && value <= 15.0f;
-        });
+        if (!fc.decompression_zero_point_is_integral) {
+            float max_delta = 0.f;
+            for (size_t i = 0; i < zp_size; ++i) {
+                const auto zp = static_cast<float>(values[i]);
+                if (!std::isfinite(zp)) {
+                    max_delta = std::numeric_limits<float>::infinity();
+                    break;
+                }
+                max_delta = std::max({max_delta, std::abs(zp), std::abs(15.f - zp)});
+            }
+            fc.max_u4_weight_delta = max_delta;
+        }
     }
 
     // Input rotation absorbed by FuseHadamardIntoFC.

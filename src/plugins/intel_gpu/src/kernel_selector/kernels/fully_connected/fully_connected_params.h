@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "weight_bias_params.h"
 
 namespace kernel_selector {
@@ -17,7 +19,7 @@ struct fully_connected_params : public weight_bias_params {
     QuantizationType quantization = QuantizationType::NONE;
     size_t dynamic_quantization_group_size = 0;
     bool decompression_zero_point_is_integral = false;
-    bool decompression_zero_point_in_u4_range = false;
+    float max_u4_weight_delta = std::numeric_limits<float>::infinity();
 
     ParamsKey GetParamsKey() const override {
         ParamsKey k = weight_bias_params::GetParamsKey();

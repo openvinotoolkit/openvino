@@ -6,6 +6,7 @@
 
 #include "intel_gpu/op/fc_weights_layout.hpp"
 #include "primitive.hpp"
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -185,7 +186,8 @@ struct fully_connected : public primitive_base<fully_connected> {
     input_info decompression_scale;
     input_info decompression_zero_point;
     bool decompression_zero_point_is_integral = false;
-    bool decompression_zero_point_in_u4_range = false;
+    // Infinity means the zero point values are unknown at compile time.
+    float max_u4_weight_delta = std::numeric_limits<float>::infinity();
     bool dynamic_quantized_activation = false;
     bool dynamic_quantized_activation_zp = false;
     bool dynamic_quantized_precomputed_reduction = false;
@@ -234,7 +236,7 @@ struct fully_connected : public primitive_base<fully_connected> {
         seed = hash_combine(seed, !decompression_scale.is_valid());
         seed = hash_combine(seed, !decompression_zero_point.is_valid());
         seed = hash_combine(seed, decompression_zero_point_is_integral);
-        seed = hash_combine(seed, decompression_zero_point_in_u4_range);
+        seed = hash_combine(seed, max_u4_weight_delta);
         seed = hash_combine(seed, activation_scale.is_valid());
         seed = hash_combine(seed, activation_zero_point.is_valid());
         seed = hash_combine(seed, activation_precomputed_reduction.is_valid());
@@ -259,7 +261,7 @@ struct fully_connected : public primitive_base<fully_connected> {
                compressed_weights == rhs_casted.compressed_weights && decompression_scale.is_valid() == rhs_casted.decompression_scale.is_valid() &&
                decompression_zero_point.is_valid() == rhs_casted.decompression_zero_point.is_valid() &&
                decompression_zero_point_is_integral == rhs_casted.decompression_zero_point_is_integral &&
-               decompression_zero_point_in_u4_range == rhs_casted.decompression_zero_point_in_u4_range &&
+               max_u4_weight_delta == rhs_casted.max_u4_weight_delta &&
                activation_scale.is_valid() == rhs_casted.activation_scale.is_valid() &&
                activation_zero_point.is_valid() == rhs_casted.activation_zero_point.is_valid() &&
                activation_precomputed_reduction.is_valid() == rhs_casted.activation_precomputed_reduction.is_valid() &&
@@ -276,7 +278,7 @@ struct fully_connected : public primitive_base<fully_connected> {
         ob << decompression_scale;
         ob << decompression_zero_point;
         ob << decompression_zero_point_is_integral;
-        ob << decompression_zero_point_in_u4_range;
+        ob << max_u4_weight_delta;
         ob << activation_scale;
         ob << activation_zero_point;
         ob << activation_precomputed_reduction;
@@ -310,7 +312,7 @@ struct fully_connected : public primitive_base<fully_connected> {
         ib >> decompression_scale;
         ib >> decompression_zero_point;
         ib >> decompression_zero_point_is_integral;
-        ib >> decompression_zero_point_in_u4_range;
+        ib >> max_u4_weight_delta;
         ib >> activation_scale;
         ib >> activation_zero_point;
         ib >> activation_precomputed_reduction;

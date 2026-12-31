@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <vector>
 
 #include "common_types.h"
 #include "fully_connected_kernel_bf_tiled_dyn_b.h"
 #include "kernel_selector_utils.h"
+#include "openvino/core/type/float16.hpp"
 #include "swiglu/swiglu_kernel_base.h"
 
 static constexpr size_t lws_batches = 8;
@@ -865,17 +867,22 @@ JitConstants FullyConnected_bf_tiled::GetJitConstants(const fully_connected_para
 
     // Validated perf gain, Dynamic quantize force enable SCALE_POST_OP for char type multiplication
     if (should_dynamic_quantize(params)) {
-        if (weights_dt == WeightsType::UINT4 && quantize_grp_size == min_quantize_grp_size && params.inputs[0].GetDType() == Datatype::F16 &&
-            params.has_decompression_zp && params.decompression_zero_point.GetDType() == Datatype::F16 && !params.decompression_zero_point_is_integral) {
+        // We store each DQ group's activation sum as a short (INT16).
+        // Using INT32 would need more buffer space and could slow down the kernel.
+        // Limit the group size to 256 to prevent overflow when storing the sum.
+        // The sum of 256 INT8 values is between -32768 and 32512, which fits in INT16.
+        constexpr size_t max_activation_sum_group_size = 256;
+        if (weights_dt == WeightsType::UINT4 && quantize_grp_size <= max_activation_sum_group_size && params.has_decompression_zp &&
+            params.decompression_zero_point.GetDType() == Datatype::F16 && !params.decompression_zero_point_is_integral) {
             const auto groups = params.decompression_zero_point.Feature().v;
             const auto k = get_input_bf_size(params).second;
             if (groups > 1 && k % groups == 0 && (k / groups) % quantize_grp_size == 0 &&
                 get_scale_group_size(params) % quantize_grp_size == 0) {
-                jit.AddConstant(MakeJitConstant("U4_ZP_POST_OP", 1));
-                if (params.decompression_zero_point_in_u4_range) {
-                    // A DQ group of 32 bounds the corrected sum by 32 * 128 * 15, within FP16 range.
-                    jit.AddConstant(MakeJitConstant("U4_ZP_FP16_EPILOGUE", 1));
-                }
+                // Select the scaling precision before dispatch to keep the hot loop free of range checks.
+                const float fp16_max = static_cast<float>(std::numeric_limits<ov::float16>::max());
+                constexpr float max_abs_int8_activation = 128.f;
+                const float max_corrected_sum = quantize_grp_size * max_abs_int8_activation * params.max_u4_weight_delta;
+                jit.AddConstant(MakeJitConstant("U4_FP16_ZP_POST_OP", max_corrected_sum <= fp16_max ? 16 : 32));
             }
         }
         jit.AddConstant(MakeJitConstant("DYNAMIC_QUANTIZE", 1));
