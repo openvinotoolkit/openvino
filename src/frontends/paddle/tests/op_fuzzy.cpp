@@ -78,6 +78,9 @@ static const std::vector<std::string> models{
     std::string("box_coder_3/box_coder_3.pdmodel"),
     std::string("ceil/ceil.pdmodel"),
     std::string("clip/clip.pdmodel"),
+    std::string("clip_tensor_min_max/clip_tensor_min_max.pdmodel"),
+    std::string("clip_tensor_min/clip_tensor_min.pdmodel"),
+    std::string("clip_tensor_max/clip_tensor_max.pdmodel"),
     // 95436: sporadic failure
     // could not support dynamic rank
     // std::string("conditional_block_const/conditional_block_const.pdmodel"),
