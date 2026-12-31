@@ -7,10 +7,10 @@ from pytorch_layer_test_class import PytorchLayerTest
 
 
 class TestPad(PytorchLayerTest):
-    def _prepare_input(self, ndim=4, dtype="float32"):
+    def _prepare_input(self, ndim=4, dtype="float32", input_shape=None):
         import numpy as np
-        input_5d_shape = [1, 3, 14, 14, 18]
-        return (self.random.randn(*input_5d_shape[:ndim], dtype=dtype),)
+        input_shape = input_shape or [1, 3, 14, 14, 18][:ndim]
+        return (self.random.randn(*input_shape, dtype=dtype),)
 
     def create_model(self, pads, mode, value=None):
         import torch
@@ -45,6 +45,8 @@ class TestPad(PytorchLayerTest):
         ((0, 0, 0, 0, 0, 0), "constant", None, "int64"),
         ((1, 0, 0, 0, 0, 1, 1, 2), "constant", 0., "int32"),
         ((1, 2, 0, 0), "circular", None, "int32"),
+        ((1, 2, 3, 4, 5, 6), "circular", None, "int64"),
+        ((1, 0), "circular", None, "float32"),
         ((1, 2, 3, 4), "circular", None, "int64"),
         ((0, 1, 0, 0), "circular", None, "float32"),
         ((0, 0, 0, 0), "circular", None, "float64"),
@@ -55,8 +57,22 @@ class TestPad(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     def test_pad4d(self, pads, mode, value, dtype, ie_device, precision, ir_version):
+        input_shape = [1, 14, 14, 18] if pads == (1, 2, 3, 4, 5, 6) else None
         self._test(*self.create_model(pads, mode, value), ie_device, precision, ir_version,
-                   kwargs_to_prepare_input={"ndim": 4, "dtype": dtype})
+                   kwargs_to_prepare_input={"ndim": 4, "dtype": dtype, "input_shape": input_shape},
+                   trace_model=mode == "circular")
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.skipif(
+        PytorchLayerTest.use_torch_export() or PytorchLayerTest.use_torch_compile_backend(),
+        reason="dynamic-rank regression requires the scripted TorchScript frontend path",
+    )
+    def test_pad4d_circular_scripted(self, ie_device, precision, ir_version):
+        pads = (1, 2, 3, 4, 5, 6)
+        self._test(*self.create_model(pads, "circular"), ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"ndim": 4, "dtype": "int64", "input_shape": [1, 14, 14, 18]},
+                   trace_model=False)
 
     @pytest.mark.parametrize("pads,mode,value,dtype", [
         ((1, 2, 3, 4, 5, 6), "reflect", None, "float32"),
