@@ -30,6 +30,11 @@ class aten_sparse_sparse_mm(torch.nn.Module):
         return torch.sparse.mm(lhs.to_sparse(), rhs.to_sparse())
 
 
+class aten_dense_sparse_mm(torch.nn.Module):
+    def forward(self, lhs, rhs):
+        return torch.ops.aten._sparse_mm.default(lhs, rhs)
+
+
 class TestSparseMM(PytorchLayerTest):
     def _prepare_input(self, lhs, rhs):
         return (np.array(lhs, dtype=np.float32), np.array(rhs, dtype=np.float32))
@@ -134,4 +139,21 @@ class TestSparseMM(PytorchLayerTest):
         converted = ov.convert_model(program, dynamo=True)
         result = ov.Core().compile_model(converted, ie_device)([lhs.numpy(), rhs.numpy()])[0]
         expected = torch.sparse.mm(lhs.to_sparse(), rhs).detach().numpy()
+        np.testing.assert_array_equal(result, expected)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_dense_sparse_mm_keeps_nan_for_zero_times_inf(self, ie_device, precision, ir_version):
+        # PyTorch accepts two dense operands for aten::_sparse_mm and evaluates
+        # 0 * Inf as NaN. Zero-skipping must not apply without to_sparse.
+        self._skip_unless_torch_export()
+        lhs = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float32)
+        rhs = torch.tensor([[2.0], [float("inf")]], dtype=torch.float32)
+        try:
+            program = torch.export.export(aten_dense_sparse_mm(), (lhs, rhs))
+        except Exception as exc:
+            pytest.skip(f"torch.export rejected dense _sparse_mm: {exc}")
+        converted = ov.convert_model(program, dynamo=True)
+        result = ov.Core().compile_model(converted, ie_device)([lhs.numpy(), rhs.numpy()])[0]
+        expected = torch.ops.aten._sparse_mm.default(lhs, rhs).detach().numpy()
         np.testing.assert_array_equal(result, expected)

@@ -716,6 +716,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return OVAny(self.get_legacy_op_type())
         if name == "__openvino_consumed_only_by_sparse_mm":
             return OVAny("true" if self._consumed_only_by_sparse_mm() else "false")
+        if name == "__openvino_sparse_mm_lhs_from_to_sparse":
+            return OVAny("true" if self._sparse_mm_lhs_from_to_sparse() else "false")
         if name in self.pt_module.kwargs:
             attr = self.pt_module.kwargs[name]
             if isinstance(attr, torch.dtype):
@@ -888,6 +890,20 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             if output_layout is not None and output_layout != torch.strided:
                 return False
         return True
+
+    def _sparse_mm_lhs_from_to_sparse(self):
+        # aten::_sparse_mm also accepts two dense tensors (IEEE 0*Inf -> NaN).
+        # Sparse zero-skipping applies only when the first operand is to_sparse.
+        if not isinstance(self.pt_module, torch.fx.Node):
+            return False
+        name = self._fx_call_target_name(self.pt_module).replace("::", ".")
+        if not name.startswith("aten._sparse_mm"):
+            return False
+        lhs = self._sparse_mm_operand(self.pt_module, 0, ("self", "sparse", "mat1"))
+        if not isinstance(lhs, torch.fx.Node):
+            return False
+        lhs_name = self._fx_call_target_name(lhs).replace("::", ".")
+        return lhs_name.startswith("aten.to_sparse")
 
     def get_schema(self):
         schema = getattr(getattr(self.pt_module, "target", None), "_schema", None)
