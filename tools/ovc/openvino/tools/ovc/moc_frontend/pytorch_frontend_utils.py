@@ -253,6 +253,8 @@ def get_pytorch_decoder(model, example_inputs, args):
         elif use_dynamo:
             import inspect
             from torch.utils._pytree import tree_flatten, tree_flatten_with_path
+            warnings.warn("PyTorch conversion now defaults to torch.export (dynamo=True) instead of TorchScript. "
+                          "Pass dynamo=False to retain the previous behavior.", DeprecationWarning, stacklevel=4)
             # Extract user-provided input shape specs to constrain dynamic dims.
             # Normalize raw user input (PartialShape, list, etc.) to list of _InputCutInfo
             # because _build_dynamic_shapes expects _InputCutInfo objects with .shape attribute.
@@ -537,16 +539,6 @@ def _torchscript_input_aliases(model):
     return {model.get_input_debug_name(i): argument.name for i, argument in enumerate(schema.arguments)}
 
 
-def default_dynamo(model):
-    torch = sys.modules.get("torch")
-    if torch is None or not isinstance(model, torch.nn.Module) or isinstance(
-            model, (getattr(torch.jit, "ScriptModule", ()), getattr(torch.jit, "ScriptFunction", ()))):
-        return False
-    from torch.torch_version import TorchVersion
-    # PyTorch 2.16 removes TorchScript, so torch.export is the only conversion path.
-    return TorchVersion(torch.__version__) >= "2.16.0.dev0"
-
-
 def can_suggest_dynamo(model, args):
     torch = sys.modules.get("torch")
     return (torch is not None and not args.get("dynamo", False) and isinstance(model, torch.nn.Module)
@@ -648,10 +640,6 @@ def extract_input_info_from_example(args, inputs):
             name = example[0]
             example = example[1]
         shape = PartialShape([-1] * example.ndim) if hasattr(example, "ndim") else PartialShape.dynamic()
-        if getattr(args, 'dynamo', False):
-            # For dynamo mode, use concrete shapes from example; dynamic dims
-            # are only introduced when the user explicitly provides 'input'.
-            shape = PartialShape(list(example.shape)) if hasattr(example, "shape") else shape
         if is_exported:
             if args.input_model._flat_input_is_constant[i]:
                 continue
