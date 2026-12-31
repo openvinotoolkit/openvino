@@ -133,6 +133,37 @@ Build:
 The `aks-linux-16-cores-32gb` group has machines with 16-core CPU and 32 GB of RAM.
 These resources are suitable for using in parallel by the build tools in the `Build` job.
 
+Do not hard-code the number of parallel build jobs. Take it from the CPU count of the runner before the first build step,
+so that it follows the `runs-on` value:
+
+```yaml
+# Linux
+- name: Configure build parallelism
+  run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+
+# Windows
+- name: Configure build parallelism
+  run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
+```
+
+`cmake --build` reads `CMAKE_BUILD_PARALLEL_LEVEL` on its own, also in nested builds (e.g. ExternalProjects),
+so do not add `--parallel` or `-j` to the build commands. A flag duplicates the variable and does not reach nested builds,
+and `--parallel` without a number makes CMake ignore the variable and run `make -j`, which starts an unlimited number of jobs.
+
+Builds with `-DBUILD_SHARED_LIBS=OFF` and tests link large executables at the end of the build, and with one link per core
+they can use all the RAM of the runner. Such Ninja builds also limit the number of link jobs, derived in the same step:
+
+```yaml
+- name: Configure build parallelism
+  run: |
+    parallel_level=$(nproc)
+    link_jobs=$(( parallel_level > 1 ? parallel_level / 2 : 1 ))
+    echo "CMAKE_BUILD_PARALLEL_LEVEL=${parallel_level}" >> "$GITHUB_ENV"
+    echo "LINK_JOBS=${link_jobs}" >> "$GITHUB_ENV"
+```
+
+and pass `-DCMAKE_JOB_POOLS:STRING=link_jobs=${LINK_JOBS} -DCMAKE_JOB_POOL_LINK:STRING=link_jobs` to the CMake configure step.
+
 The `C++ unit tests` job in the [`ubuntu_22.yml`](./../../../../.github/workflows/ubuntu_22.yml) workflow uses the `aks-linux-4-cores-16gb` group:
 ```yaml
 CXX_Unit_Tests:

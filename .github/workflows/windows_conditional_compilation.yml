@@ -158,7 +158,7 @@ jobs:
           $linkJobs = [math]::Max(1, [math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 2))
           Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS, link jobs: $linkJobs"
           "LINK_JOBS=$linkJobs" >> $env:GITHUB_ENV
-          # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+          # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
           "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
 
       - name: CMake configure - CC COLLECT
@@ -183,8 +183,8 @@ jobs:
 
       - name: Cmake build - CC COLLECT
         run: |
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:CMAKE_BUILD_PARALLEL_LEVEL --config ${{ env.CMAKE_BUILD_TYPE }} -- --quiet && `
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:CMAKE_BUILD_PARALLEL_LEVEL --config ${{ env.CMAKE_BUILD_TYPE }} --target sea_itt_lib -- --quiet
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} -- --quiet && `
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} --target sea_itt_lib -- --quiet
 
       - name: Show ccache stats
         if: ${{ !cancelled() }}
@@ -198,7 +198,7 @@ jobs:
       - name: Build C++ samples - OpenVINO build tree
         run: |
           cmake -G "${{ env.CMAKE_GENERATOR }}" -DOpenVINO_DIR=${{ env.BUILD_DIR }} -S ${{ env.INSTALL_DIR }}/samples/cpp -B ${{ env.BUILD_DIR }}/cpp_samples
-          cmake --build ${{ env.BUILD_DIR }}/cpp_samples --parallel $env:CMAKE_BUILD_PARALLEL_LEVEL --config ${{ env.CMAKE_BUILD_TYPE }} --target hello_query_device -- --quiet
+          cmake --build ${{ env.BUILD_DIR }}/cpp_samples --config ${{ env.CMAKE_BUILD_TYPE }} --target hello_query_device -- --quiet
 
       - name: Perform code tracing via ITT collector
         shell: cmd
@@ -253,7 +253,7 @@ jobs:
           # install PDB files to OpenVINO main installation folder to ensure that they are used instead of PDB files from build folder
           cmake --install ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} --prefix ${{ env.INSTALL_DIR }} --component pdb
           # then, we need to clean build tree to remove PDB files
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:CMAKE_BUILD_PARALLEL_LEVEL --config ${{ env.CMAKE_BUILD_TYPE }} --target clean -- /verbosity:minimal
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} --target clean -- /verbosity:minimal
           & ${{ env.INSTALL_DIR }}/samples/c/build_samples.ps1 -i ${{ env.INSTALL_DIR }} -b ${{ env.BUILD_DIR }}/c_samples
         env:
           CXXFLAGS: "/Zi"
@@ -351,7 +351,7 @@ jobs:
       - name: Configure build parallelism
         run: |
           Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS"
-          # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+          # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
           "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
 
       - name: CMake configure - CC ON
@@ -378,8 +378,8 @@ jobs:
           UseMultiToolTask: 'true'
           EnforceProcessCountAcrossBuilds: 'true'
         run: |
-          $env:MultiProcMaxCount = $env:CMAKE_BUILD_PARALLEL_LEVEL
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:CMAKE_BUILD_PARALLEL_LEVEL --config ${{ env.CMAKE_BUILD_TYPE }} --target benchmark_app -- /verbosity:minimal
+          $env:MultiProcMaxCount = $env:NUMBER_OF_PROCESSORS
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} --target benchmark_app -- /verbosity:minimal
 
       - name: List bin files
         shell: cmd

@@ -81,6 +81,8 @@ jobs:
 
       - name: Test debian packages
         run: |
+          CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          export CMAKE_BUILD_PARALLEL_LEVEL
           /usr/share/openvino/samples/cpp/build_samples.sh
           /usr/share/openvino/samples/c/build_samples.sh
 

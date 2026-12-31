@@ -109,9 +109,6 @@ jobs:
       CCACHE_COMPILERCHECK: content
       PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
       PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
-      # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
-      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
-      CMAKE_BUILD_PARALLEL_LEVEL: '15'
     steps:
       - name: Clone OpenVINO
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,6 +122,16 @@ jobs:
 
       - name: System info
         uses: ./openvino/.github/actions/system_info
+
+      - name: Configure build parallelism
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
+        # LINK_JOBS limits the parallel links of the static test executables; lower it if the build runs out of RAM
+        run: |
+          parallel_level=$(nproc)
+          link_jobs=$(( parallel_level > 1 ? parallel_level / 2 : 1 ))
+          echo "Build jobs: ${parallel_level}, link jobs: ${link_jobs}"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${parallel_level}" >> "$GITHUB_ENV"
+          echo "LINK_JOBS=${link_jobs}" >> "$GITHUB_ENV"
 
       - name: Setup ccache
         run: |
@@ -220,6 +227,8 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=${OPENVINO_BUILD_DIR}/dependencies/conan_toolchain.cmake \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_JOB_POOLS:STRING=link_jobs=${LINK_JOBS} \
+            -DCMAKE_JOB_POOL_LINK:STRING=link_jobs \
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
             -DCMAKE_INSTALL_PREFIX=${INSTALL_DIR} \
             -S ${OPENVINO_REPO} \
@@ -227,14 +236,14 @@ jobs:
           source ${OPENVINO_BUILD_DIR}/dependencies/deactivate_conanbuild.sh
 
       - name: Cmake - Build
-        run: cmake --build ${OPENVINO_BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} -- --quiet
+        run: cmake --build ${OPENVINO_BUILD_DIR} -- --quiet
 
       - name: Show ccache stats
         if: ${{ !cancelled() }}
         run: ccache --show-stats --verbose
 
       - name: Cmake - Install
-        run: cmake --build ${OPENVINO_BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} --target install -- --quiet
+        run: cmake --build ${OPENVINO_BUILD_DIR} --target install -- --quiet
 
       - name: Build OpenVINO C++ samples
         run: |
