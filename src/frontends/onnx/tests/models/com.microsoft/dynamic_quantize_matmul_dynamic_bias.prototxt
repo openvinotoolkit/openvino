@@ -51,7 +51,7 @@ graph {
     name: "bias"
     type {
       tensor_type {
-        elem_type: 0
+        elem_type: 1
         shape {
           dim { dim_value: 3 }
         }
