@@ -4,8 +4,6 @@
 
 #include "openvino/op/if.hpp"
 
-#include <algorithm>
-
 #include "core/graph.hpp"
 #include "core/operator_set.hpp"
 #include "openvino/core/model.hpp"
@@ -22,19 +20,17 @@ namespace detail {
 static ov::Output<ov::Node> normalize_if_condition(const ov::Output<ov::Node>& condition) {
     const auto& shape = condition.get_partial_shape();
     if (shape.rank().is_static()) {
-        if (shape.rank().get_length() <= 1) {
+        for (const auto& dim : shape) {
+            FRONT_END_GENERAL_CHECK(dim.compatible(1),
+                                    "ONNX If condition must contain exactly one element. Got shape ",
+                                    shape);
+        }
+        if (shape.is_static() && shape.size() <= 1) {
             return condition;
         }
-        FRONT_END_GENERAL_CHECK(std::all_of(shape.begin(),
-                                           shape.end(),
-                                           [](const ov::Dimension& dim) {
-                                               return dim.compatible(ov::Dimension{1});
-                                           }),
-                                "ONNX If condition must contain exactly one element. Got shape ",
-                                shape);
     }
 
-    // Reshaping to a scalar requires exactly one element at runtime.
+    // A scalar reshape also enforces the single-element constraint for dynamic shapes at runtime.
     const auto scalar_shape = v0::Constant::create(ov::element::i64, ov::Shape{0}, std::vector<int64_t>{});
     return std::make_shared<v1::Reshape>(condition, scalar_shape, false);
 }
