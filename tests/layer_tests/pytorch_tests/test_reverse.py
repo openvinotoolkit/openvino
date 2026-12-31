@@ -11,8 +11,9 @@ from pytorch_layer_test_class import PytorchLayerTest
 
 
 class TestReverse(PytorchLayerTest):
-    def _prepare_input(self):
-        return (np.arange(6, dtype=np.float32).reshape(2, 3),)
+    def _prepare_input(self, reverse=None):
+        inputs = (np.arange(6, dtype=np.float32).reshape(2, 3),)
+        return inputs if reverse is None else (*inputs, np.array(reverse))
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -128,3 +129,17 @@ class TestReverse(PytorchLayerTest):
 
         self._test(Model(), ["aten::append", "aten::__getitem__", "aten::reverse"],
                    ie_device, precision, ir_version, freeze_model=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_conditional_shape_reverse(self, reverse, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x, reverse):
+                shape = [x.size(0), x.size(1)]
+                if bool(reverse.item()):
+                    shape.reverse()
+                return x.reshape(shape)
+
+        self._test(Model(), ["prim::If", "aten::reverse"], ie_device, precision, ir_version,
+                   freeze_model=False, kwargs_to_prepare_input={"reverse": reverse})

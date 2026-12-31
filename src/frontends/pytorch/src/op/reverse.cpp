@@ -85,7 +85,10 @@ OutputVector translate_reverse(const NodeContext& context) {
     auto neg_one = context.mark_node(ov::op::v0::Constant::create(element::i64, Shape{1}, {-1}));
     auto stop =
         context.mark_node(ov::op::v0::Constant::create(element::i64, Shape{1}, {std::numeric_limits<int64_t>::min()}));
-    auto result = context.mark_node(std::make_shared<ov::op::v8::Slice>(input, neg_one, stop, neg_one));
+    Output<Node> result = context.mark_node(std::make_shared<ov::op::v8::Slice>(input, neg_one, stop, neg_one));
+    if (scalar_list) {
+        result.get_rt_info()[conditional_list_reverse_key] = true;
+    }
     context.mutate_input(0, result);
     return {result};
 }

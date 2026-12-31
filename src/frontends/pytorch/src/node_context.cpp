@@ -129,8 +129,11 @@ void NodeContext::mutate_input(const std::string& name, Output<Node> ov_output) 
 void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const std::string& name) const {
     auto tensor_it = m_tensor_map->find(input_id);
     FRONT_END_GENERAL_CHECK(tensor_it != m_tensor_map->end(), "No tensor corresponding input: ", input_id, " exist.");
+    const auto op_type = normalize_op_type(get_op_type());
+    const bool conditional_reverse =
+        op_type == "prim::If" && ov_output.get_rt_info().count(conditional_list_reverse_key);
     // Packed scalar lists can change from a SequenceMark to a tensor when reversed.
-    if (normalize_op_type(get_op_type()) == "aten::reverse") {
+    if (conditional_reverse || op_type == "aten::reverse") {
         auto& aliases = m_translate_session->m_may_be_alias;
         std::set<size_t> list_ids{input_id};
         std::vector<size_t> pending{input_id};
@@ -164,7 +167,15 @@ void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const s
                     info.base_value = ov_output;
                 }
                 info.output = ov_output;
-                std::reverse(info.element_ids.begin(), info.element_ids.end());
+                if (conditional_reverse) {
+                    // The output holds the runtime order. The original element IDs cannot describe it.
+                    if (!info.element_ids.empty()) {
+                        info.element_ids.clear();
+                        info.base_value = {};
+                    }
+                } else {
+                    std::reverse(info.element_ids.begin(), info.element_ids.end());
+                }
             }
             (*m_tensor_map)[id] = ov_output;
             m_mutated_tensors->insert(id);

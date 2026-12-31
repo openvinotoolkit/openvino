@@ -186,10 +186,16 @@ OutputVector translate_if(const NodeContext& context) {
         }
     }
     for (const auto& output_idx : extra_output_idxs) {
-        align_result_types(context, extra_then_body_results.at(output_idx), extra_else_body_results.at(output_idx));
-        context.add_tensor_to_context(
-            output_idx,
-            if_node->set_output(extra_then_body_results.at(output_idx), extra_else_body_results.at(output_idx)));
+        const auto& then_result = extra_then_body_results.at(output_idx);
+        const auto& else_result = extra_else_body_results.at(output_idx);
+        const bool may_reverse_list = then_result->input_value(0).get_rt_info().count(conditional_list_reverse_key) ||
+                                      else_result->input_value(0).get_rt_info().count(conditional_list_reverse_key);
+        align_result_types(context, then_result, else_result);
+        auto output = if_node->set_output(then_result, else_result);
+        if (may_reverse_list) {
+            output.get_rt_info()[conditional_list_reverse_key] = true;
+        }
+        context.add_tensor_to_context(output_idx, output);
     }
     if_node->validate_and_infer_types();
     return res;

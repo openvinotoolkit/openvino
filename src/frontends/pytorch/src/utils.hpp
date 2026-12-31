@@ -25,6 +25,8 @@ class Parameter;
 
 namespace frontend::pytorch {
 
+inline constexpr char conditional_list_reverse_key[] = "pytorch_list_reverse";
+
 const std::string pytorch_prefix = "[PyTorch Frontend] ";
 
 const std::string& get_pytorch_prefix();
