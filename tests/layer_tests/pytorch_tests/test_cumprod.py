@@ -63,7 +63,8 @@ class TestCumProd(PytorchLayerTest):
                    ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"input_dtype": input_dtype})
 
-    @pytest.mark.parametrize("shape", [(1,), (2,), (8,), (16,), (3, 1), (3, 32), (4, 33), (513,), (2, 1025)])
+    @pytest.mark.parametrize("shape", [(1,), (2,), (8,), (16,), (3, 1), (3, 32), (4, 33), (513,), (2, 1025),
+                                       (0,), (1, 0), (3, 0), (0, 3)])
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
@@ -103,3 +104,44 @@ class TestCumProdDirectInput(PytorchLayerTest):
     def test_cumprod_direct_input(self, input_dtype, axis, ie_device, precision, ir_version):
         self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"input_dtype": input_dtype})
+
+
+class TestCumProdDirectValues(PytorchLayerTest):
+    def _prepare_input(self, value):
+        return (value,)
+
+    @pytest.mark.parametrize("value", [
+        [2.0 ** -100, 2.0 ** 100, 2.0 ** 100, 2.0 ** -100],
+        [2.0 ** 100, 2.0 ** -100, 2.0 ** -100, 2.0 ** 100],
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cumprod_mixed_magnitude(self, value, ie_device, precision, ir_version):
+        if ie_device == "GPU" or precision == "FP16":
+            pytest.skip("values are outside of the f16 range")
+        self._test(aten_cumprod_direct(0), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"value": np.array(value, dtype=np.float32)})
+
+    @pytest.mark.parametrize("axis", [0, -1])
+    @pytest.mark.parametrize("input_dtype", ["float32", "int32"])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cumprod_scalar(self, axis, input_dtype, ie_device, precision, ir_version):
+        self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"value": np.array(3, dtype=input_dtype)})
+
+    @pytest.mark.parametrize("shape,axis", [((0,), 0), ((0, 3), 0), ((0, 3), 1), ((1, 0), 1)])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cumprod_empty(self, shape, axis, ie_device, precision, ir_version):
+        self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"value": np.zeros(shape, dtype=np.float32)})
+
+    @pytest.mark.parametrize("axis", [0, 1, 2, -1, -2, -3])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cumprod_unknown_rank(self, axis, ie_device, precision, ir_version):
+        value = (self.random.rand(3, 4, 5) * 3 - 1.5).astype(np.float32)
+        self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"value": value})

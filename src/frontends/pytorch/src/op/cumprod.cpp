@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <limits>
+#include <numeric>
+
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -10,14 +13,15 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/convert_promote_types.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/less.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_prod.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
-#include "openvino/op/squeeze.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "utils.hpp"
 
@@ -39,45 +43,92 @@ Output<Node> promote_cumprod_input(const NodeContext& context, Output<Node> x) {
     return x;
 }
 
-Output<Node> cumulative_product(const NodeContext& context, const Output<Node>& x, int64_t dim) {
-    const auto rank = x.get_partial_shape().rank();
-    if (rank.is_static() && rank.get_length() == 0) {
-        return x;
-    }
-
-    auto axis_1d = v0::Constant::create(element::i64, Shape{1}, {dim});
-    auto zero_scalar = v0::Constant::create(element::i64, Shape{}, {0});
-    auto one_1d = v0::Constant::create(element::i64, Shape{1}, {1});
-    auto zero_1d = v0::Constant::create(element::i64, Shape{1}, {0});
+Output<Node> scan_product(const NodeContext& context, const Output<Node>& x, int64_t axis) {
+    auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto one_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
+    auto axis_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {axis}));
 
     auto shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
-    auto length = context.mark_node(std::make_shared<v8::Gather>(shape, axis_1d, zero_scalar));
-    auto trip_count = v0::Constant::create(element::i64, Shape{}, {-1});
-    auto exec_condition = v0::Constant::create(element::boolean, Shape{}, {true});
+    auto ones_shape = context.mark_node(std::make_shared<v3::ScatterUpdate>(shape, axis_1d, one_1d, zero));
+    auto one = context.mark_node(v0::Constant::create(element::f32, Shape{}, {1.0f}));
+    auto typed_one = context.mark_node(std::make_shared<v1::ConvertLike>(one, x));
+    auto ones = context.mark_node(std::make_shared<v3::Broadcast>(typed_one, ones_shape));
+    auto padded = context.mark_node(std::make_shared<v0::Concat>(OutputVector{ones, x}, axis));
+
+    Output<Node> scanned = padded;
+    Output<Node> initial = ones;
+    Output<Node> order;
+    if (axis != 0) {
+        std::vector<int64_t> order_values(x.get_partial_shape().size());
+        std::iota(order_values.begin(), order_values.end(), 0);
+        std::swap(order_values[0], order_values[axis]);
+        order = context.mark_node(v0::Constant::create(element::i64, Shape{order_values.size()}, order_values));
+        scanned = context.mark_node(std::make_shared<v1::Transpose>(padded, order));
+        initial = context.mark_node(std::make_shared<v1::Transpose>(ones, order));
+    }
+    auto scanned_shape = context.mark_node(std::make_shared<v3::ShapeOf>(scanned, element::i64));
+    auto trip_count = context.mark_node(std::make_shared<v8::Gather>(scanned_shape, zero, zero));
+
+    auto element_shape = scanned.get_partial_shape();
+    element_shape[0] = 1;
+    auto acc = std::make_shared<v0::Parameter>(x.get_element_type(), element_shape);
+    context.mark_node(acc);
+    auto current = std::make_shared<v0::Parameter>(x.get_element_type(), element_shape);
+    context.mark_node(current);
+    auto next_acc = context.mark_node(std::make_shared<v1::Multiply>(acc, current));
+    auto body_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{1}, {true}));
+    auto body = std::make_shared<Model>(OutputVector{next_acc, body_condition}, ParameterVector{acc, current});
+
+    auto exec_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
     auto loop = std::make_shared<v5::Loop>(trip_count, exec_condition);
-
-    auto acc = std::make_shared<v0::Parameter>(x.get_element_type(), x.get_partial_shape());
-    auto shift = std::make_shared<v0::Parameter>(element::i64, Shape{1});
-    auto body_length = std::make_shared<v0::Parameter>(element::i64, Shape{1});
-    auto leading = std::make_shared<v8::Slice>(acc, zero_1d, shift, one_1d, axis_1d);
-    auto one = std::make_shared<v1::ConvertLike>(v0::Constant::create(element::f32, Shape{}, {1.0f}), acc);
-    auto ones = std::make_shared<v3::Broadcast>(one, std::make_shared<v3::ShapeOf>(leading, element::i64));
-    auto head = std::make_shared<v8::Slice>(acc, zero_1d, std::make_shared<v0::Negative>(shift), one_1d, axis_1d);
-    auto shifted = std::make_shared<v0::Concat>(OutputVector{ones, head}, dim);
-    auto next_acc = std::make_shared<v1::Multiply>(acc, shifted);
-    auto next_shift = std::make_shared<v1::Multiply>(shift, v0::Constant::create(element::i64, Shape{1}, {2}));
-    auto body_condition = std::make_shared<v0::Squeeze>(std::make_shared<v1::Less>(next_shift, body_length),
-                                                        v0::Constant::create(element::i64, Shape{}, {0}));
-
-    auto body = std::make_shared<Model>(OutputVector{next_acc, next_shift, body_condition},
-                                        ParameterVector{acc, shift, body_length});
     loop->set_function(body);
-    loop->set_special_body_ports({-1, 2});
-    loop->set_merged_input(acc, x, next_acc);
-    loop->set_merged_input(shift, one_1d, next_shift);
-    loop->set_invariant_input(body_length, length);
-    auto result = loop->get_iter_value(next_acc, -1);
-    return context.mark_node(result.get_node_shared_ptr())->output(result.get_index());
+    loop->set_special_body_ports({-1, 1});
+    loop->set_merged_input(acc, initial, next_acc);
+    loop->set_sliced_input(current, scanned, 0, 1, 1, -1, 0);
+    auto result = loop->get_concatenated_slices(next_acc, 0, 1, 1, -1, 0);
+    context.mark_node(loop);
+    if (axis != 0) {
+        result = context.mark_node(std::make_shared<v1::Transpose>(result, order));
+    }
+
+    auto max_1d =
+        context.mark_node(v0::Constant::create(element::i64, Shape{1}, {std::numeric_limits<int64_t>::max()}));
+    return context.mark_node(std::make_shared<v8::Slice>(result, one_1d, max_1d, one_1d, axis_1d));
+}
+
+Output<Node> cumulative_product(const NodeContext& context, const Output<Node>& x, int64_t dim) {
+    const auto rank = x.get_partial_shape().rank();
+    if (rank.is_static()) {
+        if (rank.get_length() == 0) {
+            return x;
+        }
+        return scan_product(context, x, dim < 0 ? dim + rank.get_length() : dim);
+    }
+
+    auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto zero_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {0}));
+    auto one_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
+    auto max_1d =
+        context.mark_node(v0::Constant::create(element::i64, Shape{1}, {std::numeric_limits<int64_t>::max()}));
+    auto dim_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim}));
+
+    auto shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
+    auto padded_shape = context.mark_node(
+        std::make_shared<v0::Concat>(dim < 0 ? OutputVector{one_1d, shape} : OutputVector{shape, one_1d}, 0));
+    auto length = context.mark_node(std::make_shared<v8::Gather>(padded_shape, dim_1d, zero));
+    auto outer_dims = context.mark_node(std::make_shared<v8::Slice>(padded_shape, zero_1d, dim_1d, one_1d, zero_1d));
+    auto outer = context.mark_node(std::make_shared<v1::ReduceProd>(outer_dims, zero, true));
+    Output<Node> inner = one_1d;
+    if (dim != -1) {
+        auto next_dim = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim + 1}));
+        auto inner_dims =
+            context.mark_node(std::make_shared<v8::Slice>(padded_shape, next_dim, max_1d, one_1d, zero_1d));
+        inner = context.mark_node(std::make_shared<v1::ReduceProd>(inner_dims, zero, true));
+    }
+    auto flat_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{outer, length, inner}, 0));
+    auto flat = context.mark_node(std::make_shared<v1::Reshape>(x, flat_shape, false));
+    auto result = scan_product(context, flat, 1);
+    return context.mark_node(std::make_shared<v1::Reshape>(result, shape, false));
 }
 
 }  // namespace
