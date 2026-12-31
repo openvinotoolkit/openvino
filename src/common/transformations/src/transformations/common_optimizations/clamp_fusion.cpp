@@ -23,6 +23,24 @@ namespace v1 = ov::op::v1;
 
 namespace ov::pass {
 
+namespace {
+bool preserves_clamp_shape(const ov::PartialShape& input_shape,
+                           const ov::PartialShape& output_shape,
+                           const ov::Shape& min_const_shape,
+                           const ov::Shape& max_const_shape) {
+    if (input_shape != output_shape) {
+        return false;
+    }
+
+    // A non-scalar constant can introduce leading dimensions when the input rank is unknown.
+    if (input_shape.rank().is_dynamic()) {
+        return min_const_shape.empty() && max_const_shape.empty();
+    }
+
+    return true;
+}
+}  // namespace
+
 ClampFusion::ClampFusion() {
     MATCHER_SCOPE(ClampFusion);
     auto data_pattern = pattern::any_input();
@@ -53,8 +71,6 @@ ClampFusion::ClampFusion() {
         if (min_value > max_value)
             return false;
 
-        auto clamp = register_new_node<v0::Clamp>(data, min_value, max_value);
-
         std::shared_ptr<ov::Node> root_node;
         NodeVector nodes;
         auto min_pattern1_it = pattern_map.find(min_pattern1);
@@ -67,6 +83,14 @@ ClampFusion::ClampFusion() {
         }
         nodes.push_back(root_node);
 
+        if (!preserves_clamp_shape(data.get_partial_shape(),
+                                   root_node->get_output_partial_shape(0),
+                                   min_const->get_shape(),
+                                   max_const->get_shape())) {
+            return false;
+        }
+
+        auto clamp = register_new_node<v0::Clamp>(data, min_value, max_value);
         clamp->set_friendly_name(root_node->get_friendly_name());
 
         copy_runtime_info(nodes, clamp);
