@@ -67,7 +67,7 @@ inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_
     return mb.build_llm(cfg);
 }
 
-/// Build an LLM test model with no position_ids input, mirroring models with NoPE 
+/// Build an LLM test model with no position_ids input, mirroring models with NoPE
 /// such as granite-4.0-h-micro. An identity RoPE leaves setup_position_ids with
 /// no RoPE Range pattern, so the builder creates no position_ids Parameter and
 /// AddPositionIdsParam stays a no-op during compilation.
@@ -88,9 +88,16 @@ inline std::shared_ptr<ov::Model> build_llm_test_model_without_position_ids() {
 /// to past_len and returns false.  By setting num_kv_heads=2 and using a past
 /// length of 8, the KV shape becomes [1, 2, 8, 16] where only dim 2 equals
 /// past_len=8, so Attention::from() succeeds and f._attention gets set.
-inline std::shared_ptr<ov::Model> build_dynamic_attention_llm_model() {
+///
+/// A non-zero sliding_window_size together with sliding_to_full_ratio gives the layers different
+/// attention masks while all of them keep the same KV shapes (see LLMConfig).
+inline std::shared_ptr<ov::Model> build_dynamic_attention_llm_model(size_t num_layers = 2,
+                                                                    size_t sliding_window_size = 0,
+                                                                    size_t sliding_to_full_ratio = 0) {
     ov::test::npuw::LLMConfig cfg;
-    cfg.num_layers = 2;
+    cfg.num_layers = num_layers;
+    cfg.sliding_window_size = sliding_window_size;
+    cfg.sliding_to_full_ratio = sliding_to_full_ratio;
     cfg.hidden_size = 64;
     cfg.num_heads = 4;
     cfg.head_dim = 16;

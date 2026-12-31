@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include "llm_prefix_caching.hpp"
+#include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 TEST(PrefixCacheManagerTest, AddAndGetBlock) {
     constexpr size_t cache_capability = 10;
@@ -285,4 +287,21 @@ TEST(PrefixCacheManagerTest, PreventAddingBlock) {
     EXPECT_EQ(cache.get_block(block5->get_block_hash()), nullptr);
 
     EXPECT_EQ(cache.get_block(block6->get_block_hash()), nullptr);
+}
+
+TEST(PrefixCacheManagerTest, BlockStoresOptionalLincacheSnapshot) {
+    constexpr size_t block_size = 2;
+
+    auto block_without_lin = std::make_shared<ov::npuw::KVBlock>(block_size);
+    EXPECT_TRUE(block_without_lin->add_block({0x1, 0x2}, {}));
+    EXPECT_TRUE(block_without_lin->get_block_lincache_data().empty());
+
+    auto conv_state = ov::get_tensor_impl(ov::Tensor(ov::element::f16, {1, 3, 16}));
+    ov::npuw::KVData lincache_snapshot{{"cache_params.present.conv.0", conv_state}};
+
+    auto block_with_lin = std::make_shared<ov::npuw::KVBlock>(block_size);
+    EXPECT_TRUE(block_with_lin->add_block({0x3, 0x4}, {}, lincache_snapshot));
+    ASSERT_EQ(block_with_lin->get_block_lincache_data().size(), 1u);
+    EXPECT_EQ(block_with_lin->get_block_lincache_data()[0].first, "cache_params.present.conv.0");
+    EXPECT_EQ(block_with_lin->get_block_lincache_data()[0].second._ptr, conv_state._ptr);
 }
