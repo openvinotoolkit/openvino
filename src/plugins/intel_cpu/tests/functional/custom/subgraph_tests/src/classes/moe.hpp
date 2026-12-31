@@ -76,4 +76,20 @@ class MoECompressedWeightsU3SymmetricZpSubgraphTest : public MoECompressedWeight
 protected:
     void SetUp() override;
 };
+
+// The fixtures above with inputs that have their own scale and column pattern in every row, so a row placed in the
+// wrong task changes the result.
+class MoESubgraphRowPatternTest : public MoESubgraphTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
+};
+class MoECompressedWeightsRowPatternTest : public MoECompressedWeightsSubgraphTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
+};
+
+// Several infer requests of one compiled model that run at the same time on different streams, each with its own
+// GatherMatmul executors over the same weights.
+class MoEParallelRequestsTest : public MoESubgraphSmallInputsTest {};
+class MoECompressedWeightsParallelRequestsTest : public MoECompressedWeightsSubgraphTest {};
 } // namespace ov::test

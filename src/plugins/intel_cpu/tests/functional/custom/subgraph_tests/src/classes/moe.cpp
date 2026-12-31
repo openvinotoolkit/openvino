@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "moe.hpp"
+
 #include <memory>
 #include <sstream>
 #include <vector>
@@ -14,7 +16,6 @@
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
 #include "utils/precision_support.h"
-#include "moe.hpp"
 
 using namespace CPUTestUtils;
 
@@ -272,6 +273,46 @@ void generate_small_range_inputs(std::map<std::shared_ptr<ov::Node>, ov::Tensor>
 }
 }  // namespace
 
+namespace {
+// Positive inputs like the small-range ones, but every row has its own scale and column pattern, so a row placed in
+// the wrong task changes the result.
+void generate_row_pattern_inputs(std::map<std::shared_ptr<ov::Node>, ov::Tensor>& inputs,
+                                 const std::shared_ptr<ov::Model>& function,
+                                 const std::vector<ov::Shape>& targetInputStaticShapes) {
+    inputs.clear();
+    const auto& shape = targetInputStaticShapes.front();
+    const auto& params = function->get_parameters();
+    ASSERT_EQ(params.size(), 1);
+    const auto& param = params.front();
+    const auto type = param->get_element_type();
+    ASSERT_TRUE(type == ov::element::f32 || type == ov::element::bf16) << "unexpected input type " << type;
+
+    ov::Tensor input_tensor(type, shape);
+    const size_t K = shape.back();
+    const size_t rows = ov::shape_size(shape) / K;
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t k = 0; k < K; k++) {
+            const auto value = (0.125F + static_cast<float>((29 * k + 7 * r) % 17) / 8.0F) *
+                               (0.25F + static_cast<float>((5 * r) % 13) / 8.0F);
+            if (type == ov::element::f32) {
+                input_tensor.data<float>()[r * K + k] = value;
+            } else {
+                input_tensor.data<ov::bfloat16>()[r * K + k] = ov::bfloat16(value);
+            }
+        }
+    }
+    inputs.insert({param, input_tensor});
+}
+}  // namespace
+
+void MoESubgraphRowPatternTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
+    generate_row_pattern_inputs(inputs, function, targetInputStaticShapes);
+}
+
+void MoECompressedWeightsRowPatternTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
+    generate_row_pattern_inputs(inputs, function, targetInputStaticShapes);
+}
+
 void MoESubgraphSmallInputsTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
     generate_small_range_inputs(inputs, function, targetInputStaticShapes);
 }
@@ -345,4 +386,5 @@ TEST_P(MoECompressedWeightsU3SymmetricZpSubgraphTest, CompareWithRefs) {
     run();
     check_results();
 }
+
 }  // namespace ov::test
