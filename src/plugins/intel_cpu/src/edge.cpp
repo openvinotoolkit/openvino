@@ -21,6 +21,7 @@
 #include "memory_desc/blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
+#include "nodes/memory.hpp"
 #include "nodes/node_config.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -592,6 +593,12 @@ bool Edge::inPlace(LOOK look) const {
 
 NodePtr Edge::modifiedInPlace() const {
     auto childNode = getChild();
+    if (childNode && childNode->getType() == Type::MemoryInput) {
+        const auto* memoryInput = dynamic_cast<const node::MemoryInput*>(childNode.get());
+        if (memoryInput && memoryInput->modifiesInput(getOutputNum())) {
+            return childNode;
+        }
+    }
     if (!childNode || !childNode->isInPlace() || childNode->getChildEdges().empty()) {
         return nullptr;
     }
@@ -616,7 +623,7 @@ NodePtr Edge::modifiedInPlace() const {
         for (int i = 0; i < static_cast<int>(outConfs.size()); ++i) {
             const auto& conf = outConfs[i];
             if (childPort < 0 || conf.inPlace() != childPort ||
-                Type::MemoryInput == childNode->getType()) {  // exception type, it doesn't modify memory
+                Type::MemoryInput == childNode->getType()) {  // its output refers to the state memory, not to its input
                 continue;
             }
             if (childNode->isExecutable()) {

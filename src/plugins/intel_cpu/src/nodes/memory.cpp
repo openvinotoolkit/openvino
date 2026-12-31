@@ -1023,6 +1023,16 @@ MemStatePtr MemoryInput::makeState() const {
                                                        original_desc);
 }
 
+bool MemoryInput::modifiesInput(size_t port) const {
+    if (!haveSubgraph() || port >= subGraph->inputsNumber()) {
+        return false;
+    }
+    const auto edges = subGraph->getInputNodeByIndex(port)->getChildEdgesAtPort(0);
+    return std::any_of(edges.begin(), edges.end(), [](const EdgePtr& edge) {
+        return edge->modifiedInPlace() != nullptr;
+    });
+}
+
 std::shared_ptr<ov::Model> MemoryInput::getSubGraph() {
     return body;
 }
