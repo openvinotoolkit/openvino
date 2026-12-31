@@ -11,9 +11,11 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/frontend/exception.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -264,33 +266,38 @@ ov::OutputVector dequantize_linear(const ov::frontend::onnx::Node& node) {
     const auto precision = ai_onnx::opset_1::detail::get_dequantization_precision(node, scale);
 
     FRONT_END_GENERAL_CHECK(scale_shape.rank().is_static(), "Rank of the input data tensor has to be known (static).");
-    FRONT_END_GENERAL_CHECK(src_x.get_partial_shape().is_static(),
-                            "DequantizeLinear cannot operate with dynamic shapes of input X");
+    const auto& input_shape = src_x.get_partial_shape();
+    FRONT_END_GENERAL_CHECK(input_shape.rank().is_static(),
+                            "DequantizeLinear cannot operate with dynamic rank of input X");
 
     auto axis = node.get_attribute_value<int64_t>("axis", 1);
 
     FRONT_END_GENERAL_CHECK(block_size > 0, "block_size must be greater than zero");
 
     // Normalize axis to handle negative values
-    axis = common::normalize_axis(node.get_description(), axis, src_x.get_partial_shape().rank());
+    axis = common::normalize_axis(node.get_description(), axis, input_shape.rank());
 
-    // Check that dimension at axis is divisible by block_size
-    FRONT_END_GENERAL_CHECK(src_x.get_shape()[axis] % block_size == 0,
+    // Check that dimension at axis is divisible by block_size. If the dimension is unknown,
+    // the Reshape to the blocked shape checks it at inference.
+    const auto& axis_dim = input_shape[axis];
+    FRONT_END_GENERAL_CHECK(axis_dim.is_dynamic() || axis_dim.get_length() % block_size == 0,
                             "DequantizeLinear doesn't support case when dimension of X at axis ",
                             axis,
                             " (",
-                            src_x.get_shape()[axis],
+                            axis_dim,
                             ") cannot be divided by block_size (",
                             block_size,
                             ")");
 
-    const auto& input_shape = src_x.get_partial_shape();
     FRONT_END_GENERAL_CHECK(scale_shape.rank().get_length() == input_shape.rank().get_length(),
                             "DequantizeLinear x_scale shape ",
                             scale_shape,
                             " is incompatible with the rank of X ",
                             input_shape);
     for (int64_t i = 0; i < input_shape.rank().get_length(); ++i) {
+        if (input_shape[i].is_dynamic()) {
+            continue;
+        }
         const int64_t expected_dim = i == axis ? static_cast<int64_t>(input_shape[i].get_length() / block_size)
                                                : static_cast<int64_t>(input_shape[i].get_length());
         FRONT_END_GENERAL_CHECK(scale_shape[i].compatible(expected_dim),
@@ -303,7 +310,7 @@ ov::OutputVector dequantize_linear(const ov::frontend::onnx::Node& node) {
     }
 
     // Check if this is channel-wise quantization (block_size equals dimension size at axis)
-    bool is_cw_quantize = (src_x.get_shape()[axis] == block_size);
+    bool is_cw_quantize = axis_dim.is_static() && static_cast<size_t>(axis_dim.get_length()) == block_size;
     if (is_cw_quantize) {
         if (inputs.size() > 2) {
             zp = inputs[2];
@@ -316,18 +323,44 @@ ov::OutputVector dequantize_linear(const ov::frontend::onnx::Node& node) {
     // For all axes: [..., num_blocks, block_size, ...]
     // - axis=0: [num_blocks, block_size, ...] with block_size at position 1
     // - axis>0: [..., num_blocks, block_size, ...] with block_size at position axis+1
-    std::vector<size_t> target_shape_vector;
-    for (int64_t i = 0; i < input_shape.rank().get_length(); i++) {
-        if (i == axis) {
-            // Always num_blocks first, then block_size
-            target_shape_vector.push_back(static_cast<size_t>(input_shape[i].get_length()) / block_size);
-            target_shape_vector.push_back(block_size);
-        } else {
-            // Other axes remain unchanged
-            target_shape_vector.push_back(static_cast<size_t>(input_shape[i].get_length()));
+    const auto out_shape = std::make_shared<v0::ShapeOf>(src_x);
+    ov::Output<ov::Node> broadcastable_x;
+    if (input_shape.is_static()) {
+        std::vector<size_t> target_shape_vector;
+        for (int64_t i = 0; i < input_shape.rank().get_length(); i++) {
+            if (i == axis) {
+                // Always num_blocks first, then block_size
+                target_shape_vector.push_back(static_cast<size_t>(input_shape[i].get_length()) / block_size);
+                target_shape_vector.push_back(block_size);
+            } else {
+                // Other axes remain unchanged
+                target_shape_vector.push_back(static_cast<size_t>(input_shape[i].get_length()));
+            }
         }
+        broadcastable_x = op::util::reshape(src_x, ov::Shape(target_shape_vector));
+    } else {
+        // Known dimensions stay constant, unknown ones are read from X at inference.
+        // Only the number of blocks can be -1 (inferred by Reshape).
+        const auto to_const = [](int64_t value) {
+            return v0::Constant::create(ov::element::i64, ov::Shape{1}, {value});
+        };
+        const auto gather_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+        ov::OutputVector target_dims;
+        for (int64_t i = 0; i < input_shape.rank().get_length(); i++) {
+            const auto& dim = input_shape[i];
+            if (i == axis) {
+                target_dims.push_back(
+                    to_const(dim.is_static() ? dim.get_length() / static_cast<int64_t>(block_size) : -1));
+                target_dims.push_back(to_const(static_cast<int64_t>(block_size)));
+            } else if (dim.is_static()) {
+                target_dims.push_back(to_const(dim.get_length()));
+            } else {
+                target_dims.push_back(std::make_shared<v8::Gather>(out_shape, to_const(i), gather_axis));
+            }
+        }
+        const auto target_shape = std::make_shared<v0::Concat>(target_dims, 0);
+        broadcastable_x = std::make_shared<v1::Reshape>(src_x, target_shape, false);
     }
-    ov::Output<ov::Node> broadcastable_x = op::util::reshape(src_x, ov::Shape(target_shape_vector));
 
     // Unsqueeze position for scale/zero_point:
     // block_size is always at position axis+1, so unsqueeze at axis+1
@@ -341,8 +374,6 @@ ov::OutputVector dequantize_linear(const ov::frontend::onnx::Node& node) {
 
     // Adding additional dimension for broadcasting
     scale = std::make_shared<v0::Unsqueeze>(scale, unsqueezed_axes);
-
-    auto out_shape = std::make_shared<v0::ShapeOf>(src_x);
 
     auto reshaped_scaled_x =
         ov::decomposition::low_precision_dequantize(broadcastable_x, scale, zp, out_shape, precision);
