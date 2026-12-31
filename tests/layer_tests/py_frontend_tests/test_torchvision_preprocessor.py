@@ -134,6 +134,14 @@ def test_convertimagedtype():
     [
         (
                 np.random.randint(255, size=(220, 220, 3), dtype=np.uint8),
+                transforms.Compose([transforms.ToTensor(), transforms.Pad(2, fill=0.5)]),
+        ),
+        (
+                np.random.randint(255, size=(220, 220, 3), dtype=np.uint8),
+                transforms.Compose([transforms.ToTensor(), transforms.Pad(2, fill=-1)]),
+        ),
+        (
+                np.random.randint(255, size=(220, 220, 3), dtype=np.uint8),
                 transforms.Compose(
                     [
                         transforms.Pad((2)),

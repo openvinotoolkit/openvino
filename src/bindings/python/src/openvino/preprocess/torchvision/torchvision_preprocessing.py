@@ -226,7 +226,8 @@ class _(TransformConverterBase):
                 pad_mode=pad_mode,
                 pads_begin=pads_begin,
                 pads_end=pads_end,
-                arg_pad_value=np.array(transform.fill, dtype=np.uint8) if pad_mode == "constant" else None,
+                arg_pad_value=np.array(transform.fill, dtype=output.get_element_type().to_dtype())
+                if pad_mode == "constant" else None,
             )
 
         ppp.input(input_idx).preprocess().custom(pad_node)
