@@ -829,7 +829,14 @@ TEST(sdpa_gpu_causal_mask, prefill_8q_1kv_16q_1024kv_d512) {
 // the host reference: key counts ending inside a key tile and inside a subgroup's 16 keys (the branch skips subgroups past
 // the last key), heads 72 / 80 (partial depth tiles), a full 2D mask. Q in [-4, 4] sharpens the softmax, so a key wrongly
 // left out or a score wrongly left at 0 moves some outputs a lot.
-static void run_sdpa_noncausal_vs_ref(int q_num_heads, int kv_num_heads, int seq_q, int seq_kv, int head_size, bool dynamic, bool with_mask) {
+static void run_sdpa_noncausal_vs_ref(int q_num_heads,
+                                      int kv_num_heads,
+                                      int seq_q,
+                                      int seq_kv,
+                                      int head_size,
+                                      bool dynamic,
+                                      bool with_mask,
+                                      bool dynamic_q_head = false) {
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);
     auto& engine = get_test_engine();
@@ -842,7 +849,7 @@ static void run_sdpa_noncausal_vs_ref(int q_num_heads, int kv_num_heads, int seq
     const layout q_layout({1, q_num_heads, seq_q, head_size}, data_types::f16, format::bfyx);
     const layout kv_layout({1, kv_num_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
     const layout mask_layout({1, 1, seq_q, seq_kv}, data_types::f16, format::bfyx);
-    const layout q_dyn_layout({1, q_num_heads, -1, head_size}, data_types::f16, format::bfyx);
+    const layout q_dyn_layout({1, q_num_heads, -1, dynamic_q_head ? -1 : head_size}, data_types::f16, format::bfyx);
     const layout kv_dyn_layout({1, kv_num_heads, -1, head_size}, data_types::f16, format::bfyx);
     const layout mask_dyn_layout({1, 1, -1, -1}, data_types::f16, format::bfyx);
 
@@ -871,6 +878,15 @@ static void run_sdpa_noncausal_vs_ref(int q_num_heads, int kv_num_heads, int seq
         ExecutionConfig cfg = get_test_default_config(engine);
         cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+        if (dynamic_q_head) {
+            // compile_graph() drops a dynamic impl whose creation throws, and every new shape then builds a static one.
+            for (const auto& info : net->get_primitives_info()) {
+                if (info.type_id == "scaled_dot_product_attention") {
+                    const auto impl = net->get_primitive(info.original_id)->get_impl();
+                    EXPECT_TRUE(impl != nullptr && impl->is_dynamic()) << "no shape-agnostic SDPA impl";
+                }
+            }
+        }
         net->set_input_data("q", q_mem);
         net->set_input_data("k", k_mem);
         net->set_input_data("v", v_mem);
@@ -902,6 +918,12 @@ static void run_sdpa_noncausal_vs_ref(int q_num_heads, int kv_num_heads, int seq
 
 TEST(sdpa_gpu_noncausal_tail, static_32q_32kv_200q_1100kv) {
     run_sdpa_noncausal_vs_ref(32, 32, 200, 1100, 128, false, false);
+}
+
+// A dynamic Q head dimension next to static K / V heads: the DPAS lane check must refuse the op rather than throw
+// (get_length() of a dynamic dimension), so the opt kernels take it.
+TEST(sdpa_gpu_dynamic_q_head, gqa_8q_2kv_heads) {
+    run_sdpa_noncausal_vs_ref(8, 2, 5, 17, 64, true, false, true);
 }
 
 TEST(sdpa_gpu_noncausal_tail, static_28q_4kv_200q_1100kv) {
@@ -3370,7 +3392,8 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
                                         kv_quant_granularity granularity,
                                         bool gqa_decomp = false,
                                         const ov::element::Type& zp_et_in = ov::element::dynamic,
-                                        bool causal_lower_right = false) {
+                                        bool causal_lower_right = false,
+                                        bool dynamic_shapes = false) {
     // The compressed KV path has to work for f16 and bf16 Q/K/V as well. bf16 scales/zero-points are
     // stored as raw ushorts, so the SDPA kernels have to decode them instead of using the storage type.
     constexpr bool is_bf16 = std::is_same_v<T, ov::bfloat16>;
@@ -3531,16 +3554,24 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
         qa.scales_zp_output_order = {0, 1, 2, 3};
         qa.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
 
+        // dynamic_shapes: the sequence dims (dim 2) of the inputs are dynamic in the topology, as in a model's KV cache.
+        const auto topo_layout = [&](const layout& l) {
+            auto shape = l.get_partial_shape();
+            if (dynamic_shapes && shape[2] != 1) {
+                shape[2] = ov::Dimension::dynamic();
+            }
+            return l.clone_with_other_shape(shape);
+        };
         topology topo;
-        topo.add(input_layout("q", q_layout));
-        topo.add(input_layout("k", kv_packed_layout));
-        topo.add(input_layout("v", kv_packed_layout));
-        topo.add(input_layout("k_scale", comp_layout));
-        topo.add(input_layout("v_scale", comp_layout));
+        topo.add(input_layout("q", topo_layout(q_layout)));
+        topo.add(input_layout("k", topo_layout(kv_packed_layout)));
+        topo.add(input_layout("v", topo_layout(kv_packed_layout)));
+        topo.add(input_layout("k_scale", topo_layout(comp_layout)));
+        topo.add(input_layout("v_scale", topo_layout(comp_layout)));
         std::vector<input_info> inputs = {input_info("q"), input_info("k"), input_info("v"), input_info("k_scale"), input_info("v_scale")};
         if (has_storage_zero_point) {
-            topo.add(input_layout("k_zp", zp_layout));
-            topo.add(input_layout("v_zp", zp_layout));
+            topo.add(input_layout("k_zp", topo_layout(zp_layout)));
+            topo.add(input_layout("v_zp", topo_layout(zp_layout)));
             inputs.emplace_back("k_zp");
             inputs.emplace_back("v_zp");
         }
@@ -3790,6 +3821,24 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_bf16_per_token,
                                            sdpa_test_params{128, 40, 40, 1, 512, 1, 4, true},
                                            sdpa_test_params{128, 40, 10, 3, 600, 1, 4, true}),
                          sdpa_gpu_compressed_kv_int4_bf16_per_token_test::PrintToStringParamName);
+
+// f16 queries on a per-token int4 cache, static and dynamic shapes. sdpa_ocl never runs a per-token int4 cache
+// (SDPAOptImpl::execute()), so the ctor must stage the opt stages for it, not the sdpa_ocl ones: a static prefill with only
+// the sdpa_ocl multi-token stage staged crashed. A one-query step is lower-right causal, so it sees every key.
+struct sdpa_gpu_compressed_kv_int4_per_token_test : public sdpa_gpu_compressed_kv_test_base {};
+
+TEST_P(sdpa_gpu_compressed_kv_int4_per_token_test, compare_with_gpu_dequantized_reference) {
+    const auto& p = GetParam();
+    for (const bool dynamic_shapes : {false, true}) {
+        SCOPED_TRACE(dynamic_shapes ? "dynamic shapes" : "static shapes");
+        run_compressed_kv_sdpa_test<ov::float16>(p, kv_quant_granularity::per_token, false, ov::element::dynamic, p.sequence_length_q == 1, dynamic_shapes);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_per_token,
+                         sdpa_gpu_compressed_kv_int4_per_token_test,
+                         ::testing::Values(sdpa_test_params{128, 8, 2, 128, 128, 1, 4, false}, sdpa_test_params{128, 8, 2, 1, 300, 1, 4, false}),
+                         sdpa_gpu_compressed_kv_int4_per_token_test::PrintToStringParamName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_bf16_int8_zp,
                          sdpa_gpu_compressed_kv_bf16_int8_zp_test,

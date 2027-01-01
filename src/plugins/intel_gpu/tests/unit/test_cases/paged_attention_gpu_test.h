@@ -1412,14 +1412,16 @@ private:
             const ov::PartialShape sink_shape = (num_heads == num_kv_heads)
                                                     ? ov::PartialShape{1, num_heads, num_queries, 1}
                                                     : ov::PartialShape{num_kv_heads, num_heads / num_kv_heads, num_queries, 1};
-            sink_mem = test_engine.allocate_memory(cldnn::layout{sink_shape, cldnn::data_types::f16, cldnn::format::bfyx});
-            cldnn::mem_lock<ov::float16> sink_lock(sink_mem, test_stream);
+            sink_mem = test_engine.allocate_memory(cldnn::layout{sink_shape, cldnn::data_types::f32, cldnn::format::bfyx});
+            cldnn::mem_lock<float> sink_lock(sink_mem, test_stream);
             for (int h = 0; h < num_heads; h++)
                 for (int qi = 0; qi < num_queries; qi++)
-                    sink_lock[h * num_queries + qi] = (*sinks)[h];
+                    sink_lock[h * num_queries + qi] = static_cast<float>((*sinks)[h]);
         }
         const std::string softmax_src = sinks != nullptr ? "eltwise_sink" : "eltwise";
 
+        // The reference attention runs in f32 from the f16 inputs on, rounded to f16 once at the output: an f16 gemm
+        // accumulates in f16 on some paths (gemm_tiled_opt without oneDNN), which is less precise than the kernels under test.
         cldnn::topology topology;
         if (num_heads == num_kv_heads) {
             topology.add(
@@ -1428,14 +1430,17 @@ private:
                 cldnn::input_layout("value", value_layout),
                 cldnn::data("mask", mask_mem),
                 cldnn::data("scale", scale_mem),
-                cldnn::permute("query_transposed", cldnn::input_info("query"), {0, 2, 1, 3}),
-                cldnn::permute("key_transposed", cldnn::input_info("key"), {0, 2, 3, 1}),
-                cldnn::permute("value_transposed", cldnn::input_info("value"), {0, 2, 1, 3}),
-                cldnn::gemm("qk_gemm", {cldnn::input_info("query_transposed"), cldnn::input_info("key_transposed")}, cldnn::data_types::f16, false, false),
-                cldnn::eltwise("scale_div", {cldnn::input_info("qk_gemm"), cldnn::input_info("scale")}, cldnn::eltwise_mode::prod),
-                cldnn::eltwise("eltwise", {cldnn::input_info("scale_div"), cldnn::input_info("mask")}, cldnn::eltwise_mode::sum),
+                cldnn::reorder("query_f32", cldnn::input_info("query"), cldnn::format::bfyx, cldnn::data_types::f32),
+                cldnn::reorder("key_f32", cldnn::input_info("key"), cldnn::format::bfyx, cldnn::data_types::f32),
+                cldnn::reorder("value_f32", cldnn::input_info("value"), cldnn::format::bfyx, cldnn::data_types::f32),
+                cldnn::permute("query_transposed", cldnn::input_info("query_f32"), {0, 2, 1, 3}),
+                cldnn::permute("key_transposed", cldnn::input_info("key_f32"), {0, 2, 3, 1}),
+                cldnn::permute("value_transposed", cldnn::input_info("value_f32"), {0, 2, 1, 3}),
+                cldnn::gemm("qk_gemm", {cldnn::input_info("query_transposed"), cldnn::input_info("key_transposed")}, cldnn::data_types::f32, false, false),
+                cldnn::eltwise("scale_div", {cldnn::input_info("qk_gemm"), cldnn::input_info("scale")}, cldnn::eltwise_mode::prod, cldnn::data_types::f32),
+                cldnn::eltwise("eltwise", {cldnn::input_info("scale_div"), cldnn::input_info("mask")}, cldnn::eltwise_mode::sum, cldnn::data_types::f32),
                 cldnn::softmax("softmax", cldnn::input_info(softmax_src), -1),
-                cldnn::gemm("qkv_gemm", {cldnn::input_info("softmax"), cldnn::input_info("value_transposed")}, cldnn::data_types::f16, false, false),
+                cldnn::gemm("qkv_gemm", {cldnn::input_info("softmax"), cldnn::input_info("value_transposed")}, cldnn::data_types::f32, false, false),
                 cldnn::permute("qkv_gemm_transposed", cldnn::input_info("qkv_gemm"), {0, 2, 1, 3}),
                 cldnn::reorder("output_data", cldnn::input_info("qkv_gemm_transposed"), cldnn::format::bfyx, cldnn::data_types::f16),
                 cldnn::reorder("scores_data", cldnn::input_info("softmax"), cldnn::format::bfyx, cldnn::data_types::f16));
@@ -1446,14 +1451,17 @@ private:
                 cldnn::input_layout("value", value_layout),
                 cldnn::data("mask", mask_mem),
                 cldnn::data("scale", scale_mem),
-                cldnn::permute("query_transposed", cldnn::input_info("query"), {1, 2, 0, 3}),
-                cldnn::permute("key_transposed", cldnn::input_info("key"), {1, 2, 3, 0}),
-                cldnn::permute("value_transposed", cldnn::input_info("value"), {1, 2, 0, 3}),
-                cldnn::gemm("qk_gemm", {cldnn::input_info("query_transposed"), cldnn::input_info("key_transposed")}, cldnn::data_types::f16, false, false),
-                cldnn::eltwise("scale_div", {cldnn::input_info("qk_gemm"), cldnn::input_info("scale")}, cldnn::eltwise_mode::prod),
-                cldnn::eltwise("eltwise", {cldnn::input_info("scale_div"), cldnn::input_info("mask")}, cldnn::eltwise_mode::sum),
+                cldnn::reorder("query_f32", cldnn::input_info("query"), cldnn::format::bfyx, cldnn::data_types::f32),
+                cldnn::reorder("key_f32", cldnn::input_info("key"), cldnn::format::bfyx, cldnn::data_types::f32),
+                cldnn::reorder("value_f32", cldnn::input_info("value"), cldnn::format::bfyx, cldnn::data_types::f32),
+                cldnn::permute("query_transposed", cldnn::input_info("query_f32"), {1, 2, 0, 3}),
+                cldnn::permute("key_transposed", cldnn::input_info("key_f32"), {1, 2, 3, 0}),
+                cldnn::permute("value_transposed", cldnn::input_info("value_f32"), {1, 2, 0, 3}),
+                cldnn::gemm("qk_gemm", {cldnn::input_info("query_transposed"), cldnn::input_info("key_transposed")}, cldnn::data_types::f32, false, false),
+                cldnn::eltwise("scale_div", {cldnn::input_info("qk_gemm"), cldnn::input_info("scale")}, cldnn::eltwise_mode::prod, cldnn::data_types::f32),
+                cldnn::eltwise("eltwise", {cldnn::input_info("scale_div"), cldnn::input_info("mask")}, cldnn::eltwise_mode::sum, cldnn::data_types::f32),
                 cldnn::softmax("softmax", cldnn::input_info(softmax_src), -1),
-                cldnn::gemm("qkv_gemm", {cldnn::input_info("softmax"), cldnn::input_info("value_transposed")}, cldnn::data_types::f16, false, false),
+                cldnn::gemm("qkv_gemm", {cldnn::input_info("softmax"), cldnn::input_info("value_transposed")}, cldnn::data_types::f32, false, false),
                 cldnn::reshape("qkv_gemm_reshape", cldnn::input_info("qkv_gemm"), {1, num_heads, v_head_size, num_queries}),
                 cldnn::permute("qkv_gemm_transposed", cldnn::input_info("qkv_gemm_reshape"), {0, 2, 1, 3}),
                 cldnn::reorder("output_data", cldnn::input_info("qkv_gemm_transposed"), cldnn::format::bfyx, cldnn::data_types::f16),

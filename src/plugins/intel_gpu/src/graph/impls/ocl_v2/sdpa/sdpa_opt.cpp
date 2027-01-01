@@ -160,9 +160,11 @@ public:
         // is refused, and on every other device, the opt kernels run.
         const bool ocl_lane = cldnn::paged_attention::sdpa_ocl_selected(params.get_device_info());
         // Lazy, so only the branches below that need it evaluate the gate. sdpa_ocl reads a single-element runtime mask
-        // too, and the lane already means XMX.
+        // too, and the lane already means XMX. A per-token int4 cache stays on the opt kernels (execute(): sdpa_ocl unpacks
+        // only the per-channel one), so sdpa_ocl stages must not take the place of the opt stage an unaligned head needs.
+        const bool per_token_int4_kv = SDPABase::is_int4_kv_cache(params) && !SDPABase::has_per_channel_compressed_kv(params);
         auto dpas_supported = [&]() {
-            return SDPAOpt::sdpa_ocl_serves_op(params, true);
+            return !per_token_int4_kv && SDPAOpt::sdpa_ocl_serves_op(params, true);
         };
         // xe_hpg runs a one-query step (decode) of plain SDPA on the opt stages ("Where it runs" in the docs). PREFILL keeps
         // sdpa_ocl on every arch, and so does a decode the opt stages do not take (opt_stages_take_head()), or one with a
@@ -448,7 +450,8 @@ bool SDPAOpt::dpas_sdpa_op_supported(const RuntimeParams& params, bool allow_sca
         params.get_input_layout(mask_idx).count() == 1 && !allow_scalar_mask) {
         return false;
     }
-    if (q_layout.get_partial_shape()[mask_idx].get_length() > 512) {
+    const auto& q_head_size = q_layout.get_partial_shape()[mask_idx];
+    if (q_head_size.is_dynamic() || q_head_size.get_length() > 512) {
         return false;
     }
 
