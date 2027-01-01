@@ -26,6 +26,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
 #include "pt_framework_node.hpp"
 #include "utils.hpp"
 
@@ -146,6 +147,22 @@ OutputVector translate_norm(const NodeContext& context) {
         context.mutate_input(5, res);
     }
     return {res};
+};
+
+OutputVector translate_dist(const NodeContext& context) {
+    // aten::dist(Tensor self, Tensor other, Scalar p=2) -> Tensor
+    // aten::dist.out(Tensor self, Tensor other, Scalar p=2, *, Tensor(a!) out) -> Tensor(a!)
+    num_inputs_check(context, 2, 4);
+    Output<Node> x;
+    Output<Node> y;
+    std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
+    float p = 2;
+    if (!context.input_is_none(2)) {
+        p = context.const_input<float>(2);
+    }
+    auto diff = context.mark_node(std::make_shared<v1::Subtract>(x, y));
+    auto dim = get_node_axes_range(context, diff);
+    return {norm_vector(context, diff, dim, p, false)};
 };
 
 OutputVector translate_weight_norm(const NodeContext& context) {
