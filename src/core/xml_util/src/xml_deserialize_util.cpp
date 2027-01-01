@@ -154,6 +154,32 @@ void set_custom_rt_info(const pugi::xml_node& rt_attrs, ov::AnyMap& rt_info, boo
 bool is_valid_weights_range(size_t weights_size, size_t offset, size_t size) {
     return offset <= weights_size && size <= weights_size - offset;
 }
+
+// Checks that the inline 'value' attribute has enough data for the element type and shape of the Constant.
+void check_inline_constant_size(const pugi::xml_node& data_node, const std::string& node_type, size_t size) {
+    std::string el_type_str;
+    ov::Shape shape;
+    OPENVINO_ASSERT(getStrAttribute(data_node, "element_type", el_type_str),
+                    "Missing attribute 'element_type' for ",
+                    node_type);
+    OPENVINO_ASSERT(getParameters<size_t>(data_node, "shape", shape), "Missing attribute 'shape' for ", node_type);
+
+    // An empty constant needs no data, even if the product of its other dimensions overflows.
+    if (std::find(shape.begin(), shape.end(), size_t{0}) == shape.end()) {
+        // Like the element type attribute of the operation, as_enum ignores case.
+        const ov::element::Type el_type = ov::as_enum<ov::element::Type_t>(el_type_str);
+        const auto required_size = get_memory_size_safe(el_type, shape);
+        OPENVINO_ASSERT(el_type.is_static() && required_size && size >= *required_size,
+                        "Attribute and shape size are inconsistent for ",
+                        node_type,
+                        " op! Value size: ",
+                        size,
+                        ", element type: ",
+                        el_type,
+                        ", shape: ",
+                        shape);
+    }
+}
 }  // namespace
 
 struct GenericLayerParams {
@@ -807,6 +833,10 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
             OPENVINO_THROW("No attrtibutes defined for ", type, " op!");
 
         if (getStrAttribute(dn, name, value)) {
+            // The opset lookup is case-insensitive, so the layer type "Constant" is also valid.
+            if (name == "value" && (type == "Const" || ov::util::to_lower(type) == "constant")) {
+                check_inline_constant_size(dn, type, value.size());
+            }
             auto buffer = std::make_shared<ov::AlignedBuffer>(value.size());
             auto data = buffer->data_as<char>();
             value.copy(data, value.size());
