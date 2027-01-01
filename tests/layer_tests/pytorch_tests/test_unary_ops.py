@@ -1,6 +1,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,8 @@ OPS = {
     "aten::erfinv": torch.erfinv,
     "aten::exp": torch.exp,
     "aten::exp_": torch.exp_,
+    "aten::exp2": torch.exp2,
+    "aten::exp2_": torch.exp2_,
     "aten::expm1": torch.expm1,
     "aten::expm1_": torch.expm1_,
     "aten::relu": torch.relu,
@@ -103,6 +106,20 @@ class unary_op_out_net(torch.nn.Module):
         return y1, z
 
 
+class unary_op_out_dtype_net(torch.nn.Module):
+    def __init__(self, op, dtype, out_dtype):
+        super().__init__()
+        self.dtype = dtype
+        self.out_dtype = out_dtype
+        self.op = op
+
+    def forward(self, x):
+        x1 = x.to(self.dtype)
+        z = torch.empty_like(x1, dtype=self.out_dtype)
+        y = self.op(x1, out=z)
+        return y, z
+
+
 class unary_func_op_inplace_net(torch.nn.Module):
     def __init__(self, op, dtype):
         super().__init__()
@@ -164,6 +181,7 @@ class TestUnaryOp(PytorchLayerTest):
                                  "aten::erfc",
                                  "aten::erfinv",
                                  "aten::exp",
+                                 "aten::exp2",
                                  "aten::expm1",
                                  "aten::relu",
                                  "aten::relu_",
@@ -214,6 +232,7 @@ class TestUnaryOp(PytorchLayerTest):
                                  "aten::erf_",
                                  "aten::erfc_",
                                  "aten::exp_",
+                                 "aten::exp2_",
                                  "aten::rsqrt_",
                                  "aten::sqrt_",
                                  "aten::expm1_",
@@ -262,6 +281,7 @@ class TestUnaryOp(PytorchLayerTest):
                                  "aten::erfc",
                                  "aten::erfinv",
                                  "aten::exp",
+                                 "aten::exp2",
                                  "aten::expm1",
                                  "aten::relu",
                                  "aten::ceil",
@@ -293,6 +313,17 @@ class TestUnaryOp(PytorchLayerTest):
         self._test(unary_op_out_net(OPS[op_type], dtype), op_type,
                    ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"unit_range": op_type in ("aten::atanh", "aten::erfinv")})
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32])
+    @pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("op_type", ["aten::exp2"])
+    def test_unary_op_out_dtype(self, op_type, out_dtype, dtype, ie_device, precision, ir_version):
+        self.dtype = dtype
+        self._test(unary_op_out_dtype_net(OPS[op_type], dtype, out_dtype), op_type,
+                   ie_device, precision, ir_version)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -334,3 +365,68 @@ class TestUnaryOp(PytorchLayerTest):
         self.dtype = dtype
         self._test(unary_op_complex_net(OPS[op_type], dtype), op_type,
                    ie_device, precision, ir_version)
+
+
+class TestLog1pExpm1Accuracy(PytorchLayerTest):
+    # log1p and expm1 exist to stay accurate for small inputs, where 1 + x and exp(x) round to 1.
+    # The result is divided by x so that it is ~1 for small x and the absolute tolerance of the
+    # comparison cannot hide a result that collapsed to 0 or lost most of its digits.
+    def _prepare_input(self):
+        return (np.array([1e-30, -1e-30, 1e-10, -1e-10, 1e-7, -1e-7, 1e-4, -1e-4, 0.5, -0.5], dtype=np.float32),)
+
+    def create_model(self, op_name, dtype):
+
+        class aten_op_relative(torch.nn.Module):
+            def __init__(self, op, dtype):
+                super().__init__()
+                self.op = op
+                self.dtype = dtype
+
+            def forward(self, x):
+                x = x.to(self.dtype)
+                return self.op(x) / x
+
+        return aten_op_relative(getattr(torch, op_name), dtype), "aten::" + op_name
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    @pytest.mark.parametrize("op_name", ["log1p", "expm1"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_small_values(self, op_name, dtype, ie_device, precision, ir_version):
+        if precision == "FP16":
+            pytest.skip("Values exceed the f16 range")
+        self._test(*self.create_model(op_name, dtype), ie_device, precision, ir_version)
+
+
+class TestLog1pExpm1SpecialValues(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array(self.values, dtype=np.float32),)
+
+    def create_model(self, op_name):
+
+        class aten_op(torch.nn.Module):
+            def __init__(self, op):
+                super().__init__()
+                self.op = op
+
+            def forward(self, x):
+                return self.op(x)
+
+        return aten_op(getattr(torch, op_name)), "aten::" + op_name
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    @pytest.mark.parametrize(("op_name", "values"), [
+        ("log1p", [np.inf, -1.0, -1.5, np.nan, 3e38]),
+        # -87.5, -100 and -103 make exp(x) subnormal, where expm1 must still be exactly -1
+        ("expm1", [np.inf, -np.inf, -87.5, -100.0, -103.0, 80.0]),
+    ])
+    def test_special_values(self, op_name, values, ie_device, precision, ir_version):
+        if precision == "FP16":
+            pytest.skip("Values exceed the f16 range")
+        self.values = values
+        self._test(*self.create_model(op_name), ie_device, precision, ir_version)

@@ -58,6 +58,12 @@ F8_DTYPE_MAP = {
     torch.float8_e5m2: OVType.f8e5m2,
 }
 
+# numpy has no bf16 or f8 types, so their data is viewed as a numpy type of the same width.
+_NUMPY_VIEW_DTYPES = {
+    torch.bfloat16: (torch.float16, OVType.bf16),
+    **{dtype: (torch.uint8, ov_type) for dtype, ov_type in F8_DTYPE_MAP.items()},
+}
+
 
 def torch_tensor_to_ov_const(torch_t: torch.Tensor, shared_memory=True):
     # Memory-free tracing placeholder: emit the original tensor and convert it to FP32 in the graph.
@@ -72,21 +78,17 @@ def torch_tensor_to_ov_const(torch_t: torch.Tensor, shared_memory=True):
     except ImportError:
         log.debug("Failed to import FakeTensor")
 
-    dtype = torch_t.dtype
+    if torch_t.dtype in _NUMPY_VIEW_DTYPES:
+        view_dtype, ov_type = _NUMPY_VIEW_DTYPES[torch_t.dtype]
+        narr = torch_t.contiguous().view(view_dtype).numpy(force=True)
+        tensor = Tensor(narr, torch_t.shape, ov_type)
+        # Constant(tensor) keeps a raw pointer to narr and does not own it.
+        # contiguous() and numpy(force=True) return temporaries for non-contiguous or non-CPU input.
+        shares_caller_memory = shared_memory and narr.ctypes.data == torch_t.data_ptr()
+        return op.Constant(tensor, shared_memory=shares_caller_memory)
+
     torch_t = torch_t.contiguous()
-    if dtype == torch.bfloat16:
-        # reinterpret bfloat16 data as float16 to allow conversion to numpy
-        torch_t = torch_t.view(torch.float16)
-        narr = torch_t.numpy(force=True)
-        tensor = Tensor(narr, torch_t.shape, OVType.bf16)
-        ov_const = op.Constant(tensor, shared_memory=shared_memory)
-    elif dtype in F8_DTYPE_MAP:
-        # reinterpret f8 data as u8 to allow conversion to numpy
-        torch_t = torch_t.view(torch.uint8)
-        narr = torch_t.numpy(force=True)
-        tensor = Tensor(narr, torch_t.shape, F8_DTYPE_MAP[dtype])
-        ov_const = op.Constant(tensor, shared_memory=shared_memory)
-    elif torch_t.is_complex():
+    if torch_t.is_complex():
         narr = torch.view_as_real(torch_t).numpy(force=True)
         # we rely on frontend to mark the constant as complex internally
         ov_const = op.Constant(narr, shared_memory=shared_memory)
@@ -147,6 +149,16 @@ def graph_has_ops(graph, op_types: list) -> bool:
         if res:
             return res
     return res
+
+
+def to_ov_float_type(value):
+    """Convert a torch float dtype (or an OpenVINO type, or None) for a decoder's default_float_type."""
+    if value is None or isinstance(value, OVType):
+        return value
+    ov_type = pt_to_ov_type_map.get(str(value))
+    if not isinstance(ov_type, OVType):
+        raise ValueError(f"default_float_type must be a floating-point dtype, got {value!r}")
+    return ov_type
 
 
 pt_to_ov_type_map = {
@@ -224,6 +236,15 @@ class ModelWrapper(torch.nn.Module):
 """
 
 
+def wrapper_param_str(param: inspect.Parameter) -> str:
+    """Return a parameter as it goes into the wrapper signature.
+
+    The wrapper always passes all its inputs on, so it needs neither the default nor the annotation.
+    Their text is not always valid code, e.g. the default torch.zeros(2) prints as tensor([0., 0.]).
+    """
+    return str(param.replace(annotation=inspect.Parameter.empty, default=inspect.Parameter.empty))
+
+
 def build_wrapper(template, model):
     """Builds a wrapper around the given model using the provided template."""
     result = {}
@@ -262,20 +283,7 @@ def process_dict_inputs(inputs, input_params, model):
     input_params_str = []
 
     for input_name in ordered_inputs:
-        if str(input_params[input_name].annotation).startswith("typing.Union"):
-            filter_custom_args = []
-            for arg in input_params[input_name].annotation.__args__:
-                str_arg = str(arg)
-                is_typing = str_arg.startswith("typing.")
-                is_torch = "torch." in str_arg
-                is_builten = str_arg in (str(int), str(float), str(type(None)))
-                if not (is_typing or is_torch or is_builten):
-                    continue
-                filter_custom_args.append(arg)
-            input_params[input_name].annotation.__args__ = tuple(
-                filter_custom_args)
-        input_sign_str.append(
-            str(input_params[input_name]).replace("NoneType", "None"))
+        input_sign_str.append(wrapper_param_str(input_params[input_name]))
         input_params_str.append(f"{input_name}={input_name}")
 
     wrapper_class = wrapper_template.format(input_sign=", ".join(
@@ -392,7 +400,7 @@ def patch_none_example(model: torch.nn.Module, example):
             sign, param, example_entry, _to_wrap = process_individual_input(arg, arg_name)
             to_wrap = to_wrap or _to_wrap
             if sign is not None:
-                input_sign_str.append(str(input_params[sign]))
+                input_sign_str.append(wrapper_param_str(input_params[sign]))
             input_params_str.append(param)
             if example_entry is not None:
                 new_example.append(example_entry)
@@ -411,7 +419,7 @@ def patch_none_example(model: torch.nn.Module, example):
             sign, param, example_entry, _to_wrap = process_individual_input(arg, arg_name)
             to_wrap = to_wrap or _to_wrap
             if sign is not None:
-                input_sign_str.append(str(input_params[sign]))
+                input_sign_str.append(wrapper_param_str(input_params[sign]))
             input_params_str.append(f"{arg_name}={param}")
             if example_entry is not None:
                 new_example[arg_name] = example_entry

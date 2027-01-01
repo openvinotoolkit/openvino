@@ -18,7 +18,9 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <algorithm>
 
@@ -63,6 +65,25 @@ static size_t get_cpu_ram_size() {
 
 namespace cldnn {
 
+namespace {
+
+// Every engine created in the process; a device's memory in use is the sum over its engines.
+std::mutex live_engines_mutex;
+std::vector<std::weak_ptr<engine>> live_engines;
+
+}  // namespace
+
+void engine::register_engine(const std::shared_ptr<engine>& created) {
+    std::lock_guard<std::mutex> lock(live_engines_mutex);
+    live_engines.erase(std::remove_if(live_engines.begin(),
+                                      live_engines.end(),
+                                      [](const std::weak_ptr<engine>& e) {
+                                          return e.expired();
+                                      }),
+                       live_engines.end());
+    live_engines.push_back(created);
+}
+
 engine::engine(const device::ptr device)
     : _device(device) {}
 
@@ -70,7 +91,7 @@ const device_info& engine::get_device_info() const {
     return _device->get_info();
 }
 
-const device::ptr engine::get_device() const {
+device::ptr engine::get_device() const {
     return _device;
 }
 
@@ -90,7 +111,7 @@ uint64_t engine::get_max_memory_size() const {
     return max_device_mem;
 }
 
-uint64_t engine::get_host_memory_size() const {
+uint64_t engine::get_host_memory_size() {
     return static_cast<uint64_t>(get_cpu_ram_size());
 }
 
@@ -109,6 +130,13 @@ bool engine::can_use_host_usm_zero_copy() const {
     return info.dev_type == cldnn::device_type::integrated_gpu && info.arch >= cldnn::gpu_arch::xe2 && supports_allocation(cldnn::allocation_type::usm_host);
 }
 
+bool engine::keeps_constants_in_device_memory() const {
+    const auto& info = get_device_info();
+    // usm_device memory does not provide performance benefits on integrated Xe2+ platforms
+    return supports_allocation(cldnn::allocation_type::usm_device) && info.has_separate_cache &&
+           (info.arch < cldnn::gpu_arch::xe2 || info.dev_type != cldnn::device_type::integrated_gpu);
+}
+
 allocation_type engine::get_lockable_preferred_memory_allocation_type(bool is_image_layout) const {
     if (!use_unified_shared_memory() || is_image_layout) {
         return get_default_allocation_type();
@@ -117,7 +145,8 @@ allocation_type engine::get_lockable_preferred_memory_allocation_type(bool is_im
     /*
         We do not check device allocation here.
         Device allocation is reserved for buffers of hidden layers.
-        Const buffers are propagated to device if possible.
+        Const buffers are allocated in device memory directly on discrete GPUs, otherwise they are propagated to
+        device if keeps_constants_in_device_memory() is true.
     */
 
     bool support_usm_host = supports_allocation(allocation_type::usm_host);
@@ -243,6 +272,30 @@ std::map<std::string, uint64_t> engine::get_memory_statistics() const {
     return statistics;
 }
 
+std::map<std::string, uint64_t> engine::get_device_memory_statistics(device::ptr device) {
+    std::map<std::string, uint64_t> statistics;
+    for (const auto type : {allocation_type::unknown,
+                            allocation_type::cl_mem,
+                            allocation_type::usm_host,
+                            allocation_type::usm_shared,
+                            allocation_type::usm_device}) {
+        std::ostringstream oss;
+        oss << type;
+        statistics[oss.str()] = 0;
+    }
+    std::lock_guard<std::mutex> lock(live_engines_mutex);
+    for (const auto& weak : live_engines) {
+        const auto e = weak.lock();
+        if (!e || !e->get_device()->is_same(device)) {
+            continue;
+        }
+        for (const auto& [type, bytes] : e->get_memory_statistics()) {
+            statistics[type] += bytes;
+        }
+    }
+    return statistics;
+}
+
 void engine::add_memory_used(uint64_t bytes, allocation_type type) {
     auto idx = static_cast<size_t>(type);
     const auto new_val = _memory_usage_data[idx].fetch_add(bytes) + bytes;
@@ -294,6 +347,7 @@ std::shared_ptr<cldnn::engine> engine::create(engine_types engine_type, runtime_
     default:
         throw std::runtime_error("Invalid engine type");
     }
+    register_engine(ret);
     const auto& info = device->get_info();
     GPU_DEBUG_INFO << "Selected Device: " << info.dev_name << std::endl;
     return ret;
@@ -312,7 +366,7 @@ std::shared_ptr<cldnn::engine> engine::create(engine_types engine_type, runtime_
     return engine::create(engine_type, runtime_type, device);
 }
 
-bool engine::check_allocatable(const layout& layout, allocation_type type) {
+bool engine::check_allocatable(const layout& layout, allocation_type type) const {
     OPENVINO_ASSERT(supports_allocation(type), "[GPU] Unsupported allocation type: ", type);
 
     if (!get_enable_large_allocations()) {

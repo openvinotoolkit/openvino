@@ -28,6 +28,8 @@
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_maxpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_reduce_to_pooling.hpp"
+#include "transformations/op_conversions/linear_attention_decomposition.hpp"
+#include "transformations/op_conversions/multi_head_latent_attention_decomposition.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
 
@@ -140,7 +142,7 @@ std::pair<std::shared_ptr<ov::Model>, Configuration> read_hsm_blob(
                         *requirements);
     }
 
-    auto config = Configuration{properties, Configuration{handler.m_compiled_options, default_cfg, false}};
+    auto config = Configuration{properties, Configuration{handler.m_compile_options, default_cfg, false}};
 
     const bool weightless = handler.m_blob_info->flags & ov::template_plugin::hsm::BlobInfo::weightless;
     auto weights = handler.m_weights;
@@ -242,6 +244,10 @@ void transform_model(const std::shared_ptr<ov::Model>& model) {
 
     // Disabled SDPA transformation, since there is ref SDPA op.
     pass_config->disable<ov::pass::ScaledDotProductAttentionDecomposition>();
+    // Same for MultiHeadLatentAttention: the backend evaluates the op directly.
+    pass_config->disable<ov::pass::MultiHeadLatentAttentionDecomposition>();
+    // Same for LinearAttention.
+    pass_config->disable<ov::pass::LinearAttentionDecomposition>();
 
     // Attach cache manager to PA nodes for KV cache block management
     passManager.register_pass<ov::pass::AttachCacheManagerToPagedAttention>();

@@ -75,6 +75,7 @@ OP_CONVERTER(translate_convolution);
 OP_CONVERTER(translate_convolution_mode);
 OP_CONVERTER(translate_constant_pad_nd);
 OP_CONVERTER(translate_copy_);
+OP_CONVERTER(translate_cosine_similarity);
 OP_CONVERTER(translate_cross);
 OP_CONVERTER(translate_cumsum);
 OP_CONVERTER(translate_diff);
@@ -96,6 +97,7 @@ OP_CONVERTER(translate_erfc);
 OP_CONVERTER(translate_expand);
 OP_CONVERTER(translate_expand_as);
 OP_CONVERTER(translate_exp);
+OP_CONVERTER(translate_exp2);
 OP_CONVERTER(translate_expm1);
 OP_CONVERTER(translate_eye);
 OP_CONVERTER(translate_fake_quantize_per_channel_affine);
@@ -119,6 +121,7 @@ OP_CONVERTER(translate_flatten);
 OP_CONVERTER(translate_flip);
 OP_CONVERTER(translate_floor_divide);
 OP_CONVERTER(translate_fmod);
+OP_CONVERTER(translate_frac);
 OP_CONVERTER(translate_frobenius_norm);
 OP_CONVERTER(translate_full);
 OP_CONVERTER(translate_full_like);
@@ -230,11 +233,16 @@ OP_CONVERTER(translate_quantized_mul);
 OP_CONVERTER(translate_range_length);
 OP_CONVERTER(translate_rad2deg);
 OP_CONVERTER(translate_rand);
+OP_CONVERTER(translate_rand_fx);
 OP_CONVERTER(translate_randperm);
 OP_CONVERTER(translate_randn);
+OP_CONVERTER(translate_randn_fx);
 OP_CONVERTER(translate_randint);
 OP_CONVERTER(translate_rand_like);
+OP_CONVERTER(translate_rand_like_fx);
 OP_CONVERTER(translate_randn_like);
+OP_CONVERTER(translate_randn_like_fx);
+OP_CONVERTER(translate_ravel);
 OP_CONVERTER(translate_reciprocal);
 OP_CONVERTER(translate_reflection_pad_nd);
 OP_CONVERTER(translate_relu6);
@@ -264,6 +272,7 @@ OP_CONVERTER(translate_sign);
 OP_CONVERTER(translate_size);
 OP_CONVERTER(translate_slice);
 OP_CONVERTER(translate_softmax);
+OP_CONVERTER(translate_softplus);
 OP_CONVERTER(translate_sort);
 OP_CONVERTER(translate_split_with_sizes);
 OP_CONVERTER(translate_square);
@@ -276,7 +285,9 @@ OP_CONVERTER(translate_svd);
 OP_CONVERTER(translate_sub);
 OP_CONVERTER(translate_sub_);
 OP_CONVERTER(translate_sum);
+OP_CONVERTER(translate_sym_float);
 OP_CONVERTER(translate_t);
+OP_CONVERTER(translate_mT);
 OP_CONVERTER(translate_take_along_dim);
 OP_CONVERTER(translate_to);
 OP_CONVERTER(translate_topk);
@@ -285,6 +296,7 @@ OP_CONVERTER(translate_transpose);
 OP_CONVERTER(translate_tril);
 OP_CONVERTER(translate_triu);
 OP_CONVERTER(translate_trunc);
+OP_CONVERTER(translate_trunc_to_int);
 OP_CONVERTER(translate_type_as);
 OP_CONVERTER(translate_tuple_index);
 OP_CONVERTER(translate_tuple_unpack);
@@ -306,6 +318,8 @@ OP_CONVERTER(translate_view_as_complex);
 OP_CONVERTER(translate_view_as_real);
 OP_CONVERTER(translate_weight_norm);
 OP_CONVERTER(translate_where);
+OP_CONVERTER(translate_xlogy);
+OP_CONVERTER(translate_xlogy_);
 OP_CONVERTER(translate_zeros);
 OP_CONVERTER(translate_zeros_like);
 OP_CONVERTER(translate_quantized_cat);
@@ -359,6 +373,7 @@ OP_CONVERTER(translate_softmax_fx);
 OP_CONVERTER(translate_stack_fx);
 OP_CONVERTER(translate_sum_fx);
 OP_CONVERTER(translate_std_fx);
+OP_CONVERTER(translate_std_mean_fx);
 OP_CONVERTER(translate_to_fx);
 OP_CONVERTER(translate_quantize_per_channel_fx);
 OP_CONVERTER(translate_quantize_per_tensor_fx);
@@ -378,6 +393,13 @@ OP_CONVERTER(translate_embedding_ct);
 OP_CONVERTER(translate_linear_ext);
 OP_CONVERTER(translate_linear_gptq);
 }  // namespace op
+
+// Translators of custom operations registered by integrations (torch.compile vLLM path). They may produce
+// internal operations, so the converted model can't always be serialized.
+namespace op::ext {
+OP_CONVERTER(translate_gdn_attention);
+OP_CONVERTER(translate_paged_attention);
+}  // namespace op::ext
 
 // Supported ops for TorchScript
 const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
@@ -505,6 +527,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::cos_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cos>>},
         {"aten::cosh", op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Cosh>, 1>},
         {"aten::cosh_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cosh>>},
+        {"aten::cosine_similarity", op::translate_cosine_similarity},
         {"aten::cross", op::translate_cross},
         {"aten::cumsum", op::translate_cumsum},
         {"aten::diff", op::translate_diff},
@@ -531,6 +554,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
          op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<ov::op::v17::ErfInv>, 1>},
         {"aten::exp", op::optional_out<op::translate_exp, 1>},
         {"aten::exp_", op::inplace_op<op::translate_exp>},
+        {"aten::exp2", op::optional_out<op::translate_exp2, 1>},
+        {"aten::exp2_", op::inplace_op<op::translate_exp2>},
         {"aten::expand", op::translate_expand},
         {"aten::expand_copy", op::translate_expand},
         {"aten::expand_as", op::translate_expand_as},
@@ -560,6 +585,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::floor_divide", op::translate_floor_divide},
         {"aten::floordiv", op::translate_floor_divide},
         {"aten::fmod", op::translate_fmod},
+        {"aten::frac", op::optional_out<op::translate_frac, 1>},
+        {"aten::frac_", op::inplace_op<op::translate_frac>},
         {"aten::frobenius_norm", op::translate_frobenius_norm},
         {"aten::full", op::translate_full},
         {"aten::full_like", op::translate_full_like},
@@ -702,6 +729,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::randint", op::translate_randint},
         {"aten::randn", op::translate_randn},
         {"aten::randn_like", op::translate_randn_like},
+        {"aten::ravel", op::translate_ravel},
         {"aten::real", common_translators::translate_real},
         {"aten::reciprocal", op::optional_out<op::translate_reciprocal, 1>},
         {"aten::reciprocal_", op::inplace_op<op::translate_reciprocal>},
@@ -757,10 +785,11 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::size", op::translate_size},
         {"aten::slice", op::quantizable_op<op::translate_slice>},
         {"aten::softmax", op::translate_softmax},
-        {"aten::softplus", op::translate_1to1_match_1_inputs<opset10::SoftPlus>},
+        {"aten::softplus", op::translate_softplus},
         {"aten::sort", op::translate_sort},
         {"aten::special_expit",
          op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Sigmoid>, 1>},
+        {"aten::special_xlogy", op::translate_xlogy},
         // aten::split - Supported in limited set of patterns
         {"aten::split_with_sizes", op::translate_split_with_sizes},
         {"aten::split_with_sizes_copy", op::translate_split_with_sizes},
@@ -779,6 +808,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::svd", op::translate_svd},
         {"aten::swapaxes", op::quantizable_op<op::translate_transpose>},
         {"aten::t", op::translate_t},
+        {"aten::mT", op::translate_mT},
         {"aten::take_along_dim", op::translate_take_along_dim},
         {"aten::tan", op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Tan>, 1>},
         {"aten::tan_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Tan>>},
@@ -818,6 +848,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::vstack", op::translate_vstack},
         {"aten::wait", op::skip_node},
         {"aten::where", op::translate_where},
+        {"aten::xlogy", op::translate_xlogy},
+        {"aten::xlogy_", op::translate_xlogy_},
         {"aten::zero", op::translate_zeros_like},
         {"aten::zeros", op::translate_zeros},
         {"aten::zeros_like", op::translate_zeros_like},
@@ -873,9 +905,11 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"<built-in function add>", op::translate_add},
         {"<built-in function floordiv>", op::translate_floor_divide},
         {"<built-in function getitem>", op::translate_getitem},  // TODO: Check if there is any other way to handle this
+        {"<built-in function mod>", op::translate_remainder},
         {"<built-in function mul>", op::translate_mul},
         {"<built-in function neg>", op::translate_neg},
         {"<built-in function sub>", op::translate_sub},
+        {"<built-in function trunc>", op::translate_trunc_to_int},
         {"aten._adaptive_avg_pool1d.default", op::translate_adaptive_avg_pool1d},
         {"aten._adaptive_avg_pool2d.default", op::translate_adaptive_avg_pool2d},
         {"aten._adaptive_avg_pool3d.default", op::translate_adaptive_avg_pool3d},
@@ -916,12 +950,14 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.cat.default", op::translate_cat_fx},
         {"aten.chunk.default", op::translate_list_view_fx},
         {"aten.copy.default", op::translate_copy_fx},
+        {"aten.cosine_similarity.default", op::translate_cosine_similarity},
         {"aten.cumsum.default", op::translate_cumsum_fx},
         {"aten.detach_.default", op::skip_node},
         {"aten.div.Scalar", op::translate_div_fx},
         {"aten.div.Tensor", op::translate_div_fx},
         {"aten.div.Tensor_mode", op::translate_div_fx},
         {"aten.div_.Tensor", op::translate_div_fx_},
+        {"aten.div_.Tensor_mode", op::translate_div_fx_},
         {"aten.empty_like.default", op::translate_zeros_like_fx},
         {"aten.empty.memory_format", op::translate_empty_fx},
         {"aten.eye.default", op::translate_eye_fx},
@@ -957,7 +993,16 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.ones_like.default", op::translate_ones_like_fx},
         {"aten.prod.default", op::translate_prod_fx},
         {"aten.prod.dim_int", op::translate_prod_fx},
+        {"aten.rand.default", op::translate_rand_fx},
+        {"aten.rand.out", op::translate_rand_fx},
+        {"aten.rand_like.default", op::translate_rand_like_fx},
+        {"aten.rand_like.out", op::translate_rand_like_fx},
+        {"aten.randn.default", op::translate_randn_fx},
+        {"aten.randn.out", op::translate_randn_fx},
+        {"aten.randn_like.default", op::translate_randn_like_fx},
+        {"aten.randn_like.out", op::translate_randn_like_fx},
         {"aten.repeat.default", op::translate_repeat_fx},
+        {"aten.round.decimals", op::translate_round},
         {"aten.rsub.Scalar", op::translate_rsub_fx},
         {"aten.rsub.Tensor", op::translate_rsub_fx},
         {"aten.select_scatter.default", op::translate_select_scatter_fx},
@@ -967,9 +1012,11 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.split.Tensor", op::translate_list_view_fx},
         {"aten.stack.default", op::translate_stack_fx},
         {"aten.std.correction", op::translate_std_fx},
+        {"aten.std_mean.correction", op::translate_std_mean_fx},
         {"aten.sum.default", op::translate_sum_fx},
         {"aten.sum.dim_IntList", op::translate_sum_fx},
         {"aten.sym_size.int", op::translate_size},
+        {"torch.sym_float", op::translate_sym_float},
         {"aten.tensor_split.indices", op::translate_list_view_fx},
         {"aten.tensor_split.sections", op::translate_list_view_fx},
         {"aten.to.dtype_layout", op::translate_to_fx},
@@ -978,6 +1025,10 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.unsqueeze_copy.default", op::translate_1to1_match_2_inputs<opset10::Unsqueeze>},
         {"aten.var.correction", op::translate_var_fx},
         {"aten.var_mean.correction", op::translate_var_mean_fx},
+        {"aten.xlogy.Tensor", op::translate_xlogy},
+        {"aten.xlogy.Scalar_Self", op::translate_xlogy},
+        {"aten.xlogy.Scalar_Other", op::translate_xlogy},
+        {"aten.special_xlogy.default", op::translate_xlogy},
         {"aten.zero.default", op::translate_zeros_like_fx},
         {"aten.zeros.default", op::translate_zeros_fx},
         {"aten.zeros.out", op::translate_zeros_fx},
@@ -985,6 +1036,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.zeros_like.default", op::translate_zeros_like_fx},
         {"get_attr", op::translate_constant},
         {"scalar_tensor.default", op::translate_scalar_tensor_fx},
+        {"torch.sym_min", op::translate_minimum},
+        {"torch.sym_max", op::translate_maximum},
         {"torchvision.deform_conv2d.default", op::translate_deform_conv},
         {"torchvision.nms.default", op::translate_nms},
         {"torchvision.roi_align.default", op::translate_roi_align},
@@ -1000,6 +1053,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"ov_ext.ct_gemm.default", op::translate_linear_ct},
         {"ov_ext.ct_embedding.default", op::translate_embedding_ct},
         {"ov_ext.gptq_gemm.default", op::translate_linear_gptq},
+        {"ov_ext.gdn_attention.default", op::ext::translate_gdn_attention},
+        {"ov_ext.paged_attention.default", op::ext::translate_paged_attention},
         // Higher-order operations from torch.export (torch.cond, torch.while_loop, etc.)
         {"cond", op::translate_cond_fx},
         {"while_loop", op::translate_while_loop_fx},

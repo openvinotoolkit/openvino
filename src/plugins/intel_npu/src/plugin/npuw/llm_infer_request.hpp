@@ -37,6 +37,7 @@ struct LLMContinuedPrefillTestAccess;
 struct LLMLongRopeModeTestAccess;
 struct LLMSwaCacheTestAccess;
 struct LLMNoPositionIdsTestAccess;
+struct LLMBlockKvTestAccess;
 }  // namespace npuw
 }  // namespace test
 }  // namespace ov
@@ -58,6 +59,8 @@ protected:
     void prepare_for_new_conversation(int64_t prompt_length);
     void apply_lora();
     void clear_chunk_prefill_kv_cache();
+    int64_t get_external_stored_tokens() const;
+    void publish_stored_tokens(int64_t num_tokens);
     void copy_kvcache();
     void update_kvcache_for(std::shared_ptr<ov::IAsyncInferRequest> request,
                             const PortsMap& in_ports,
@@ -98,6 +101,7 @@ protected:
                                ov::SoPtr<ov::ITensor> position_ids,
                                ov::SoPtr<ov::ITensor> token_type_ids,
                                ov::SoPtr<ov::ITensor> per_layer_inputs,
+                               ov::SoPtr<ov::ITensor> ngram_embeddings,
                                ov::SoPtr<ov::ITensor> visual_pos_masks,
                                ov::SoPtr<ov::ITensor> deepstack_visual_embeds);
     PrefixCachingHelper* get_prefix_caching_helper(const ov::SoPtr<ov::ITensor>& position_ids);
@@ -113,6 +117,7 @@ protected:
                              ov::SoPtr<ov::ITensor> position_ids,
                              ov::SoPtr<ov::ITensor> token_type_ids,
                              ov::SoPtr<ov::ITensor> per_layer_inputs,
+                             ov::SoPtr<ov::ITensor> ngram_embeddings,
                              ov::SoPtr<ov::ITensor> visual_pos_masks,
                              ov::SoPtr<ov::ITensor> deepstack_visual_embeds);
 
@@ -121,13 +126,15 @@ protected:
                        ov::SoPtr<ov::ITensor> position_ids,
                        ov::SoPtr<ov::ITensor> token_type_ids,
                        ov::SoPtr<ov::ITensor> per_layer_inputs,
+                       ov::SoPtr<ov::ITensor> ngram_embeddings,
                        ov::SoPtr<ov::ITensor> visual_pos_masks,
                        ov::SoPtr<ov::ITensor> deepstack_visual_embeds);
 
     void infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                         ov::SoPtr<ov::ITensor> attention_mask,
                         ov::SoPtr<ov::ITensor> position_ids,
-                        ov::SoPtr<ov::ITensor> per_layer_inputs);
+                        ov::SoPtr<ov::ITensor> per_layer_inputs,
+                        ov::SoPtr<ov::ITensor> ngram_embeddings);
 
     // Picks the LongRoPE mode for this call from position_ids, points the stage's
     // npuw_lr_cos/npuw_lr_sin inputs at that mode's coefficients, and - when the choice
@@ -210,6 +217,9 @@ protected:
     std::vector<std::string> m_lincache_past_names;
     std::vector<std::string> m_swa_past_names;
 
+    // QSA key block size, 0 without QSA states. Read from the incomplete_index_key state, [N, r - 1, Di].
+    uint32_t m_qsa_key_block_size = 0u;
+
     // NB: It can be either input_ids(LLM) or inputs_embeds(VLM)
     std::string m_input_ids_name;
 
@@ -281,6 +291,7 @@ protected:
     friend struct ov::test::npuw::LLMLongRopeModeTestAccess;
     friend struct ov::test::npuw::LLMSwaCacheTestAccess;
     friend struct ov::test::npuw::LLMNoPositionIdsTestAccess;
+    friend struct ov::test::npuw::LLMBlockKvTestAccess;
 };
 
 }  // namespace npuw

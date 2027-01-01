@@ -157,8 +157,8 @@ bool Matcher::match_arguments(Node* pattern_node, const std::shared_ptr<Node>& g
     }
 
     if (ov::op::util::is_commutative(graph_node)) {
-        // TODO: [nikolayk] we don't really have to use lexicographically-based perms,
-        // heap's algo should be faster
+        // Lexicographic order is kept on purpose: the first matching permutation decides operand bindings,
+        // and order-sensitive patterns broke when this enumerated with Heap's algorithm instead.
         std::sort(begin(pattern_args),
                   end(pattern_args),
                   [](const ov::Output<ov::Node>& n1, const ov::Output<ov::Node>& n2) {

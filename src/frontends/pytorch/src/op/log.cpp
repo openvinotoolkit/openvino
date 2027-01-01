@@ -10,10 +10,15 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/is_inf.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
-#include "openvino/op/sigmoid.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/softplus.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "utils.hpp"
@@ -24,13 +29,11 @@ using namespace ov::op;
 
 std::shared_ptr<ov::Node> translate_log_sigmoid_common(const NodeContext& context) {
     num_inputs_check(context, 1, 1);
-    auto op_vector = op::translate_1to1_match_1_inputs_with_fp32_type_alignment<v0::Sigmoid>(context);
-    PYTORCH_OP_CONVERSION_CHECK(op_vector.size() == 1,
-                                "Expected exactly one element in the vector. Got: ",
-                                op_vector.size());
-    auto sigmoid = op_vector[0];
-    auto log = context.mark_node(std::make_shared<v0::Log>(sigmoid));
-    return log;
+    auto x = get_input_with_floating_type(context, 0);
+    // log(sigmoid(x)) = -softplus(-x). Computing sigmoid first rounds it to 0 for large negative x, which gives -inf.
+    auto neg_x = context.mark_node(std::make_shared<v0::Negative>(x));
+    auto softplus = context.mark_node(std::make_shared<v4::SoftPlus>(neg_x));
+    return context.mark_node(std::make_shared<v0::Negative>(softplus));
 };
 
 OutputVector translate_log_sigmoid(const NodeContext& context) {
@@ -114,7 +117,17 @@ OutputVector translate_log1p(const NodeContext& context) {
     one = context.mark_node(std::make_shared<v1::ConvertLike>(one, x));
     auto x_plus_one = context.mark_node(std::make_shared<v1::Add>(x, one));
     auto log = context.mark_node(std::make_shared<v0::Log>(x_plus_one));
-    return {log};
+    // log(1 + x) loses all precision for small x, because 1 + x rounds to 1. Compensate the rounding error of
+    // u = 1 + x as log(u) * (x / (u - 1)), and return x itself where u rounds to exactly 1.
+    auto u_minus_one = context.mark_node(std::make_shared<v1::Subtract>(x_plus_one, one));
+    auto scale = context.mark_node(std::make_shared<v1::Divide>(x, u_minus_one));
+    Output<Node> log1p = context.mark_node(std::make_shared<v1::Multiply>(log, scale));
+    auto u_is_one = context.mark_node(std::make_shared<v1::Equal>(x_plus_one, one));
+    log1p = context.mark_node(std::make_shared<v1::Select>(u_is_one, x, log1p));
+    // log1p(+inf) = +inf, while the formula above gives inf / inf = nan.
+    auto x_is_pos_inf = context.mark_node(std::make_shared<v10::IsInf>(x, v10::IsInf::Attributes(false, true)));
+    log1p = context.mark_node(std::make_shared<v1::Select>(x_is_pos_inf, x, log1p));
+    return {log1p};
 };
 
 }  // namespace ov::frontend::pytorch::op

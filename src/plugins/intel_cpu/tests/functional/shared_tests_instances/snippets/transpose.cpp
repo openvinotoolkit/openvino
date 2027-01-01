@@ -4,6 +4,7 @@
 
 #include "snippets/transpose.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -11,6 +12,12 @@ namespace snippets {
 
 
 namespace {
+
+#if defined(OPENVINO_ARCH_X86_64)
+const bool snippets_available = ov::with_cpu_x86_avx2();
+#else
+const bool snippets_available = true;
+#endif
 
 const std::vector<InputShape> input_shapes_3D = {
     {{}, {{3, 5, 13}}},
@@ -40,7 +47,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Transpose_3D, Transpose,
                              ::testing::ValuesIn(input_shapes_3D),
                              ::testing::ValuesIn(orders_3D),
                              ::testing::Values(1), // Transpose
-                             ::testing::Values(1), // Tokenized Transpose
+                             ::testing::Values(snippets_available ? 1 : 0),
                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
                      Transpose::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Transpose_4D, Transpose,
@@ -48,7 +55,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Transpose_4D, Transpose,
                              ::testing::ValuesIn(input_shapes_4D),
                              ::testing::ValuesIn(orders_4D),
                              ::testing::Values(1), // Transpose
-                             ::testing::Values(1), // Tokenized Transpose
+                             ::testing::Values(snippets_available ? 1 : 0),
                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
                      Transpose::getTestCaseName);
 
@@ -70,8 +77,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_TransposeMul, TransposeMul,
                          ::testing::Combine(
                                  ::testing::ValuesIn(inputShapesPair),
                                  ::testing::Values(std::vector<int> {0, 2, 3, 1}),
-                                 ::testing::Values(1), // Transpose
-                                 ::testing::Values(1), // Tokenized Transpose
+                                 ::testing::Values(snippets_available ? 1 : 2),
+                                 ::testing::Values(snippets_available ? 1 : 0),
                                  ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          TransposeMul::getTestCaseName);
 

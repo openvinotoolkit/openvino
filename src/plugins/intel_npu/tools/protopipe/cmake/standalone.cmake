@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache 2.0
 #
 
-set(CMAKE_CXX_STANDARD 17)
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD 20)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if("${CMAKE_BUILD_TYPE}" STREQUAL "")
@@ -12,7 +14,7 @@ endif()
 
 find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 find_package(Threads REQUIRED)
-find_package(OpenCV 4.9.0 REQUIRED COMPONENTS gapi)
+find_package(OpenCV 4.13.0 REQUIRED COMPONENTS gapi)
 
 find_package(yaml-cpp QUIET)
 find_package(gflags QUIET)

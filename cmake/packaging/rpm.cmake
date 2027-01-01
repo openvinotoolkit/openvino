@@ -105,6 +105,7 @@ macro(ov_cpack_settings)
         2026.3.0
         2026.4.0
         2026.5.0
+        2026.5.1
         )
 
     ov_check_conflicts_versions(conflicting_versions)
@@ -153,6 +154,15 @@ macro(ov_cpack_settings)
         set(CPACK_RPM_HETERO_PACKAGE_NAME "libopenvino-hetero-plugin-${cpack_name_ver}")
         _ov_add_package(plugin_packages hetero)
         set(hetero_copyright "generic")
+    endif()
+
+    # model parallel
+    if(ENABLE_MP)
+        set(CPACK_COMPONENT_MP_DESCRIPTION "OpenVINO Model Parallel software plugin")
+        set(CPACK_RPM_MP_PACKAGE_REQUIRES "${core_package}")
+        set(CPACK_RPM_MP_PACKAGE_NAME "libopenvino-mp-plugin-${cpack_name_ver}")
+        _ov_add_package(plugin_packages mp)
+        set(mp_copyright "generic")
     endif()
 
     # auto batch
