@@ -458,6 +458,56 @@ TEST_F(GGUFParser, GeneralAlignmentAcceptsScalarU32) {
     EXPECT_EQ(alignment.data<const uint32_t>()[0], 32u);
 }
 
+TEST_F(GGUFParser, TensorOffsetAcceptsDefaultAlignedOffset) {
+    GgufWriter writer;
+    writer.kv_str("general.architecture", "llama");
+    writer.kv_u32("general.alignment", 32);
+    writer.set_alignment(32);
+    writer.tensor_at_offset("token_embd.weight", {1}, {1.0f}, 0);
+    ASSERT_TRUE(writer.write(m_path));
+
+    const auto loaded = get_gguf_data(m_path);
+    EXPECT_EQ(std::get<1>(loaded).at("token_embd.weight").data.data<const float>()[0], 1.0f);
+}
+
+TEST_F(GGUFParser, TensorOffsetRejectsUnalignedOffset) {
+    GgufWriter writer;
+    writer.kv_str("general.architecture", "llama");
+    writer.kv_u32("general.alignment", 32);
+    writer.set_alignment(32);
+    writer.tensor_at_offset("token_embd.weight", {1}, {1.0f}, 1);
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("offset 1 is not aligned to general.alignment 32"));
+}
+
+TEST_F(GGUFParser, TensorOffsetEnforcesNonDefaultAlignment) {
+    GgufWriter writer;
+    writer.kv_str("general.architecture", "llama");
+    writer.kv_u32("general.alignment", 64);
+    writer.set_alignment(64);
+    writer.tensor_at_offset("token_embd.weight", {1}, {1.0f}, 32);
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("offset 32 is not aligned to general.alignment 64"));
+}
+
+TEST_F(GGUFParser, TensorOffsetAcceptsNonzeroAlignedOffset) {
+    GgufWriter writer;
+    writer.kv_str("general.architecture", "llama");
+    writer.kv_u32("general.alignment", 64);
+    writer.set_alignment(64);
+    writer.tensor_at_offset("token_embd.weight", {1}, {1.0f}, 64);
+    ASSERT_TRUE(writer.write(m_path));
+
+    const auto loaded = get_gguf_data(m_path);
+    EXPECT_EQ(std::get<1>(loaded).at("token_embd.weight").data.data<const float>()[0], 1.0f);
+}
+
 TEST_F(GGUFParser, GeneralAlignmentRejectsBoolean) {
     GgufWriter writer;
     writer.kv_bool("general.alignment", true);
