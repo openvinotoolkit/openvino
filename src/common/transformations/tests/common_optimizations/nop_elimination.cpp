@@ -1485,7 +1485,7 @@ public:
 TEST_P(SequenceSplitConcatNotEliminated, CompareWithOriginal) {
     const auto& p = GetParam();
     const size_t input_size = 4, hidden_size = 2;
-    auto data = make_shared<v0::Parameter>(element::f32, PartialShape{p.batch, p.seq_len, input_size});
+    auto data = make_shared<v0::Parameter>(element::f32, PartialShape{ov::Dimension(p.batch), p.seq_len, input_size});
     auto H = make_shared<v0::Parameter>(element::f32, Shape{p.batch, 1, hidden_size});
     auto seq_lengths = make_shared<v0::Parameter>(element::i64, Shape{p.batch});
     auto W = v0::Constant::create(element::f32, Shape{1, 3 * hidden_size, input_size}, {1.f});
