@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
+#include <numeric>
 #include <openvino/core/model.hpp>
 #include <openvino/pass/manager.hpp>
 #include <transformations/common_optimizations/sdpa_fusion.hpp>
@@ -1711,3 +1713,186 @@ TEST_F(TransformationTestsF, SDPAFusionTest_SplitAttention_WrongSoftmaxAxisNoFus
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
+
+// The mask or scale comes from the second output of a Split whose outputs have the same shape, so only the output
+// port tells them apart. The fused SDPA must read the same output as the original graph.
+enum class SDPAPattern : std::uint8_t { Plain, Sinks };
+enum class SplitFeeds : std::uint8_t { Mask, Scale, KeyScale };
+// The node that SDPAFusion inserts in front of the mask or scale to align its rank.
+enum class RankAlign : std::uint8_t { None, Unsqueeze0, Squeeze0, ReshapeTo1D };
+
+struct SDPAMultiOutputInputParams {
+    std::string name;
+    SDPAPattern pattern;
+    SplitFeeds feeds;
+    Shape split_input_shape;
+    int64_t split_axis;
+    RankAlign align;
+};
+
+struct SDPAMultiOutputInputs {
+    shared_ptr<v0::Parameter> q, k, v, sinks;
+    Output<Node> mask, scale;
+    ParameterVector params;
+};
+
+static SDPAMultiOutputInputs make_multi_output_inputs(const SDPAMultiOutputInputParams& p) {
+    SDPAMultiOutputInputs in;
+    in.q = make_shared<v0::Parameter>(f32, Shape{1, 2, 3, 4});
+    in.k = make_shared<v0::Parameter>(f32, Shape{1, 2, 5, 4});
+    in.v = make_shared<v0::Parameter>(f32, Shape{1, 2, 5, 4});
+    auto split_input = make_shared<v0::Parameter>(f32, p.split_input_shape);
+    auto split = make_shared<v1::Split>(split_input, v0::Constant::create(i64, Shape{}, {p.split_axis}), 2);
+    in.params = {in.q, in.k, in.v, split_input};
+    if (p.feeds == SplitFeeds::Mask) {
+        in.mask = split->output(1);
+    } else {
+        in.scale = split->output(1);
+        if (p.pattern == SDPAPattern::Sinks) {
+            // SDPAFusionMatcherSinks needs a mask.
+            auto mask = make_shared<v0::Parameter>(f32, Shape{3, 5});
+            in.params.push_back(mask);
+            in.mask = mask;
+        }
+    }
+    if (p.pattern == SDPAPattern::Sinks) {
+        in.sinks = make_shared<v0::Parameter>(f32, Shape{1, 2, 1, 1});
+        in.params.push_back(in.sinks);
+    }
+    return in;
+}
+
+static shared_ptr<Model> get_multi_output_input_model(const SDPAMultiOutputInputParams& p) {
+    const auto in = make_multi_output_inputs(p);
+    Output<Node> k = in.k;
+    if (p.feeds == SplitFeeds::KeyScale) {
+        k = make_shared<v1::Multiply>(k, in.scale);
+    }
+    Output<Node> scores = make_shared<v0::MatMul>(in.q, k, false, true);
+    if (p.feeds == SplitFeeds::Scale) {
+        scores = make_shared<v1::Multiply>(scores, in.scale);
+    }
+    if (in.mask.get_node()) {
+        scores = make_shared<v1::Add>(scores, in.mask);
+    }
+    if (in.sinks) {
+        auto sinks_broadcast = make_shared<op::v3::Broadcast>(in.sinks,
+                                                              v0::Constant::create(i64, Shape{4}, {1, 2, 3, 1}),
+                                                              op::BroadcastType::BIDIRECTIONAL);
+        scores = make_shared<v0::Concat>(OutputVector{scores, sinks_broadcast}, -1);
+        auto scores_max = make_shared<v1::ReduceMax>(scores, v0::Constant::create(i64, Shape{1}, {-1}), true);
+        scores = make_shared<v1::Subtract>(scores, scores_max);
+    }
+    Output<Node> probs = make_shared<op::v8::Softmax>(scores, -1);
+    if (in.sinks) {
+        probs = make_shared<op::v8::Slice>(probs,
+                                           v0::Constant::create(i64, Shape{1}, {0}),
+                                           v0::Constant::create(i64, Shape{1}, {-1}),
+                                           v0::Constant::create(i64, Shape{1}, {1}),
+                                           v0::Constant::create(i64, Shape{1}, {3}));
+    }
+    auto attention = make_shared<v0::MatMul>(probs, in.v);
+    return make_shared<Model>(OutputVector{attention}, in.params);
+}
+
+static shared_ptr<Model> get_multi_output_input_model_ref(const SDPAMultiOutputInputParams& p) {
+    const auto in = make_multi_output_inputs(p);
+    Output<Node> mask = in.mask.get_node() ? in.mask : v0::Constant::create(f32, Shape{}, {0.0f});
+    Output<Node> scale = in.scale.get_node() ? in.scale : v0::Constant::create(f32, Shape{}, {1.0f});
+    Output<Node>& aligned = p.feeds == SplitFeeds::Mask ? mask : scale;
+    switch (p.align) {
+    case RankAlign::Unsqueeze0:
+        aligned = make_shared<v0::Unsqueeze>(aligned, v0::Constant::create(i64, Shape{1}, {0}));
+        break;
+    case RankAlign::Squeeze0:
+        aligned = make_shared<v0::Squeeze>(aligned, v0::Constant::create(i64, Shape{1}, {0}));
+        break;
+    case RankAlign::ReshapeTo1D:
+        aligned = make_shared<v1::Reshape>(aligned, v0::Constant::create(i64, Shape{1}, {1}), false);
+        break;
+    case RankAlign::None:
+        break;
+    }
+    shared_ptr<Node> sdpa;
+    if (in.sinks) {
+        sdpa = make_shared<op::v13::ScaledDotProductAttention>(in.q, in.k, in.v, mask, scale, in.sinks, false);
+    } else {
+        sdpa = make_shared<op::v13::ScaledDotProductAttention>(in.q, in.k, in.v, mask, scale, false);
+    }
+    return make_shared<Model>(OutputVector{sdpa}, in.params);
+}
+
+class SDPAFusionMultiOutputInput : public TransformationTestsF, public WithParamInterface<SDPAMultiOutputInputParams> {
+public:
+    SDPAFusionMultiOutputInput() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+        // Inference also checks that the fused SDPA reads the values of the original output.
+        comparator.enable(FunctionsComparator::CmpValues::ACCURACY);
+    }
+
+    static std::string getTestCaseName(const TestParamInfo<SDPAMultiOutputInputParams>& info) {
+        return info.param.name;
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& p = GetParam();
+        if (p.align == RankAlign::ReshapeTo1D) {
+            // The Reshape that SDPAFusion inserts for a scale of rank > 1 has no rt_info.
+            disable_rt_info_check();
+        }
+        model = get_multi_output_input_model(p);
+        model_ref = get_multi_output_input_model_ref(p);
+        manager.register_pass<ov::pass::SDPAFusion>();
+    }
+};
+
+TEST_P(SDPAFusionMultiOutputInput, KeepsOutputIndex) {}
+
+// The cases with a rank alignment already kept the output index before, through the inserted node.
+INSTANTIATE_TEST_SUITE_P(
+    SDPAFusion,
+    SDPAFusionMultiOutputInput,
+    ::testing::Values(
+        SDPAMultiOutputInputParams{"Mask2D", SDPAPattern::Plain, SplitFeeds::Mask, Shape{6, 5}, 0, RankAlign::None},
+        SDPAMultiOutputInputParams{"Mask3D", SDPAPattern::Plain, SplitFeeds::Mask, Shape{2, 6, 5}, 1, RankAlign::None},
+        SDPAMultiOutputInputParams{"Scale1D", SDPAPattern::Plain, SplitFeeds::Scale, Shape{2}, 0, RankAlign::None},
+        SDPAMultiOutputInputParams{"KeyScale1D",
+                                   SDPAPattern::Plain,
+                                   SplitFeeds::KeyScale,
+                                   Shape{2},
+                                   0,
+                                   RankAlign::None},
+        SDPAMultiOutputInputParams{"Sinks_Mask2D",
+                                   SDPAPattern::Sinks,
+                                   SplitFeeds::Mask,
+                                   Shape{6, 5},
+                                   0,
+                                   RankAlign::None},
+        SDPAMultiOutputInputParams{"Sinks_Scale1D",
+                                   SDPAPattern::Sinks,
+                                   SplitFeeds::Scale,
+                                   Shape{2},
+                                   0,
+                                   RankAlign::None},
+        SDPAMultiOutputInputParams{"Mask1D_Unsqueezed",
+                                   SDPAPattern::Plain,
+                                   SplitFeeds::Mask,
+                                   Shape{10},
+                                   0,
+                                   RankAlign::Unsqueeze0},
+        SDPAMultiOutputInputParams{"Mask4D_Squeezed",
+                                   SDPAPattern::Plain,
+                                   SplitFeeds::Mask,
+                                   Shape{2, 2, 3, 5},
+                                   0,
+                                   RankAlign::Squeeze0},
+        SDPAMultiOutputInputParams{"Scale2D_Reshaped",
+                                   SDPAPattern::Plain,
+                                   SplitFeeds::Scale,
+                                   Shape{2, 1},
+                                   0,
+                                   RankAlign::ReshapeTo1D}),
+    SDPAFusionMultiOutputInput::getTestCaseName);
