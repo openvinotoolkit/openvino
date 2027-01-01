@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Copyright (C) 2026 FUJITSU LIMITED
@@ -152,6 +152,16 @@ namespace intel {
 
 sycl_kernel_builder::sycl_kernel_builder(const sycl_device& device)
     : _device(device) {}
+
+bool sycl_kernel_builder::supports_opencl_c_2_0(const ::sycl::device& device) {
+    try {
+        std::string log;
+        opencl_c_to_spirv(cl20_probe, "-cl-std=CL2.0", query_device_ip_version(device), log);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
 
     void sycl_kernel_builder::build_kernels(
         const void* src, size_t src_bytes, KernelFormat src_format,

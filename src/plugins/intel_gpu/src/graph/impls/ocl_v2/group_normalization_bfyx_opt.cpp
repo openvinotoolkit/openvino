@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "group_normalization_bfyx_opt.hpp"
@@ -333,6 +333,9 @@ public:
 }  // namespace
 
 std::unique_ptr<primitive_impl> GroupNormalizationBfyxOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
+    if (!supports_group_normalization_work_group_collectives(params.get_device_info())) {
+        return nullptr;
+    }
     assert(node.is_type<group_normalization>());
     return std::make_unique<GroupNormalizationBfyxOptImpl>(node, params);
 }

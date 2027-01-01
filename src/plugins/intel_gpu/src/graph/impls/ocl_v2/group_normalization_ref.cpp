@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "group_normalization_ref.hpp"
@@ -39,6 +39,18 @@ public:
     explicit GroupNormalizationGeneratorRefBase(std::string_view suffix) : KernelGenerator("group_normalization_ref", suffix) {}
 
 protected:
+    [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
+        auto options = KernelGenerator::get_build_options(params);
+        if (!supports_group_normalization_work_group_collectives(params.get_device_info())) {
+            constexpr std::string_view cl2 = "-cl-std=CL2.0";
+            const auto pos = options.find(cl2);
+            if (pos != std::string::npos) {
+                options.replace(pos, cl2.size(), "-cl-std=CL1.2");
+            }
+        }
+        return options;
+    }
+
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
         auto desc = params.typed_desc<group_normalization>();
@@ -50,12 +62,16 @@ protected:
 
 class GroupNormalizationGeneratorCalcStats : public GroupNormalizationGeneratorRefBase {
 public:
-    GroupNormalizationGeneratorCalcStats() : GroupNormalizationGeneratorRefBase("calc_stats") {}
+    explicit GroupNormalizationGeneratorCalcStats(bool force_local_reduction = false)
+        : GroupNormalizationGeneratorRefBase("calc_stats"),
+          m_force_local_reduction(force_local_reduction) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = GroupNormalizationGeneratorRefBase::get_jit_constants(params);
         jit.make("GROUP_NORM_KERNEL_CALC_STATS", 1);
+        jit.make("GROUP_NORM_USE_WORK_GROUP_COLLECTIVES",
+                 !m_force_local_reduction && supports_group_normalization_work_group_collectives(params.get_device_info()));
         jit.make("LWS", get_calc_stats_lws(params));
         return jit;
     }
@@ -89,6 +105,9 @@ protected:
             wgs.local = {lws, 1, 1};
         }};
     }
+
+private:
+    bool m_force_local_reduction;
 };
 
 class GroupNormalizationGeneratorNormalize : public GroupNormalizationGeneratorRefBase {
@@ -160,11 +179,15 @@ protected:
 class GroupNormalizationRefImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::GroupNormalizationRefImpl)
-    Stage::Ptr calc_stats = make_stage<GroupNormalizationGeneratorCalcStats>();
-    Stage::Ptr normalize = make_stage<GroupNormalizationGeneratorNormalize>();
+    Stage::Ptr calc_stats;
+    Stage::Ptr normalize;
 
-    GroupNormalizationRefImpl() : PrimitiveImplOCL(GroupNormalizationRef::get_type_info_static()) {}
-    GroupNormalizationRefImpl(const program_node& node, const RuntimeParams& params) : GroupNormalizationRefImpl() {
+    explicit GroupNormalizationRefImpl(bool force_local_reduction = false) : PrimitiveImplOCL(GroupNormalizationRef::get_type_info_static()) {
+        calc_stats = make_stage<GroupNormalizationGeneratorCalcStats>(force_local_reduction);
+        normalize = make_stage<GroupNormalizationGeneratorNormalize>();
+    }
+    GroupNormalizationRefImpl(const program_node& node, const RuntimeParams& params, bool force_local_reduction)
+        : GroupNormalizationRefImpl(force_local_reduction) {
         add_stage(calc_stats, params);
         add_stage(normalize, params);
     }
@@ -188,7 +211,7 @@ public:
 
 std::unique_ptr<primitive_impl> GroupNormalizationRef::create_impl(const program_node& node, const RuntimeParams& params) const {
     assert(node.is_type<group_normalization>());
-    return std::make_unique<GroupNormalizationRefImpl>(node, params);
+    return std::make_unique<GroupNormalizationRefImpl>(node, params, m_force_local_reduction);
 }
 
 }  // namespace ov::intel_gpu::ocl

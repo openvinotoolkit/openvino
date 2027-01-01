@@ -1,8 +1,12 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
+
+#ifdef OV_GPU_VENDOR_INTEL
+#include "intel/sycl_kernel_builder.hpp"
+#endif
 
 #if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_INTEL)
 #ifndef NOMINMAX
@@ -274,6 +278,9 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
     info.arch = gpu_arch::unknown;
 
     if (info.vendor_id == INTEL_VENDOR_ID) {
+#ifdef OV_GPU_VENDOR_INTEL
+        info.supports_opencl_c_2_0 = intel::sycl_kernel_builder::supports_opencl_c_2_0(device);
+#endif
         info.ip_version = 0; // no corresponding info in SYCL
         info.gfx_ver = {0, 0, 0}; // no corresponding info in SYCL
         if (device.has(::sycl::aspect::ext_intel_device_id)) {

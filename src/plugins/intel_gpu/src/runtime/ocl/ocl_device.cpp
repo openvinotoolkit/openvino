@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -53,8 +54,53 @@
 
 namespace cldnn {
 namespace ocl {
-
 namespace {
+
+void query_opencl_compiler_info(cl_device_id device, device_info& info) {
+    info.supports_opencl_c_2_0 = false;
+    info.supports_work_group_collective_functions = false;
+    info.platform_vendor.clear();
+
+    cl_platform_id platform = nullptr;
+    if (clGetDeviceInfo(device, CL_DEVICE_PLATFORM, sizeof(platform), &platform, nullptr) == CL_SUCCESS && platform != nullptr) {
+        size_t vendor_size = 0;
+        if (clGetPlatformInfo(platform, CL_PLATFORM_VENDOR, 0, nullptr, &vendor_size) == CL_SUCCESS && vendor_size > 0) {
+            std::vector<char> vendor(vendor_size, '\0');
+            if (clGetPlatformInfo(platform, CL_PLATFORM_VENDOR, vendor_size, vendor.data(), nullptr) == CL_SUCCESS) {
+                info.platform_vendor = vendor.data();
+            }
+        }
+    }
+
+    // CL_DEVICE_OPENCL_C_VERSION can report 1.2 on an OpenCL 3.0 device.
+    size_t size = 0;
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_ALL_VERSIONS, 0, nullptr, &size) == CL_SUCCESS &&
+        size > 0 && size % sizeof(cl_name_version_khr) == 0) {
+        std::vector<cl_name_version_khr> versions(size / sizeof(cl_name_version_khr));
+        if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_ALL_VERSIONS, size, versions.data(), nullptr) == CL_SUCCESS) {
+            bool supports_opencl_c_3 = false;
+            for (const auto& version : versions) {
+                const auto major = CL_VERSION_MAJOR_KHR(version.version);
+                info.supports_opencl_c_2_0 |= major == 2;
+                supports_opencl_c_3 |= major >= 3;
+            }
+            cl_bool collectives = CL_FALSE;
+            if (supports_opencl_c_3 &&
+                clGetDeviceInfo(device, CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT, sizeof(collectives), &collectives, nullptr) ==
+                    CL_SUCCESS) {
+                info.supports_work_group_collective_functions = collectives == CL_TRUE;
+            }
+            return;
+        }
+    }
+
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, 0, nullptr, &size) == CL_SUCCESS && size > 0) {
+        std::vector<char> version(size);
+        if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, size, version.data(), nullptr) == CL_SUCCESS) {
+            info.supports_opencl_c_2_0 = std::string(version.data()).find("OpenCL C 2.") == 0;
+        }
+    }
+}
 
 #if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_WITH_OCL_RT)
 gpu_arch convert_ngen_arch(ngen::HW gpu_arch) {
@@ -214,18 +260,7 @@ device_info init_device_info(const cl::Device& device, const cl::Context& contex
 
     info.supports_queue_families = extensions.find("cl_intel_command_queue_families ") != std::string::npos;
 
-    auto query_device_bool = [&](cl_device_info param) -> bool {
-        cl_bool value = CL_FALSE;
-        try {
-            if (device.getInfo(param, &value) != CL_SUCCESS) {
-                return false;
-            }
-        } catch (const cl::Error&) {
-            return false;
-        }
-        return value == CL_TRUE;
-    };
-    info.supports_work_group_collective_functions = query_device_bool(CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT);
+    query_opencl_compiler_info(device.get(), info);
 
     if (info.supports_intel_required_subgroup_size) {
         info.supported_simd_sizes = device.getInfo<CL_DEVICE_SUB_GROUP_SIZES_INTEL>();

@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -20,6 +20,7 @@
 #include "ocl_v2/primitive_ocl_base.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 
 
@@ -305,6 +306,9 @@ TEST(group_normalization, input_bfyx_output_fsv16) {
 
 TEST(group_normalization, basic_b_fs_yx_fsv16) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 128, 256, 256};
     const ov::Shape param_shape = {128, 1, 1, 1};
@@ -379,6 +383,9 @@ TEST(group_normalization, basic_b_fs_yx_fsv16) {
 
 TEST(group_normalization, basic_b_fs_yx_fsv16_fused) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 128, 256, 256};
     const ov::Shape param_shape = {128, 1, 1, 1};
@@ -453,6 +460,9 @@ TEST(group_normalization, basic_b_fs_yx_fsv16_fused) {
 // This covers the case where FUSED_OP0_LOAD indexes a separate tensor using (b),(f),(y),(x).
 TEST(group_normalization, basic_b_fs_yx_fsv16_fused_eltwise_sum) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 32, 64, 64};
     const ov::Shape param_shape = {32, 1, 1, 1};
@@ -541,6 +551,9 @@ TEST(group_normalization, basic_b_fs_yx_fsv16_fused_eltwise_sum) {
 // This matches the SegNext model pattern: GroupNorm -> Add -> ReLU.
 TEST(group_normalization, basic_b_fs_yx_fsv16_fused_eltwise_sum_relu) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 32, 33, 17};  // Non-power-of-2 spatial dims to stress y/x derivation and CHUNK_SIZE tail handling
     const ov::Shape param_shape = {32, 1, 1, 1};
@@ -656,6 +669,7 @@ struct gn_ref_params {
     bool rank1_sb;  // scale and bias of shape [C] instead of [1, C, 1, 1]
     gn_fused fused;
     gn_dist dist;
+    bool force_local_reduction = false;
 };
 
 // Values exactly representable in dt, so the f32 reference sees the same input as the kernel.
@@ -694,8 +708,8 @@ std::shared_ptr<primitive_inst> gn_ref_find_inst(network& net) {
 }
 
 // Replaces the impl of a static gn with the ref impl.
-void gn_ref_swap_impl(network& net, primitive_inst& inst) {
-    ov::intel_gpu::ocl::GroupNormalizationRef ref_manager(shape_types::any);
+void gn_ref_swap_impl(network& net, primitive_inst& inst, bool force_local_reduction) {
+    ov::intel_gpu::ocl::GroupNormalizationRef ref_manager(shape_types::any, nullptr, force_local_reduction);
     ASSERT_TRUE(ref_manager.validate(inst.get_node()));
     const auto params = *inst.get_impl_params();
     auto ref_impl = ref_manager.create(inst.get_node(), params);
@@ -796,7 +810,7 @@ TEST_P(group_normalization_ref_gpu_test, accuracy) {
     ASSERT_EQ(in_l.data_padding, p.in_pad);
     ASSERT_EQ(inst->get_node().get_fused_primitives().size(), static_cast<size_t>(has_sum) + static_cast<size_t>(has_relu));
     if (p.swap) {
-        ASSERT_NO_FATAL_FAILURE(gn_ref_swap_impl(net, *inst));
+        ASSERT_NO_FATAL_FAILURE(gn_ref_swap_impl(net, *inst, p.force_local_reduction));
     }
 
     tests::random_generator rg{"group_normalization_ref_gpu_test_" + p.name};
@@ -929,6 +943,7 @@ const std::vector<gn_ref_params> gn_ref_cases = {
     // Empty batch in the middle run.
     {"dyn_rank6_f16_empty_batch", {{2, 24, 2, 2, 3, 3}, {0, 24, 2, 2, 3, 3}, {3, 24, 1, 2, 3, 4}}, 6, format::bfwzyx, padding(), padding(), dt_f16, dt_f16, dt_f16, true, false, false, gn_fused::none, gn_dist::uniform},
     {"dyn_rank6_f16_to_f32_g1", {{2, 12, 2, 3, 3, 5}, {3, 12, 1, 2, 3, 4}}, 1, format::bfwzyx, padding(), padding(), dt_f16, dt_f32, dt_f32, true, false, false, gn_fused::none, gn_dist::uniform},
+    {"smoke_local_fallback", {{1, 32, 8, 8}}, 4, format::bfyx, padding(), padding(), dt_f32, dt_f32, dt_f32, false, true, false, gn_fused::none, gn_dist::uniform, true},
 };
 // clang-format on
 
@@ -964,6 +979,62 @@ bool gn_ref_validate(const ov::PartialShape& shape, format fmt, data_types in_dt
 
 // The kernel handles blocked formats, but validate accepts only the formats of the opt impls (plus bfwzyx).
 // Otherwise format propagation keeps gn in a blocked format and ref replaces the reorder + opt impl path.
+TEST(group_normalization_ref, smoke_local_fallback_cl12) {
+    // Limit only this engine to OpenCL C 1.2, including on devices that support collectives.
+    auto engine = create_test_engine();
+    auto& info = const_cast<device_info&>(engine->get_device_info());
+    info.supports_opencl_c_2_0 = false;
+    info.supports_work_group_collective_functions = false;
+
+    const layout data_layout{ov::PartialShape{1, 32, 8, 8}, data_types::f32, format::bfyx};
+    const layout sb_layout{ov::PartialShape{1, 32, 1, 1}, data_types::f32, format::bfyx};
+    constexpr float epsilon = 0.0025f;
+    topology tp(input_layout("data", data_layout),
+                input_layout("scale", sb_layout),
+                input_layout("bias", sb_layout),
+                group_normalization("gn", input_info("data"), input_info("scale"), input_info("bias"), 4, epsilon));
+    auto config = get_test_default_config(*engine);
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    network net(*engine, tp, config);
+    auto inst = gn_ref_find_inst(net);
+    ASSERT_NE(inst, nullptr);
+    ASSERT_NO_FATAL_FAILURE(gn_ref_check_dispatch(*inst));
+
+    // Compilation releases the sources. Regenerate them with the selected manager to check the language mode.
+    const auto* manager = inst->get_impl()->m_manager;
+    ASSERT_NE(manager, nullptr);
+    auto impl = manager->create(inst->get_node(), *inst->get_impl_params());
+    ASSERT_NE(impl, nullptr);
+    const auto sources = impl->get_kernels_source();
+    ASSERT_EQ(sources.size(), 2u);
+    for (const auto& source : sources) {
+        EXPECT_NE(source->options.find("-cl-std=CL1.2"), std::string::npos) << source->options;
+    }
+
+    auto data = engine->allocate_memory(data_layout);
+    auto scale = engine->allocate_memory(sb_layout);
+    auto bias = engine->allocate_memory(sb_layout);
+    {
+        mem_lock<float, mem_lock_type::write> x(data, net.get_stream());
+        mem_lock<float, mem_lock_type::write> gamma(scale, net.get_stream());
+        mem_lock<float, mem_lock_type::write> beta(bias, net.get_stream());
+        for (size_t i = 0; i < data_layout.count(); ++i) {
+            x[i] = i % 2 ? 1.f : -1.f;
+        }
+        std::fill(gamma.begin(), gamma.end(), 1.f);
+        std::fill(beta.begin(), beta.end(), 0.f);
+    }
+    net.set_input_data("data", data);
+    net.set_input_data("scale", scale);
+    net.set_input_data("bias", bias);
+    auto output = net.execute().at("gn").get_memory();
+    mem_lock<float, mem_lock_type::read> actual(output, net.get_stream());
+    const float expected = 1.f / std::sqrt(1.f + epsilon);
+    for (size_t i = 0; i < data_layout.count(); ++i) {
+        ASSERT_NEAR(actual[i], i % 2 ? expected : -expected, 2e-4f) << i;
+    }
+}
+
 TEST(group_normalization_ref, validate_formats) {
     const std::vector<std::tuple<ov::PartialShape, format, bool>> cases = {
         {{2, 32, 4, 4}, format::bfyx, true},
@@ -1025,6 +1096,9 @@ class group_normalization_padded_per_channel_input : public ::testing::TestWithP
 TEST_P(group_normalization_padded_per_channel_input, bfyx_opt) {
     const auto& c = GetParam();
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
     const float epsilon = 0.0025f;
     const int64_t channels = c.shape[1];
     const auto plain_fmt = format::get_default_format(c.shape.size());

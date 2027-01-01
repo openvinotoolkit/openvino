@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Copyright (C) 2026 FUJITSU LIMITED
@@ -20,6 +20,7 @@ namespace intel {
 class sycl_kernel_builder : public kernel_builder {
 public:
     explicit sycl_kernel_builder(const sycl_device& device);
+    static bool supports_opencl_c_2_0(const ::sycl::device& device);
 
     void build_kernels(const void* src,
                        size_t src_bytes,

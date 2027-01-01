@@ -1,9 +1,10 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #include "ze_device.hpp"
 #include "ze_common.hpp"
+#include "ze_kernel_builder.hpp"
 #include "ze_ocl_interop.hpp"
 #include "device_arch.hpp"
 #include "level_zero/zex_common.h"
@@ -260,8 +261,8 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
     info.supports_leo = ze_ocl_interop::get_instance().check_support(device);
     info.supports_external_memmap_sysmem = supports_external_memmap_sysmem;
 
-    // FIXME: Could not find how to retrieve those from ZE
     info.supports_work_group_collective_functions = false;
+    info.supports_opencl_c_2_0 = false;
     info.supports_intel_planar_yuv = false;
     info.supports_khr_subgroups = true;
     info.supports_intel_subgroups = true;
@@ -387,7 +388,9 @@ ze_device::ze_device(ze_driver_resource driver, ze_device_resource device, ze_co
 , _mem_caps(init_memory_caps(_device.handle(), _info)) {
     OPENVINO_ASSERT(!_driver.is_empty(), "[GPU] Expected non-empty driver when creating ze_device");
     OPENVINO_ASSERT(!_device.is_empty(), "[GPU] Expected non-empty device when creating ze_device");
-    if (initialize_device) {
+    if (is_initialized()) {
+        ze_kernel_builder(*this).query_compiler_info(_info);
+    } else if (initialize_device) {
         initialize();
     }
 }
@@ -401,6 +404,7 @@ void ze_device::initialize() {
     ze_context_handle_t ctx = nullptr;
     OV_ZE_EXPECT(ze::zeContextCreate(_driver.handle(), &context_desc, &ctx));
     _context = ze_context_resource{ctx};
+    ze_kernel_builder(*this).query_compiler_info(_info);
 }
 
 bool ze_device::is_initialized() const {

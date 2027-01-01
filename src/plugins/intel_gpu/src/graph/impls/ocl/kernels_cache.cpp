@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -9,20 +9,19 @@
 #include "impls/cm/utils/kernels_db.hpp"
 #endif
 #include "impls/ocl_v2/utils/kernels_db.hpp"
-#include "intel_gpu/runtime/kernel_args.hpp"
-#include "intel_gpu/runtime/engine_configuration.hpp"
-#include "openvino/util/pp.hpp"
-#include "intel_gpu/graph/serialization/set_serializer.hpp"
-#include "intel_gpu/graph/serialization/vector_serializer.hpp"
-#include "intel_gpu/graph/serialization/map_serializer.hpp"
-#include "intel_gpu/graph/serialization/string_serializer.hpp"
 #include "intel_gpu/graph/program.hpp"
-
-#include "intel_gpu/runtime/utils.hpp"
+#include "intel_gpu/graph/serialization/map_serializer.hpp"
+#include "intel_gpu/graph/serialization/set_serializer.hpp"
+#include "intel_gpu/graph/serialization/string_serializer.hpp"
+#include "intel_gpu/graph/serialization/vector_serializer.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/runtime/itt.hpp"
-#include "intel_gpu/runtime/file_util.hpp"
 #include "intel_gpu/runtime/device.hpp"
+#include "intel_gpu/runtime/engine_configuration.hpp"
+#include "intel_gpu/runtime/file_util.hpp"
+#include "intel_gpu/runtime/itt.hpp"
+#include "intel_gpu/runtime/kernel_args.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "openvino/util/pp.hpp"
 
 #ifdef _WIN32
 #include <sdkddkver.h>
@@ -35,14 +34,14 @@
 #include <cassert>
 #include <cstring>
 #include <exception>
-#include <functional>
-#include <sstream>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <memory>
 #include <utility>
 
 #if defined(__unix__) && !defined(__ANDROID__)
@@ -121,10 +120,16 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::BuildAll::GetProgramSource");
     std::map<std::string, std::tuple<int32_t, std::vector<batch_program>>> program_buckets;
 
+    const auto& device_info = _device->get_info();
+    const auto vendor_id = device_info.vendor_id;
+    const auto& platform = device_info.platform_vendor;
+    // Apple and NVIDIA OpenCL compilers reject -cl-uniform-work-group-size.
     // An NVIDIA build sees NVIDIA devices only through the CUDA backend, whose kernels are compiled by the NVIDIA
     // OpenCL compiler and launched through CUDA. Another build that sees one (through the OpenCL runtime) stops in
     // get_nvidia_compat_headers(), whose message names the GPU_VENDOR=NVIDIA build it needs.
-    const auto vendor_id = _device->get_info().vendor_id;
+    const bool supports_uniform_work_group_size =
+        vendor_id != NVIDIA_VENDOR_ID &&
+        (platform.empty() ? vendor_id != APPLE_VENDOR_ID : platform.find("Apple") == std::string::npos && platform.find("NVIDIA") == std::string::npos);
 
     for (const auto& k : kernels_source_code) {
         const auto& code = k.second;
@@ -139,8 +144,7 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool is_cm = kernel_string->language == kernel_language::CM;
 
             // The NVIDIA OpenCL compiler rejects -cl-uniform-work-group-size.
-            if (!is_cm && vendor_id != NVIDIA_VENDOR_ID &&
-                options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            if (!is_cm && supports_uniform_work_group_size && options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 
@@ -188,8 +192,7 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
         }
     }
 
-    const auto nvidia_prelude =
-        vendor_id == NVIDIA_VENDOR_ID ? get_nvidia_compat_headers() : std::vector<std::string>{};
+    const auto nvidia_prelude = vendor_id == NVIDIA_VENDOR_ID ? get_nvidia_compat_headers() : std::vector<std::string>{};
 
     // Compute hash value for each batch
     // Hash calculation might require additional optimizations, but currently execution time of this part is much smaller than loading
@@ -297,12 +300,12 @@ kernels_cache::kernels_cache(engine& engine,
                              uint32_t prog_id,
                              std::shared_ptr<ov::threading::ITaskExecutor> task_executor,
                              const std::map<std::string, std::string>& batch_headers)
-    : _device(engine.get_device())
-    , _builder(engine.create_kernel_builder())
-    , _task_executor(task_executor)
-    , _config(config)
-    , _prog_id(prog_id)
-    , batch_headers(std::move(batch_headers)) {}
+    : _device(engine.get_device()),
+      _builder(engine.create_kernel_builder()),
+      _task_executor(task_executor),
+      _config(config),
+      _prog_id(prog_id),
+      batch_headers(std::move(batch_headers)) {}
 
 std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
     // A kernels_cache built without batch headers (a standalone probe kernel) gets no compatibility headers.
@@ -313,7 +316,9 @@ std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
     // Every batch gets all three, so each one is required here.
     auto get_header = [this](const std::string& name) -> const std::string& {
         auto it = batch_headers.find(name);
-        OPENVINO_ASSERT(it != batch_headers.end(), "[GPU] NVIDIA compatibility header '", name,
+        OPENVINO_ASSERT(it != batch_headers.end(),
+                        "[GPU] NVIDIA compatibility header '",
+                        name,
                         "' is missing from the primitive DB. It must be generated with GPU_VENDOR=NVIDIA "
                         "(primitive_db_gen.py -nvidia); rebuild the kernel_selector codegen output.");
         return it->second;
