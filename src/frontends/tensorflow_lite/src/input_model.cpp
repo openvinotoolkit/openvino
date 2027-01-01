@@ -4,9 +4,12 @@
 
 #include "input_model.hpp"
 
+#include <algorithm>
 #include <iterator>
 #include <queue>
+#include <utility>
 
+#include "decoder_flatbuffer.h"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/opsets/opset10.hpp"
@@ -19,7 +22,8 @@ using namespace ov::frontend::tensorflow;
 namespace {
 std::shared_ptr<ov::frontend::tensorflow_lite::TensorLitePlace> decode_tensor_place(
     const ov::frontend::tensorflow_lite::TensorMetaInfo& tensor_meta_info,
-    const ov::frontend::InputModel& model) {
+    const ov::frontend::InputModel& model,
+    bool has_known_data_size = false) {
     auto tensor_place = std::make_shared<ov::frontend::tensorflow_lite::TensorLitePlace>(
         model,
         tensor_meta_info.m_partial_shape,
@@ -28,7 +32,8 @@ std::shared_ptr<ov::frontend::tensorflow_lite::TensorLitePlace> decode_tensor_pl
         tensor_meta_info.m_quantization_info,
         tensor_meta_info.m_sparsity_info,
         tensor_meta_info.m_tensor_data,
-        tensor_meta_info.m_tensor_data_size);
+        tensor_meta_info.m_tensor_data_size,
+        has_known_data_size);
     return tensor_place;
 }
 
@@ -37,7 +42,12 @@ std::shared_ptr<ov::frontend::tensorflow_lite::TensorLitePlace> decode_input_ten
     size_t idx,
     const ov::frontend::InputModel& model) {
     const auto& tensor_meta_info = decoder->get_input_tensor_info(idx);
-    return decode_tensor_place(tensor_meta_info, model);
+    // FlatBuffer decoders always report the exact byte length of Buffer.data, including 0 for a
+    // present-but-empty vector; custom GraphIterator implementations may leave m_tensor_data_size
+    // at its default of 0 to indicate an unknown size.
+    const bool has_known_data_size =
+        std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::DecoderFlatBuffer>(decoder) != nullptr;
+    return decode_tensor_place(tensor_meta_info, model, has_known_data_size);
 }
 
 std::shared_ptr<ov::frontend::tensorflow_lite::TensorLitePlace> decode_output_tensor(
@@ -95,6 +105,9 @@ public:
 private:
     void load_model();
     void clean_up();
+    std::vector<Place::Ptr> validate_tensor_places(const std::vector<Place::Ptr>& places, const char* kind) const;
+    void replace_inputs(std::vector<Place::Ptr> inputs);
+    void replace_outputs(std::vector<Place::Ptr> outputs);
 
     std::vector<std::shared_ptr<OpPlace>> m_op_places;
     std::map<std::string, std::shared_ptr<OpPlace>> m_op_places_map;
@@ -154,14 +167,20 @@ void InputModel::InputModelTFLiteImpl::load_model() {
                                                 "\" has a shape/type combination that overflows size computation. "
                                                 "The model file may be corrupted.");
                         const auto buffer_size = place->get_data_size();
-                        FRONT_END_GENERAL_CHECK(buffer_size == 0 || buffer_size >= required_size_opt.value(),
-                                                "TensorFlow Lite Frontend: tensor \"",
-                                                name,
-                                                "\" buffer size (",
-                                                buffer_size,
-                                                " bytes) is smaller than required by its shape and type (",
-                                                required_size_opt.value(),
-                                                " bytes). The model file may be corrupted.");
+                        // Validate only tensors materialized as constants (not already in m_tensor_places).
+                        // Custom GraphIterators with default m_tensor_data_size == 0 and densified sparse
+                        // tensors have has_known_data_size() == false, while a FlatBuffer dense constant
+                        // with a present-but-empty Buffer.data vector has has_known_data_size() == true
+                        // and buffer_size == 0.
+                        FRONT_END_GENERAL_CHECK(
+                            !place->has_known_data_size() || buffer_size >= required_size_opt.value(),
+                            "TensorFlow Lite Frontend: tensor \"",
+                            name,
+                            "\" buffer size (",
+                            buffer_size,
+                            " bytes) is smaller than required by its shape and type (",
+                            required_size_opt.value(),
+                            " bytes). The model file may be corrupted.");
                     }
                     auto constant = ov::op::v0::Constant::create(place->get_element_type(),
                                                                  place->get_partial_shape().to_shape(),
@@ -335,55 +354,59 @@ void InputModel::InputModelTFLiteImpl::set_name_for_operation(const Place::Ptr& 
     op->set_names(names);
 }
 
-void InputModel::InputModelTFLiteImpl::override_all_inputs(const std::vector<ov::frontend::Place::Ptr>& inputs) {
+std::vector<Place::Ptr> InputModel::InputModelTFLiteImpl::validate_tensor_places(const std::vector<Place::Ptr>& places,
+                                                                                 const char* kind) const {
+    for (const auto& place : places) {
+        const auto* tensor_place = dynamic_cast<const TensorLitePlace*>(place.get());
+        FRONT_END_GENERAL_CHECK(tensor_place, "Input Model has unexpected place as ", kind);
+        // Tensor names can change after registration, so compare place identity.
+        FRONT_END_GENERAL_CHECK(std::any_of(m_tensor_places.begin(),
+                                            m_tensor_places.end(),
+                                            [tensor_place](const auto& entry) {
+                                                return entry.second.get() == tensor_place;
+                                            }),
+                                "Input Model has unregistered place as ",
+                                kind);
+    }
+    return places;
+}
+
+void InputModel::InputModelTFLiteImpl::replace_inputs(std::vector<Place::Ptr> inputs) {
     for (const auto& input_place : m_inputs) {
-        auto input_lite_place = std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::TensorLitePlace>(input_place);
-        FRONT_END_GENERAL_CHECK(input_lite_place != nullptr, "Input Model has unexpected place as input");
-        input_lite_place->set_input_index(-1);
+        static_cast<TensorLitePlace&>(*input_place).set_input_index(-1);
     }
-    m_inputs.clear();
-    for (const auto& input_place : inputs) {
-        m_inputs.push_back(castToTensorPlace(input_place));
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        static_cast<TensorLitePlace&>(*inputs[i]).set_input_index(static_cast<int64_t>(i));
     }
+    m_inputs = std::move(inputs);
+}
+
+void InputModel::InputModelTFLiteImpl::replace_outputs(std::vector<Place::Ptr> outputs) {
+    for (const auto& output_place : m_outputs) {
+        static_cast<TensorLitePlace&>(*output_place).set_output_index(-1);
+    }
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        static_cast<TensorLitePlace&>(*outputs[i]).set_output_index(static_cast<int64_t>(i));
+    }
+    m_outputs = std::move(outputs);
+}
+
+void InputModel::InputModelTFLiteImpl::override_all_inputs(const std::vector<ov::frontend::Place::Ptr>& inputs) {
+    replace_inputs(validate_tensor_places(inputs, "input"));
     clean_up();
 }
 
 void InputModel::InputModelTFLiteImpl::override_all_outputs(const std::vector<ov::frontend::Place::Ptr>& outputs) {
-    for (const auto& output_place : m_outputs) {
-        auto output_lite_place =
-            std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::TensorLitePlace>(output_place);
-        FRONT_END_GENERAL_CHECK(output_lite_place != nullptr, "Input Model has unexpected place as output");
-        output_lite_place->set_output_index(-1);
-    }
-    m_outputs.clear();
-    for (const auto& output_place : outputs) {
-        m_outputs.push_back(castToTensorPlace(output_place));
-    }
+    replace_outputs(validate_tensor_places(outputs, "output"));
     clean_up();
 }
 
 void InputModel::InputModelTFLiteImpl::extract_subgraph(const std::vector<ov::frontend::Place::Ptr>& inputs,
                                                         const std::vector<ov::frontend::Place::Ptr>& outputs) {
-    for (const auto& output_place : m_outputs) {
-        auto output_lite_place =
-            std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::TensorLitePlace>(output_place);
-        FRONT_END_GENERAL_CHECK(output_lite_place != nullptr, "Input Model has unexpected place as output");
-        output_lite_place->set_output_index(-1);
-    }
-    m_inputs.clear();
-    for (const auto& input_place : inputs) {
-        m_inputs.push_back(castToTensorPlace(input_place));
-    }
-    for (const auto& output_place : m_outputs) {
-        auto output_lite_place =
-            std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::TensorLitePlace>(output_place);
-        FRONT_END_GENERAL_CHECK(output_lite_place != nullptr, "Input Model has unexpected place as output");
-        output_lite_place->set_output_index(-1);
-    }
-    m_outputs.clear();
-    for (const auto& output_place : outputs) {
-        m_outputs.push_back(castToTensorPlace(output_place));
-    }
+    auto new_inputs = validate_tensor_places(inputs, "input");
+    auto new_outputs = validate_tensor_places(outputs, "output");
+    replace_inputs(std::move(new_inputs));
+    replace_outputs(std::move(new_outputs));
     clean_up();
 }
 
