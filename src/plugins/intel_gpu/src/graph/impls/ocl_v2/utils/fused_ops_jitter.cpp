@@ -1042,7 +1042,8 @@ JitConstants make_activation_jit_constants(const std::string& suffix,
     case activation_func::gelu: {
         const JitTerm half = concat("0.5", type_suffix);
         const JitTerm mult = concat("0.7071067811865475", type_suffix);  // (1 / sqrt(2))
-        jit.add(make_jit_constant(macro_def, half * input * (one + erf((input * mult)))));
+        // 1 + erf(x / sqrt(2)) is erfc(-x / sqrt(2)); the sum cancels for x < 0
+        jit.add(make_jit_constant(macro_def, half * input * erfc(neg(input) * mult)));
         break;
     }
     case activation_func::gelu_tanh: {

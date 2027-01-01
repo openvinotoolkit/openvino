@@ -105,6 +105,11 @@ JitTerm erf(const JitTerm& arg) {
     return jit_term;
 }
 
+JitTerm erfc(const JitTerm& arg) {
+    JitTerm jit_term{"(erfc(" + arg.str() + "))"};
+    return jit_term;
+}
+
 JitTerm tanh(const JitTerm& arg) {
     JitTerm jit_term{"(tanh(" + arg.str() + "))"};
     return jit_term;
@@ -1433,9 +1438,10 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             std::string type_suffix = out_dt == Datatype::F32 ? "f" : "h";
             const JitTerm half{"0.5" + type_suffix};
             const JitTerm mult{"0.7071067811865475" + type_suffix}; // (1 / sqrt(2))
+            // 1 + erf(x / sqrt(2)) is erfc(-x / sqrt(2)); the sum cancels for x < 0
             jitConstants.AddConstant(MakeJitConstant(
                     macro_def,
-                    (half * input * (one + erf((input * mult)))).str()));
+                    (half * input * erfc(neg(input) * mult)).str()));
             break;
         }
         case ActivationFunction::GELU_TANH: {

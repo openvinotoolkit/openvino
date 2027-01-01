@@ -257,6 +257,9 @@ inline JitTerm exp(const JitTerm& arg) {
 inline JitTerm erf(const JitTerm& arg) {
     return JitTerm{"erf(" + arg.str() + ")"};
 }
+inline JitTerm erfc(const JitTerm& arg) {
+    return JitTerm{"erfc(" + arg.str() + ")"};
+}
 inline JitTerm sin(const JitTerm& arg) {
     return JitTerm{"sin(" + arg.str() + ")"};
 }
