@@ -82,6 +82,7 @@ OP_CONVERTER(translate_diff);
 OP_CONVERTER(translate_deform_conv);
 OP_CONVERTER(translate_derive_index);
 OP_CONVERTER(translate_dim);
+OP_CONVERTER(translate_dist);
 OP_CONVERTER(translate_div);
 OP_CONVERTER(translate_div_);
 OP_CONVERTER(translate_dot);
@@ -535,6 +536,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::detach", op::skip_node},
         {"aten::dequantize", op::skip_node},  // we convert model to fp32 using FQ, so dequantization is not needed
         {"aten::dim", op::translate_dim},
+        {"aten::dist", op::optional_out<op::translate_dist, 3>},
         {"aten::div", op::translate_div},
         {"aten::div_", op::translate_div_},
         {"aten::dot", op::translate_dot},
@@ -953,6 +955,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.cosine_similarity.default", op::translate_cosine_similarity},
         {"aten.cumsum.default", op::translate_cumsum_fx},
         {"aten.detach_.default", op::skip_node},
+        {"aten.dist.default", op::translate_dist},
         {"aten.div.Scalar", op::translate_div_fx},
         {"aten.div.Tensor", op::translate_div_fx},
         {"aten.div.Tensor_mode", op::translate_div_fx},
