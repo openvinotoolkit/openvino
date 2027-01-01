@@ -53,8 +53,15 @@ file(REMOVE_RECURSE "${WORKING_DIRECTORY}")
 
 # filtering of 'duplicated_files'
 
+# fdupes prints one path per line, but CMake lists are separated by semicolons
+string(REPLACE "\n" ";" duplicated_files "${duplicated_files}")
+# escape the dot, so the suffix is matched literally
+string(REPLACE "." "\\." library_suffix_regex "${CMAKE_SHARED_LIBRARY_SUFFIX}")
+
 foreach(duplicated_file IN LISTS duplicated_files)
-    if(duplicated_file MATCHES ".*${CMAKE_SHARED_LIBRARY_SUFFIX}.*" AND NOT duplicated_file MATCHES ".*\\.pyi$")
+    # check only the file name, since the build path can contain anything
+    get_filename_component(file_name "${duplicated_file}" NAME)
+    if(file_name MATCHES "${library_suffix_regex}(\\.|$)" AND NOT file_name MATCHES "\\.pyi$")
         set(duplicated_libraries "${duplicated_file}\n${duplicated_libraries}")
     endif()
 endforeach()
