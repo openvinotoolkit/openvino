@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -138,11 +138,13 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            // The NVIDIA OpenCL compiler rejects -cl-uniform-work-group-size.
+#ifndef __APPLE__
+            // Apple and NVIDIA OpenCL compilers reject -cl-uniform-work-group-size.
             if (!is_cm && vendor_id != NVIDIA_VENDOR_ID &&
                 options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
+#endif
 
             // Order matters for cm options
             if (batch_compilation && !is_cm) {
