@@ -58,6 +58,7 @@ class OperatorSupport(OpSupport):
             "torch.ops.aten.add.Scalar": None,
             "torch.ops.aten.add.Tensor": None,
             "torch.ops.aten.add_.Tensor": None,
+            "torch.ops.aten.addbmm.default": None,
             "torch.ops.aten.addcmul.default": None,
             "torch.ops.aten.addmm.default": None,
             "torch.ops.aten.alias.default": None,
