@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -12,6 +12,7 @@
 #include "openvino/op/less.hpp"
 #include "openvino/op/random_uniform.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils/common.hpp"
 
 using namespace ov::op;
@@ -59,6 +60,9 @@ ov::OutputVector bernoulli(const ov::frontend::onnx::Node& node) {
 
     // P(U < p) == p for U ~ Uniform[0, 1).
     const auto mask = std::make_shared<v1::Less>(samples, probabilities);
+    // Keep both inputs to the comparison in FP32 during CPU BF16 inference.
+    // Sampling on a BF16 grid would turn a probability of 1/256 into 1/128.
+    ov::disable_conversion(mask, element::f32, element::bf16);
 
     if (node.has_attribute("dtype")) {
         const auto& output_type = common::get_ov_element_type(node.get_attribute_value<int64_t>("dtype"));
