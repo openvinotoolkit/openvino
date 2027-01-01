@@ -156,7 +156,9 @@ protected:
                 throw std::runtime_error("Could not find Sequence length input.");
 
             auto lenData = seqLenInput->second.data<ov::element_type_traits<ElementType::i64>::value_type>();
-            std::fill(lenData, lenData + batchSize, maxSeqLen);
+            for (size_t i = 0; i < batchSize; i++) {
+                lenData[i] = std::max<int64_t>(1, maxSeqLen - static_cast<int64_t>(i));
+            }
         }
     }
 };
@@ -179,7 +181,7 @@ std::vector<ov::test::utils::SequenceTestsMode> mode{ov::test::utils::SequenceTe
 std::vector<std::vector<std::string>> activations = {{"sigmoid", "tanh"}};
 std::vector<bool> linearBeforeReset = {true, false};
 std::vector<float> clip{0.f};
-std::vector<ov::op::RecurrentSequenceDirection> direction = {ov::op::RecurrentSequenceDirection::FORWARD};
+std::vector<ov::op::RecurrentSequenceDirection> direction = {ov::op::RecurrentSequenceDirection::FORWARD, ov::op::RecurrentSequenceDirection::REVERSE};
 
 std::vector<ElementType> netPrecisions = {ElementType::f32};
 
