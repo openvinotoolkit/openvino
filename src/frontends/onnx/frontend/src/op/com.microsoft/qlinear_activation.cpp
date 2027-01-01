@@ -7,11 +7,8 @@
 #include "exceptions.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/frontend/exception.hpp"
-#include "openvino/op/add.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/divide.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_mean.hpp"
@@ -26,10 +23,23 @@
 
 using namespace ov::op;
 
+namespace ov::frontend::onnx::ai_onnx::detail {
+// Link with an existing translator
+extern std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& y_scale,
+                                                    const ov::Output<ov::Node>& y_zero_point,
+                                                    const ov::Output<ov::Node>& data);
+extern std::shared_ptr<ov::Node> make_requantize(const ov::Output<ov::Node>& y_scale,
+                                                 const ov::Output<ov::Node>& y_zero_point,
+                                                 const ov::Output<ov::Node>& data);
+}  // namespace ov::frontend::onnx::ai_onnx::detail
+
 namespace ov::frontend::onnx::com_microsoft::opset_1 {
 
 template <typename ActivationType>
-ov::OutputVector qlinear_activation(const ov::frontend::onnx::Node& node, const ActivationType& activation_fn) {
+ov::OutputVector qlinear_activation(
+    const ov::frontend::onnx::Node& node,
+    const ActivationType& activation_fn,
+    decltype(ai_onnx::detail::make_requantize)* quantize_fn = ai_onnx::detail::make_requantize) {
     common::default_op_checks(node, 5);
 
     const auto inputs = node.get_ov_inputs();
@@ -50,12 +60,7 @@ ov::OutputVector qlinear_activation(const ov::frontend::onnx::Node& node, const 
 
     auto activation_result = activation_fn(input_dequantized.get_node_shared_ptr());
 
-    auto scaled_result_float = std::make_shared<v1::Divide>(activation_result, output_scale);
-    auto quantized_result =
-        std::make_shared<v1::Add>(std::make_shared<v0::Convert>(scaled_result_float, input_tensor.get_element_type()),
-                                  output_zero_point);
-
-    return ov::OutputVector{quantized_result->output(0)};
+    return {quantize_fn(output_scale, output_zero_point, activation_result)};
 }
 
 ov::OutputVector qlinear_sigmoid(const ov::frontend::onnx::Node& node) {
@@ -74,7 +79,7 @@ ov::OutputVector qlinear_leaky_relu(const ov::frontend::onnx::Node& node) {
 }
 
 ov::OutputVector qlinear_avg_pool(const ov::frontend::onnx::Node& node) {
-    return qlinear_activation(node, [&](const std::shared_ptr<ov::Node>& input_dequantized) {
+    const auto avg_pool_fn = [&](const std::shared_ptr<ov::Node>& input_dequantized) {
         const auto kernel_shape = node.get_attribute_value<std::vector<int64_t>>("kernel_shape");
         auto strides = node.get_attribute_value<std::vector<int64_t>>("strides", std::vector<int64_t>{1});
         auto pads = node.get_attribute_value<std::vector<int64_t>>("pads", std::vector<int64_t>{0});
@@ -101,7 +106,9 @@ ov::OutputVector qlinear_avg_pool(const ov::frontend::onnx::Node& node) {
                                                                                  : PadType::EXPLICIT);
 
         return avg_pool;
-    });
+    };
+    // For average pooling ONNX Runtime adds the zero point before rounding
+    return qlinear_activation(node, avg_pool_fn, ai_onnx::detail::make_fake_quantize);
 }
 
 ov::OutputVector qlinear_reduce_mean(const ov::frontend::onnx::Node& node) {
