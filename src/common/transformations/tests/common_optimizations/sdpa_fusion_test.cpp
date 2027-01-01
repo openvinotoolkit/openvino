@@ -1229,6 +1229,84 @@ TEST_F(TransformationTestsF, SDPAFusionTest_ReshapeOptimizationWithMaskCausal) {
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
+struct SDPAReshapeParams {
+    std::string name;
+    Shape input_shape;
+    Shape qk_reshape;
+    Shape v_reshape;
+    PartialShape mask_shape;
+};
+
+// The Reshapes around SDPA can't be removed, the model has to stay unchanged.
+class SDPAReshapeNotFused : public TransformationTestsF, public ::testing::WithParamInterface<SDPAReshapeParams> {
+public:
+    static std::string get_name(const ::testing::TestParamInfo<SDPAReshapeParams>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(SDPAReshapeNotFused, CompareWithOriginal) {
+    const auto& p = GetParam();
+
+    SDPA sdpa(f32, p.input_shape, p.input_shape, p.input_shape);
+    sdpa.reshape_q(p.qk_reshape);
+    sdpa.reshape_k(p.qk_reshape);
+    sdpa.reshape_v(p.v_reshape);
+    sdpa.set_mask(p.mask_shape);
+    sdpa.create_reference_sdpa();
+    sdpa.reshape_sdpa(p.input_shape);
+
+    model = sdpa.build_model();
+    manager.register_pass<ov::pass::SDPAFusion>();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SDPAFusion,
+    SDPAReshapeNotFused,
+    Values(
+        SDPAReshapeParams{"LastDimsRegrouped", {1, 1, 16, 128}, {1, 1, 32, 64}, {1, 1, 32, 64}, {1, 1, 1, 1}},
+        SDPAReshapeParams{"LastDimsRegroupedMaskAddsBatch",
+                          {1, 1, 16, 128},
+                          {1, 1, 32, 64},
+                          {8, 1, 32, 8},
+                          {8, 1, 1, 1}},
+        SDPAReshapeParams{"HeadsSplitFromEmbedding", {2, 16, 128}, {2, 16, 8, 16}, {2, 16, 8, 16}, {1, 1, 1}},
+        SDPAReshapeParams{"MaskAppliedToOtherBatch", {2, 2, 2, 16, 32}, {2, 4, 16, 32}, {2, 4, 16, 32}, {2, 1, 16, 16}},
+        SDPAReshapeParams{"MaskWithDynamicBatch", {2, 2, 2, 16, 32}, {2, 4, 16, 32}, {2, 4, 16, 32}, {-1, 1, 16, 16}},
+        SDPAReshapeParams{"OutputShapeBecomesDynamic",
+                          {1, 1, 8, 64},
+                          {1, 1, 1, 8, 64},
+                          {1, 1, 1, 8, 64},
+                          {-1, 1, 8, 8}}),
+    SDPAReshapeNotFused::get_name);
+
+// The batch dim set in the mask stays in place, so the Reshapes can be removed.
+TEST_F(TransformationTestsF, SDPAFusionTest_ReshapeOptimizationMaskBatchKept) {
+    const PartialShape input_shape{2, 3, 16, 32};
+    const Shape reshape_shape{1, 2, 3, 16, 32};
+    const PartialShape mask_shape{3, 16, 16};
+    {
+        SDPA sdpa(f32, input_shape, input_shape, input_shape);
+        sdpa.reshape_q(reshape_shape);
+        sdpa.reshape_k(reshape_shape);
+        sdpa.reshape_v(reshape_shape);
+        sdpa.set_mask(mask_shape);
+        sdpa.create_reference_sdpa();
+        sdpa.reshape_sdpa({2, 3, 16, 32});
+
+        model = sdpa.build_model();
+        manager.register_pass<ov::pass::SDPAFusion>();
+    }
+    {
+        SDPA sdpa_ref(f32, input_shape, input_shape, input_shape);
+        sdpa_ref.set_mask(mask_shape);
+        sdpa_ref.create_reference_sdpa();
+        model_ref = sdpa_ref.build_model();
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
 class SDPASqueezeOutput : public TransformationTestsF, public ::testing::WithParamInterface<PartialShape> {};
 
 TEST_P(SDPASqueezeOutput, SDPAFusionTest_SqueezeOutput) {

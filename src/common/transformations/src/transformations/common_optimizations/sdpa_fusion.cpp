@@ -31,6 +31,7 @@
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
+#include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 using ov::pass::pattern::any_input;
@@ -144,6 +145,35 @@ std::shared_ptr<ov::Node> try_align_outputs(const std::shared_ptr<ov::Node>& src
     return reshape;
 }
 
+bool last_two_dims_are_equal(const ov::PartialShape& lhs, const ov::PartialShape& rhs) {
+    return lhs.rank().is_static() && rhs.rank().is_static() && lhs.size() >= 2 && rhs.size() >= 2 &&
+           ov::symbol::util::dims_are_equal(lhs[lhs.size() - 1], rhs[rhs.size() - 1]) &&
+           ov::symbol::util::dims_are_equal(lhs[lhs.size() - 2], rhs[rhs.size() - 2]);
+}
+
+// Checks that the mask is applied to the same batches when the batch dims of the SDPA inputs change from `old_shape` to
+// `new_shape`. The mask is broadcast from the right, so every batch dim up to the outermost mask dim which is not
+// equal to 1 has to stay in place.
+bool mask_batches_are_kept(const ov::PartialShape& mask,
+                           const ov::PartialShape& old_shape,
+                           const ov::PartialShape& new_shape) {
+    size_t outermost = 0;
+    for (size_t i = 3; i <= mask.size(); ++i) {
+        if (mask[mask.size() - i] != 1) {
+            outermost = i;
+        }
+    }
+    if (outermost > old_shape.size() || outermost > new_shape.size()) {
+        return false;
+    }
+    for (size_t i = 3; i <= outermost; ++i) {
+        if (!ov::symbol::util::dims_are_equal(old_shape[old_shape.size() - i], new_shape[new_shape.size() - i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 namespace ov::pass {
@@ -216,6 +246,21 @@ SDPAReshapeFusion::SDPAReshapeFusion() {
             return false;
         }
 
+        // The Reshapes may only regroup the batch dims, other sequence or embedding dims give a different attention.
+        const auto& q_shape = q_node.get_partial_shape();
+        const auto& v_shape = v_node.get_partial_shape();
+        const auto& sdpa_q_shape = sdpa->get_input_partial_shape(0);
+        if (!last_two_dims_are_equal(sdpa_q_shape, q_shape) ||
+            !last_two_dims_are_equal(sdpa->get_input_partial_shape(1), v_shape) ||
+            !last_two_dims_are_equal(sdpa->get_input_partial_shape(2), v_shape)) {
+            return false;
+        }
+
+        // The mask is reused as is, so it has to address the same batches without the Reshapes.
+        if (!sdpa->get_causal() && !mask_batches_are_kept(mask_node.get_partial_shape(), sdpa_q_shape, q_shape)) {
+            return false;
+        }
+
         const auto& sm = m.get_symbols();
 
         auto symbols_to_find = sm.at("Batches").g();
@@ -253,6 +298,10 @@ SDPAReshapeFusion::SDPAReshapeFusion() {
 
         auto new_sdpa_node = sdpa->clone_with_new_inputs(
             {q_node, k_node, v_node, sdpa->input(3).get_source_output(), sdpa->input(4).get_source_output()});
+
+        if (!post_sdpa_node->get_output_partial_shape(0).relaxes(new_sdpa_node->get_output_partial_shape(0))) {
+            return false;
+        }
 
         new_sdpa_node->set_friendly_name(post_sdpa_node->get_friendly_name());
         ov::copy_runtime_info(post_sdpa_node, new_sdpa_node);

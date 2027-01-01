@@ -56,6 +56,16 @@ public:
     SDPAFusionMatcher();
 };
 
+/// This pass removes the Reshape/Unsqueeze ops which regroup the batch dims around Scaled Dot Product Attention.
+/// Before:
+///   Q, K, V -> Reshape/Unsqueeze -> ScaledDotProductAttention -> Reshape/Unsqueeze
+/// After:
+///   Q, K, V -> ScaledDotProductAttention
+///
+/// The fusion is skipped if:
+///  - the sequence or embedding dims at the SDPA inputs differ from the ones of the original Q and V;
+///  - the attention mask has batch dims which would be applied to other batches without the Reshapes;
+///  - the output shape would change or become less specific.
 class TRANSFORMATIONS_API SDPAReshapeFusion : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("SDPAReshapeFusion", "0");
