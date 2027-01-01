@@ -104,14 +104,19 @@ Coordinate InterpolateEvalHelper::get_input_coords_for_nearest_mode(const Coordi
     std::size_t input_rank = m_input_data_shape.size();
     auto input_coord = output_coord;
     for (std::size_t i = 0; i < input_rank; ++i) {
+        // An axis that is not resized maps 1:1. Keep it in integers: float32 is not exact above 2^24.
+        if (m_out_shape[i] == m_input_data_shape[i]) {
+            continue;
+        }
         float length_original = static_cast<float>(m_input_data_shape[i]);
         float in_coord = m_get_original_coord(static_cast<float>(output_coord[i]),
                                               m_all_scales[i],
                                               static_cast<float>(m_out_shape[i]),
                                               length_original);
         int64_t nearest_pixel = m_get_nearest_pixel(in_coord, m_all_scales[i] < 1.0);
+        // Clamp to the integer size: float(dim) can round up, past the last element.
         input_coord[i] =
-            std::max(static_cast<int64_t>(0), std::min(nearest_pixel, static_cast<int64_t>(length_original) - 1));
+            std::max(static_cast<int64_t>(0), std::min(nearest_pixel, static_cast<int64_t>(m_input_data_shape[i]) - 1));
     }
 
     return input_coord;
