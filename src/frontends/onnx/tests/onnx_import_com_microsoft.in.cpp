@@ -2965,6 +2965,38 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_quickgelu) {
     }
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_quickgelu_f16_default_alpha) {
+    const auto model = convert_model("com.microsoft/quick_gelu_f16.onnx");
+    EXPECT_EQ(model->output(0).get_element_type(), ov::element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{2, 3},
+                                     {ov::float16(-3.f),
+                                      ov::float16(-1.f),
+                                      ov::float16(-0.5f),
+                                      ov::float16(0.f),
+                                      ov::float16(0.5f),
+                                      ov::float16(3.f)});
+    test_case.add_expected_output<ov::float16>(Shape{2, 3},
+                                               {ov::float16(-0.01807f),
+                                                ov::float16(-0.1542f),
+                                                ov::float16(-0.1497f),
+                                                ov::float16(0.f),
+                                                ov::float16(0.3503f),
+                                                ov::float16(2.982f)});
+    test_case.run_with_tolerance_as_fp(0.002f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_quickgelu_scalar) {
+    const auto model = convert_model("com.microsoft/quick_gelu_scalar.onnx");
+    EXPECT_EQ(model->output(0).get_partial_shape(), (ov::PartialShape{}));
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{}, {0.5f});
+    test_case.add_expected_output<float>(Shape{}, {0.3503884f});
+    test_case.run_with_tolerance_as_fp(0.0001f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_dynamic_quantize_matmul) {
     const auto model = convert_model("com.microsoft/dynamic_quantize_matmul.onnx");
     auto test_case = ov::test::TestCase(model, s_device);

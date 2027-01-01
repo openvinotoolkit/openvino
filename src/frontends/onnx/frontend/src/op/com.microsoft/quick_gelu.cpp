@@ -33,10 +33,8 @@ ov::OutputVector quick_gelu(const ov::frontend::onnx::Node& node) {
     constexpr auto ort_default = 1.702f;
     const float alpha = node.get_attribute_value<float>("alpha", ort_default);
 
-    // Numpy broadcasting rule is automatically applied with mismatched shapes according to:
-    // https://docs.openvino.ai/2022.3/openvino_docs_ops_arithmetic_Multiply_1.html "Tensor with dimension of size 1
-    // will be implicitly broadcasted to match the size of the second tensor." Convert alpha to tensor with size 1
-    const auto alpha_tensor = std::make_shared<v0::Constant>(ov::element::f32, Shape{1}, alpha);
+    // alpha must have the element type of x, and it is a scalar so that the output keeps the shape of x for any rank
+    const auto alpha_tensor = v0::Constant::create(element_type, ov::Shape{}, {alpha});
 
     auto alpha_x = std::make_shared<v1::Multiply>(alpha_tensor, x);
     auto sig_alpha_x = std::make_shared<v0::Sigmoid>(alpha_x);
