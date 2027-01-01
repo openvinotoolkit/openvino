@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -12,6 +12,7 @@
 #include <intel_gpu/primitives/softmax.hpp>
 
 #include <softmax_inst.h>
+#include "softmax/softmax_kernel_ref.h"
 
 using namespace cldnn;
 using namespace std;
@@ -283,6 +284,31 @@ TEST(softmax_gpu_bfyx_f32, normalize_y) {
             }
         }
     }
+}
+
+TEST(softmax_gpu_ref, parallelizes_long_contiguous_rows) {
+    kernel_selector::softmax_params params;
+    params.engineInfo.maxWorkGroupSize = 256;
+    params.engineInfo.maxLocalMemSize = 32768;
+    params.dim = kernel_selector::SoftmaxDim::FEATURE;
+    kernel_selector::SoftmaxKernelRef kernel;
+    auto dispatch = [&](size_t length, size_t x) {
+        params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{x, 1, length, 7}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+        params.outputs = params.inputs;
+        return kernel.GetKernelsData(params).at(0).kernels.at(0).params.workGroups;
+    };
+
+    for (size_t length : {1024, 1025}) {
+        const auto groups = dispatch(length, 1);
+        const auto workers = groups.local[0];
+        EXPECT_GT(workers, 1u);
+        EXPECT_EQ(groups.global, (std::vector<size_t>{workers, 1, 7}));
+        EXPECT_EQ(groups.local, (std::vector<size_t>{workers, 1, 1}));
+    }
+    EXPECT_EQ(dispatch(1023, 1).global[0], 1u);
+    EXPECT_EQ(dispatch(1025, 2).global[0], 2u);
+    params.is_shape_agnostic = true;
+    EXPECT_EQ(dispatch(1025, 1).global[0], 1u);
 }
 
 TEST(softmax_gpu_bfyx_f32, normalize_f) {

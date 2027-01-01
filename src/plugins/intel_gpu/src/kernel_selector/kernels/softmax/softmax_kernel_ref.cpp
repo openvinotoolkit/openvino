@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+﻿// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -33,6 +33,34 @@ ParamsKey SoftmaxKernelRef::GetSupportedKey() const {
     return k;
 }
 
+static bool is_long_contiguous_fp32_row(const DataTensor& tensor, SoftmaxDim dim) {
+    if (tensor.GetDType() != Datatype::F32 || !SimpleLayout(tensor.GetLayout())) {
+        return false;
+    }
+
+    const auto is_long_contiguous = [](const Tensor::Dim& axis) {
+        return axis.pitch == 1 && axis.v >= 1024;
+    };
+    switch (dim) {
+    case SoftmaxDim::X:
+        return is_long_contiguous(tensor.X());
+    case SoftmaxDim::Y:
+        return is_long_contiguous(tensor.Y());
+    case SoftmaxDim::Z:
+        return is_long_contiguous(tensor.Z());
+    case SoftmaxDim::FEATURE:
+        return is_long_contiguous(tensor.Feature());
+    default:
+        return false;
+    }
+}
+
+static bool can_parallelize_rows(const softmax_params& params, size_t workers) {
+    return !params.is_shape_agnostic && !params.has_dynamic_tensors() && !params.log_softmax && params.fused_ops.empty() &&
+           params.engineInfo.GetMaxWorkItemSize(0) >= workers && params.engineInfo.maxLocalMemSize >= 2 * workers * sizeof(float) &&
+           is_long_contiguous_fp32_row(params.inputs[0], params.dim) && is_long_contiguous_fp32_row(params.outputs[0], params.dim);
+}
+
 SoftmaxKernelRef::Parent::DispatchData SoftmaxKernelRef::SetDefault(const softmax_params& params) const {
     auto dispatchData = Parent::SetDefault(params);
 
@@ -40,7 +68,15 @@ SoftmaxKernelRef::Parent::DispatchData SoftmaxKernelRef::SetDefault(const softma
 
     assert(dispatchData.gws.size() == 3);
 
-    dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo);
+    // The local max and sum reductions halve the number of workers at each step.
+    constexpr size_t workers = 128;
+    if (can_parallelize_rows(params, workers)) {
+        dispatchData.rowWorkers = workers;
+        dispatchData.gws[0] *= workers;
+        dispatchData.lws = {workers, 1, 1};
+    } else {
+        dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo);
+    }
 
     return dispatchData;
 }
@@ -91,6 +127,7 @@ KernelsData SoftmaxKernelRef::GetKernelsData(const Params& params) const {
 
 JitConstants SoftmaxKernelRef::GetJitConstants(const softmax_params& params, DispatchData dispatchData) const {
     auto jit = Parent::GetJitConstants(params, dispatchData);
+    jit.AddConstant(MakeJitConstant("ROW_WORKERS", dispatchData.rowWorkers));
     if (!SimpleLayout(params.inputs[0].GetLayout())) {
         jit.AddConstant(MakeJitConstant("SOFTMAX_DIM_" + toString(params.dim), "1"));
     }
