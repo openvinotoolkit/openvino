@@ -32,6 +32,7 @@ OP_CONVERTER(translate_add_);
 OP_CONVERTER(translate_aminmax);
 OP_CONVERTER(translate_mul);
 OP_CONVERTER(translate_mul_);
+OP_CONVERTER(translate_addbmm);
 OP_CONVERTER(translate_addcmul);
 OP_CONVERTER(translate_addmm);
 OP_CONVERTER(translate_alias_copy);
@@ -328,6 +329,7 @@ OP_CONVERTER(translate_quantized_convnd_relu);
 OP_CONVERTER(translate_quantized_linear);
 OP_CONVERTER(translate_xor);
 // Torch FX Translations
+OP_CONVERTER(translate_addbmm_fx);
 OP_CONVERTER(translate_addcmul_fx);
 OP_CONVERTER(translate_addmm_fx);
 OP_CONVERTER(translate_any_fx);
@@ -448,6 +450,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::fractional_max_pool3d", op::quantizable_op<op::translate_fractional_max_pool3d>},
         {"aten::add", op::translate_add},
         {"aten::add_", op::translate_add_},
+        {"aten::addbmm", op::optional_out<op::translate_addbmm, 5>},
         {"aten::addcmul", op::translate_addcmul},
         {"aten::addmm", op::translate_addmm},
         {"aten::alias", op::skip_node},
@@ -933,6 +936,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten._softmax.default", op::translate_softmax_fx},
         {"aten._to_copy.default", op::translate_to_fx},
         {"aten._unsafe_view.default", op::translate_reshape},
+        {"aten.addbmm.default", op::translate_addbmm_fx},
         {"aten.addcmul.default", op::translate_addcmul_fx},
         {"aten.addmm.default", op::translate_addmm_fx},
         {"aten.any.default", op::translate_any_fx},
