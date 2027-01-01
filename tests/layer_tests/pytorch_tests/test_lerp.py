@@ -1,6 +1,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pytest
 import torch
 from packaging import version
@@ -58,4 +59,30 @@ class TestLerp(PytorchLayerTest):
             ir_version,
             use_convert_model=True,
             fx_kind=fx_op,
+        )
+
+
+class TestLerpEndpoints(PytorchLayerTest):
+    def _prepare_input(self):
+        start = np.array([10, 100_000_000, 100_000_000], dtype=np.float32)
+        end = np.ones_like(start)
+        weight = np.array([1, 1, 0], dtype=np.float32)
+        return start, end, weight
+
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_lerp_endpoints(self, ie_device, precision, ir_version):
+        class Blend(torch.nn.Module):
+            def forward(self, start, end, weight):
+                return torch.lerp(start, end, weight)
+
+        self._test(
+            Blend(),
+            "aten::lerp",
+            ie_device,
+            precision,
+            ir_version,
+            use_convert_model=True,
+            fx_kind="aten.lerp",
         )
