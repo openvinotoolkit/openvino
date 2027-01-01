@@ -128,6 +128,7 @@ std::vector<std::vector<float>> run_prefill(ov::Core& core, bool f16ic, size_t c
                                   {},
                                   ov::get_tensor_impl(ple),
                                   {},
+                                  {},
                                   {});
         } else {
             request.infer();

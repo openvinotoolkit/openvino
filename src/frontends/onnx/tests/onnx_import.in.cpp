@@ -2044,6 +2044,31 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_as_0_dim_input) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_empty_name) {
+    // axes input given as "" means omitted, same as no axes input
+    auto model = convert_model("reduce_sum_13_axes_empty_name.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(
+        {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {16.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_mean_18_axes_empty_name_with_noop) {
+    // axes input given as "" with noop_with_empty_axes=1 returns the input unchanged
+    auto model = convert_model("reduce_mean_18_axes_empty_name_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f});
+
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 4, 4},
+        {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_input_dynamic) {
     auto model = convert_model("reduce_sum_13_input_dynamic.onnx");
 
@@ -2099,6 +2124,51 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_empty_without_noop)
 
     test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {16.0f});
     test_case.run();
+}
+
+// noop_with_empty_axes=1 with empty axes skips only the reduction step:
+// ReduceL1 still returns |x|, ReduceL2 sqrt(x * x) and ReduceLogSum log(x).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l1_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_l1_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {-2.0f, -1.0f, 0.5f, 1.0f, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {2.0f, 1.0f, 0.5f, 1.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l2_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_l2_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {-2.0f, -1.0f, 0.5f, 1.0f, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {2.0f, 1.0f, 0.5f, 1.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+// The square is computed in f32, so it overflows to infinity for 2^64 and underflows to zero for 2^-80.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l2_18_axes_empty_with_noop_boundary_values) {
+    auto model = convert_model("reduce_l2_18_axes_empty_with_noop.onnx");
+
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto large = std::ldexp(1.0f, 64);
+    const auto small = std::ldexp(1.0f, -80);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {large, -large, small, -small, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {inf, inf, 0.0f, 0.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_log_sum_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 0.25f});
+    test_case.add_expected_output<float>(
+        Shape{2, 3},
+        {std::log(0.5f), std::log(1.0f), std::log(2.0f), std::log(4.0f), std::log(8.0f), std::log(0.25f)});
+    test_case.run_with_tolerance_as_fp();
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize10_asymertic_last_dim) {
@@ -3926,6 +3996,17 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shrink_float) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shrink_nonfinite) {
+    const auto model = convert_model("shrink_float.onnx");
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({-inf, -2.f, -1.5f, -1.f, 0.f, nan, 1.f, 1.5f, 2.f, inf, 3.f});
+    test_case.add_expected_output<float>(Shape{11}, {-inf, -1.5f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.5f, inf, 2.5f});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shrink_int) {
     const auto model = convert_model("shrink_int.onnx");
 
@@ -5726,6 +5807,29 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_mvn_v6) {
          0.81808794f, 0.85865635f, -1.1060555f,  -0.05552877f, -0.78310335f, 0.83281356f, -1.250282f,
          0.67467856f, 0.7669372f,  0.9113869f,   -1.6463585f,  -0.23402764f, 1.6092131f,  0.42940593f,
          1.2906139f,  1.1860244f,  -0.92945826f, 0.0721334f,   -0.38174f,    -1.7799333f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_mvn_opset29_epsilon) {
+    auto model = convert_model("mvn_opset29_epsilon.onnx");
+
+    // epsilon = 0.5 is added to the standard deviation of each channel
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.f, 2.f, 3.f, 4.f, 10.f, 20.f, 30.f, 40.f});
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 2, 2},
+        {-0.92705098f, -0.30901699f, 0.30901699f, 0.92705098f, -1.28420920f, -0.42806973f, 0.42806973f, 1.28420920f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_mvn_opset29_default_epsilon) {
+    auto model = convert_model("mvn_opset29_default_epsilon.onnx");
+
+    // The standard deviation of the first channel is 1e-8, so the default epsilon of 1e-9 affects the result
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({-1e-8f, 1e-8f, -1e-8f, 1e-8f, -1.f, 1.f, -1.f, 1.f});
+    test_case.add_expected_output<float>(Shape{1, 2, 2, 2},
+                                         {-0.90909091f, 0.90909091f, -0.90909091f, 0.90909091f, -1.f, 1.f, -1.f, 1.f});
     test_case.run();
 }
 
