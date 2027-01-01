@@ -682,6 +682,13 @@ void load_gguf_tensors(GgufFile& file, GgufWeightTable& arrays) {
 
     for (size_t idx = 0; idx < infos.size(); ++idx) {
         const TensorInfo& ti = infos[idx];
+        OPENVINO_ASSERT(ti.offset % alignment == 0,
+                        "[load_gguf] tensor '",
+                        ti.name,
+                        "' offset ",
+                        ti.offset,
+                        " is not aligned to general.alignment ",
+                        alignment);
         GgufTensor tensor;
         tensor.name = ti.name.data();
         tensor.namelen = ti.name.size();
