@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -109,6 +109,19 @@ INSTANTIATE_TEST_SUITE_P(
     smoke_MaxPool_With_Hardcoded_Refs,
     ReferenceMaxPoolLayerTestV8,
     ::testing::Values(
+        MaxPoolParams(Shape{1, 1, 4},
+                      element::i32,
+                      std::vector<int32_t>{3, 1, 4, 2},
+                      Shape{1, 1, 3},
+                      std::vector<int32_t>{3, 4, 4},
+                      element::i32,
+                      std::vector<int32_t>{0, 2, 2},
+                      Strides{1},
+                      Strides{},
+                      Shape{},
+                      Shape{},
+                      Shape{2},
+                      op::RoundingType::FLOOR),
         MaxPoolParams(Shape{1, 1, 9},
                       element::i32,
                       std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9},
@@ -498,6 +511,19 @@ INSTANTIATE_TEST_SUITE_P(
     smoke_MaxPool_With_Hardcoded_Refs,
     ReferenceMaxPoolLayerTestV14,
     ::testing::Values(
+        MaxPoolParams(Shape{1, 1, 3, 3},
+                      element::f32,
+                      std::vector<float>{-1, 4, 2, 5, 3, 9, 7, 8, 6},
+                      Shape{1, 1, 2, 2},
+                      std::vector<float>{5, 9, 8, 6},
+                      element::i64,
+                      std::vector<int64_t>{3, 5, 7, 8},
+                      Strides{2, 2},
+                      Strides{},
+                      Shape{},
+                      Shape{},
+                      Shape{2, 2},
+                      ov::op::RoundingType::CEIL_TORCH),
         MaxPoolParams(Shape{1, 1, 9},
                       element::i32,
                       std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9},
