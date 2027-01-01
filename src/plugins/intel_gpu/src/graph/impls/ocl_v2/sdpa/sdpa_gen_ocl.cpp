@@ -2,10 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 // clang-format off
-// Put this file at first to avoid incorrect header files includes order.
-// For example, intel_gpu/runtime/utils.hpp will causes compiling error in hash<dnnl::impl::primitive_hashing::key_t>
 #include "sdpa_gen_ocl.hpp"
 #include "paged_attention_opt.hpp"
 
@@ -18,9 +15,9 @@
 #include "sdpa_ocl_utils.hpp"
 #include "../utils/kernel_generator.hpp"
 // clang-format on
-#    include <algorithm>
-#    include <cmath>
-#    include <iostream>
+#include <algorithm>
+#include <cmath>
+#include <iostream>
 namespace ov::intel_gpu::ocl {
 namespace {
 using namespace sdpa_ocl_utils;
@@ -2607,4 +2604,3 @@ size_t SDPAOclGenerator::decode_partitions(const kernel_impl_params& params_in) 
 }
 
 }  // namespace ov::intel_gpu::ocl
-#endif

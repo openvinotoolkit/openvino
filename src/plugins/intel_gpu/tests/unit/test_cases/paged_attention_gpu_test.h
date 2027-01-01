@@ -2530,7 +2530,7 @@ public:
         }
 
         // Verify KV cache was correctly written (CM PA path only)
-        // NOTE: This verification is specific to CM PA layout and should NOT run for OCL micro_sdpa
+        // NOTE: This verification is specific to CM PA layout and should NOT run for the OCL kernels
         // because they use different layouts (key cache is [N,K,H,B] in OCL vs [N,K,B,H] in CM)
         verify_cm_kv_cache_write(p);
 
@@ -3311,7 +3311,7 @@ struct paged_attention_test_params {
     std::optional<std::vector<ov::float16>> sink_values = std::nullopt;
     // When true, forces could_use_flashattn_v2(true) to guarantee the FA_V2 kernel path.
     bool force_flashattn_v2 = false;
-    // When true, disables micro SDPA (GPU_ENABLE_SDPA_MICRO=false) so the OCL kernels run.
+    // When true, disables the DPAS kernel sdpa_ocl (GPU_ENABLE_SDPA_MICRO=false) so the opt kernels run.
     bool disable_sdpa_micro = false;
 
     // Replaces generated Key inputs with zeros and validates BY_CHANNEL cache scales.

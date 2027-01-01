@@ -399,7 +399,6 @@ struct EngineInfo {
     bool enable_sub_groups_emulation = false;
     bool enable_large_allocations = false;
     bool bOptHintsSupport = false;
-    bool supports_microkernels = false;
     bool supports_work_group_collective_functions = false;
     bool supports_register_file_size_option = false;
     uint32_t vendor_id = 0x0;

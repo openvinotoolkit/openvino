@@ -779,7 +779,7 @@ TEST_F(SDPABooleanMaskUnsupportedSink, BF16Sink) {
     ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 0);
 }
 
-// GPU_ENABLE_SDPA_MICRO is not a public property, so sdpa_micro is disabled through its environment knob.
+// GPU_ENABLE_SDPA_MICRO is not a public property, so sdpa_ocl is disabled through its environment knob.
 class ScopedSdpaMicroDisabled {
 public:
     ScopedSdpaMicroDisabled() {

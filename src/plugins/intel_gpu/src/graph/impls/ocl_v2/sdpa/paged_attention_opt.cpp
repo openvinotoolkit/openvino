@@ -3,8 +3,6 @@
 //
 
 // clang-format off
-// Put this file at first to avoid incorrect header files includes order.
-// For example, intel_gpu/runtime/utils.hpp will causes compiling error in hash<dnnl::impl::primitive_hashing::key_t>
 #include "sdpa_gen_ocl.hpp"
 // clang-format on
 #include "paged_attention_opt.hpp"
@@ -369,11 +367,9 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
     return GQAMultiTokensKernel::SMALL_Q;
 }
 
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 inline bool can_use_gqa_multi_tokens_kernel(const kernel_impl_params& params, const PagedAttentionStage& stage, bool sdpa_ocl_mixed) {
     return select_gqa_multi_tokens_kernel(params, stage, sdpa_ocl_mixed) != GQAMultiTokensKernel::NONE;
 }
-#endif
 
 inline void add_gqa_jit_constants(JitConstants& jit, const kernel_impl_params& params) {
     const auto desc = params.typed_desc<paged_attention>();
@@ -1701,14 +1697,12 @@ public:
     // GENERATE stage alternative to pa_single_token / pa_gqa_single_token; feeds the same
     // pa_single_token_finalization. Only added when SDPAOclDecodeGenerator::supported().
     Stage::Ptr pa_sdpa_ocl_decode = make_stage<SDPAOclDecodeGenerator>();
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     // The DPAS PREFILL/MIXED kernel (sdpa_ocl). Its stages exist in every impl, because a loaded or cloned impl is
     // default-constructed and only gets _order (indices into _stages) back; the params ctor adds the pair
     // (choose_sdpa_ocl) and everything after that reads has_stage() (sdpa_ocl_staged), never the environment.
     // Indices 13/14.
     Stage::Ptr pa_sdpa_ocl = make_stage<SDPAOclGenerator>(true);
     Stage::Ptr pa_sdpa_ocl_mixed = make_stage<SDPAOclGenerator>(false);
-#endif
 
     PagedAttentionOptImpl() : SDPAImplBase(PagedAttentionOpt::get_type_info_static()) {}
     explicit PagedAttentionOptImpl(const kernel_impl_params& params) : PagedAttentionOptImpl() {
@@ -1717,12 +1711,10 @@ public:
         const bool has_rotated_blocks = desc->has_rotated_blocks;
         const bool has_adaptive_rkv = desc->has_adaptive_rkv;
 
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (choose_sdpa_ocl(params)) {
             add_stage(pa_sdpa_ocl, params);
             add_stage(pa_sdpa_ocl_mixed, params);
         }
-#endif
 
         add_stage(kv_cache_update, params);
         add_stage(pa_multi_token, params);
@@ -1757,7 +1749,6 @@ public:
         }
     }
 
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     // Whether sdpa_ocl is staged for a PA stage (PREFILL / MIXED; GENERATE never). has_stage() rather than the gate, so a
     // loaded or cloned impl (and one whose add_stage() swallowed a codegen failure) dispatches only what was actually built.
     bool sdpa_ocl_staged(const PagedAttentionStage& stage) const {
@@ -1795,8 +1786,7 @@ public:
             return false;
         }
 
-        // sdpa_ocl runs on its lane only (xe_hpc, Xe2+ and xe_hpg XMX). Every other device runs the opt kernels; it needs no oneDNN
-        // microkernel support.
+        // sdpa_ocl runs on its lane only (xe_hpc, Xe2+ and xe_hpg XMX). Every other device runs the opt kernels.
         if (!cldnn::paged_attention::sdpa_ocl_selected(info)) {
             return false;
         }
@@ -1842,12 +1832,6 @@ public:
         }
         return default_block_size;
     }
-#else
-    size_t get_query_block_size(const kernel_impl_params& params, const PagedAttentionStage& stage, const bool use_sdpa_ocl) const {
-        const auto default_block_size = 16;
-        return default_block_size;
-    }
-#endif
 
     void update_rt_params(const primitive_inst& instance) override {
         update_stages_flags(instance);
@@ -1937,11 +1921,7 @@ public:
             rt_params->paged_attention_snap_kv_tokens = 0;
         }
 
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         rt_params->use_sdpa_ocl = can_use_sdpa_ocl_for(params, rt_params->stage);
-#else
-        rt_params->use_sdpa_ocl = false;
-#endif
 
         rt_params->query_block_size = get_query_block_size(params, rt_params->stage, rt_params->use_sdpa_ocl);
 
@@ -1957,11 +1937,7 @@ public:
                 rt_params->use_gqa_kernel = can_use_gqa_kernel(params, PagedAttentionStage::GENERATE, rt_params->max_context_len);
             }
         } else if (rt_params->stage == PagedAttentionStage::MIXED && !rt_params->use_sdpa_ocl) {
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             const bool sdpa_ocl_mixed = sdpa_ocl_staged(PagedAttentionStage::MIXED);
-#else
-            const bool sdpa_ocl_mixed = false;
-#endif
             rt_params->gqa_multi_tokens_kernel = select_gqa_multi_tokens_kernel(params, rt_params->stage, sdpa_ocl_mixed);
             rt_params->use_gqa_kernel = rt_params->gqa_multi_tokens_kernel != GQAMultiTokensKernel::NONE;
         } else {
@@ -2012,12 +1988,9 @@ public:
         }
 
         if (rt_params->stage == PagedAttentionStage::PREFILL) {
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             if (rt_params->use_sdpa_ocl) {
                 res_event = {execute_stage(res_event, instance, pa_sdpa_ocl)};
-            } else
-#endif
-            {
+            } else {
                 res_event = {execute_stage(res_event, instance, pa_sdpa_opt)};
             }
         } else if (rt_params->stage == PagedAttentionStage::GENERATE || rt_params->stage == PagedAttentionStage::MIXED) {
@@ -2032,12 +2005,9 @@ public:
                                            instance,
                                            multi_tokens_mode ? get_gqa_multi_token_stage(rt_params->gqa_multi_tokens_kernel) : pa_gqa_single_token)};
             } else {
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
                 if (multi_tokens_mode && rt_params->use_sdpa_ocl) {
                     res_event = {execute_stage(res_event, instance, pa_sdpa_ocl_mixed)};
-                } else
-#endif
-                {
+                } else {
                     res_event = {execute_stage(res_event, instance, multi_tokens_mode ? pa_multi_token : pa_single_token)};
                 }
             }
@@ -2147,7 +2117,6 @@ public:
             num_of_partitions = ceil_div(max_context_len, partition_size);
         }
         bool use_sdpa_ocl = false;
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         // Keep internal buffer layout decision aligned with execute() path.
         // If runtime params are already prepared, they are the source of truth.
         if (rt_params != nullptr && rt_params->num_of_partitions != 0) {
@@ -2155,7 +2124,6 @@ public:
         } else {
             use_sdpa_ocl = can_use_sdpa_ocl_for(params, stage);
         }
-#endif
         GPU_DEBUG_TRACE_DETAIL << "get_internal_buffer_descs: stage = " << static_cast<size_t>(stage) << std::endl;
         int64_t paged_attention_aligned_seq_len = -1;
         if (!params.is_dynamic()) {
@@ -2239,14 +2207,12 @@ public:
             internal_buffers.emplace_back(total_tokens, softmax_accumulator_type, lockable, not_shareable);  // 9
         }
 
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (use_sdpa_ocl) {
             const auto wg_tile_q = 8;  // The smallest query block of the sdpa_ocl PREFILL and MIXED kernels, which share the buffer.
             const auto target_seq_len = std::max(paged_attention_aligned_seq_len, static_cast<int64_t>(1));
             const auto indexes_buf_size = ceil_div(target_seq_len, wg_tile_q) * 2;
             internal_buffers.emplace_back(indexes_buf_size * 4, indexes_dt, lockable, not_shareable);
         }
-#endif
 
         // Adaptive RKV Diversity buffers (allocated when enabled, execution determined by runtime evictable_sizes)
         const bool has_adaptive_rkv = desc->has_adaptive_rkv;

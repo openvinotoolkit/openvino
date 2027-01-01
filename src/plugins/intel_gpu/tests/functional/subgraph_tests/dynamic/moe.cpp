@@ -760,7 +760,7 @@ void unset_env_var(const char* name) {
 }
 
 // GGUF Q4_1/Q4_K store integer zero points as u8 next to u4 weights; kernels must not assume packed u4 zero points.
-// opt_in_prefill selects the non-default prefill kernels: fused MoE micro-GEMM (Xe2+) or GatherMatmul oneDNN grouped matmul.
+// opt_in_prefill selects the non-default prefill kernels: the fused MoE per-expert oneDNN matmul loop or GatherMatmul oneDNN grouped matmul.
 class MoECompressedZeroPointTest : public MoECompressedFusionTest {
 protected:
     MoECompressedZeroPointTest(ov::element::Type zero_point_type, bool opt_in_prefill) : zero_point_type(zero_point_type), opt_in_prefill(opt_in_prefill) {}

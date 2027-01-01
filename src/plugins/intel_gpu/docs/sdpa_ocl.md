@@ -31,10 +31,9 @@ output, alibi, adaptive R-KV, ...), the kernel in the last column runs.
 | PA MIXED | `sdpa_ocl` | `sdpa_ocl` | `paged_attention_opt.cl` |
 | PA GENERATE | `sdpa_ocl_decode` | `paged_attention_opt.cl` (2) | `paged_attention_opt.cl` |
 
-- The lane is `paged_attention::sdpa_ocl_selected()`: XMX (`supports_immad`) and arch >= xe_hpg, in a build with
-  oneDNN. The kernels do not use oneDNN, but the `ENABLE_ONEDNN_FOR_GPU` guards were kept, and without oneDNN the arch is
-  unknown. The XMX check is needed because the xe_hpg arch also covers MTL, which has no XMX. xe_hp and unknown arches
-  take the last column.
+- The lane is `paged_attention::sdpa_ocl_selected()`: XMX (`supports_immad`) and arch >= xe_hpg. The kernels do not use
+  oneDNN, so a build without oneDNN takes the same lane (its arch comes from the device's `gfx_ver`). The XMX check is
+  needed because the xe_hpg arch also covers MTL, which has no XMX. xe_hp and unknown arches take the last column.
 - xe_hpc takes the SG16 column exactly as Xe2 does, Xe2's tuned tilings included ("Tuning by arch"). It has never been
   measured on xe_hpc.
 - `OV_GPU_ENABLE_SDPA_MICRO=0` moves every `sdpa_ocl` cell except PA GENERATE to the last column. The knob name

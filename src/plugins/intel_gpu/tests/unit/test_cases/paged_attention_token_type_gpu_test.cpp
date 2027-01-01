@@ -19,7 +19,7 @@ struct paged_attention_token_type_test_params : public paged_attention_test_para
 constexpr float token_type_tolerance = 1e-2f;
 
 // True when sdpa_ocl ran; the suites for its MIXED bidirectional mask (LOCAL/KEY coordinate shift, runtime emptiness gate)
-// skip otherwise. Checks what actually ran, which covers off-lane devices, non-immad devices and builds without oneDNN.
+// skip otherwise. Checks what actually ran, which covers off-lane devices and non-immad devices.
 static bool ran_sdpa_ocl(const cldnn::network::ptr& network, std::string& entries_out) {
     auto pa_inst = network->get_primitive("paged_attention");
     EXPECT_NE(pa_inst, nullptr);
@@ -245,12 +245,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_mixed,
                          ::testing::ValuesIn(make_token_type_mixed_test_params()),
                          get_token_type_mixed_test_name);
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 // Verify that the DPAS kernel (sdpa_ocl) is used for PREFILL when token_type_ids is present,
 // and produces correct results with bidirectional mask.
-class paged_attention_token_type_micro_sdpa_prefill_test : public paged_attention_token_type_test {};
+class paged_attention_token_type_sdpa_ocl_prefill_test : public paged_attention_token_type_test {};
 
-TEST_P(paged_attention_token_type_micro_sdpa_prefill_test, prefill_only) {
+TEST_P(paged_attention_token_type_sdpa_ocl_prefill_test, prefill_only) {
     if (lane_dpas_kernel().empty())
         GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl): not on its lane, or OV_GPU_ENABLE_SDPA_MICRO=0";
 
@@ -276,7 +275,7 @@ TEST_P(paged_attention_token_type_micro_sdpa_prefill_test, prefill_only) {
     compare_token_type_output(output_data_mem, p.token_type_test_data.expectedOutput);
 }
 
-static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_prefill_test_params() {
+static std::vector<paged_attention_token_type_test_params> make_sdpa_ocl_prefill_test_params() {
     auto test_data = test::PagedAttentionTokenTypeTestData::GetTestData();
     std::vector<paged_attention_token_type_test_params> params;
     for (const auto& data : test_data) {
@@ -285,15 +284,15 @@ static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_prefi
     return params;
 }
 
-static std::string get_micro_sdpa_prefill_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
+static std::string get_sdpa_ocl_prefill_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
     const auto& p = obj.param;
-    return p.token_type_test_data.name + "_SW" + std::to_string(p.sliding_window_size) + "_MicroSDPA_Prefill";
+    return p.token_type_test_data.name + "_SW" + std::to_string(p.sliding_window_size) + "_SdpaOcl_Prefill";
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_micro_sdpa_prefill,
-                         paged_attention_token_type_micro_sdpa_prefill_test,
-                         ::testing::ValuesIn(make_micro_sdpa_prefill_test_params()),
-                         get_micro_sdpa_prefill_test_name);
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_sdpa_ocl_prefill,
+                         paged_attention_token_type_sdpa_ocl_prefill_test,
+                         ::testing::ValuesIn(make_sdpa_ocl_prefill_test_params()),
+                         get_sdpa_ocl_prefill_test_name);
 
 // Dispatch check: MIXED with token_type_ids must stay on the lane's DPAS SDPA kernel (lane_dpas_kernel()) rather than
 // fall back to paged_attention_opt__multi_tokens just because has_token_type_ids is set.
@@ -308,9 +307,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_micro_sdpa_prefill,
 // past_len is picked so the query chunk holds text tokens only (token_type_ids all zero, plain causal), so the PREFILL
 // golden rows stay valid. Image-token MIXED coverage: smoke_paged_attention_token_type_mixed and
 // smoke_paged_attention_token_type_bidir_ref.
-class paged_attention_token_type_micro_sdpa_mixed_test : public paged_attention_token_type_test {};
+class paged_attention_token_type_sdpa_ocl_mixed_test : public paged_attention_token_type_test {};
 
-TEST_P(paged_attention_token_type_micro_sdpa_mixed_test, mixed_stage) {
+TEST_P(paged_attention_token_type_sdpa_ocl_mixed_test, mixed_stage) {
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
     auto& pam = *this->pam;
@@ -352,7 +351,7 @@ static int find_text_only_mixed_split(const test::TestData& data) {
     return usable ? past_len : 0;
 }
 
-static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_mixed_test_params() {
+static std::vector<paged_attention_token_type_test_params> make_sdpa_ocl_mixed_test_params() {
     std::vector<paged_attention_token_type_test_params> params;
     for (const auto& data : test::PagedAttentionTokenTypeTestData::GetTestData()) {
         const int past_len = find_text_only_mixed_split(data);
@@ -367,22 +366,22 @@ static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_mixed
     return params;
 }
 
-static std::string get_micro_sdpa_mixed_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
+static std::string get_sdpa_ocl_mixed_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
     const auto& p = obj.param;
     return p.token_type_test_data.name + "_SW" + std::to_string(p.sliding_window_size) + "_Past" + std::to_string(p.subsequences[0].past_len) +
-           "_MicroSDPA_Mixed";
+           "_SdpaOcl_Mixed";
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_micro_sdpa_mixed,
-                         paged_attention_token_type_micro_sdpa_mixed_test,
-                         ::testing::ValuesIn(make_micro_sdpa_mixed_test_params()),
-                         get_micro_sdpa_mixed_test_name);
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_sdpa_ocl_mixed,
+                         paged_attention_token_type_sdpa_ocl_mixed_test,
+                         ::testing::ValuesIn(make_sdpa_ocl_mixed_test_params()),
+                         get_sdpa_ocl_mixed_test_name);
 
 // MIXED with image tokens in the scheduled chunk.
 //
 // The PREFILL golden is valid for the chunk only if the split is not inside an image group,
 // so the splits are on group boundaries and the chunk has at least one image token.
-static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_mixed_image_test_params() {
+static std::vector<paged_attention_token_type_test_params> make_sdpa_ocl_mixed_image_test_params() {
     std::vector<paged_attention_token_type_test_params> params;
     //  - middle_segment, two_small_image_groups: a few image groups
     //  - casual_indirectly: single image tokens between text tokens (no group)
@@ -408,15 +407,15 @@ static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_mixed
     return params;
 }
 
-static std::string get_micro_sdpa_mixed_image_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
+static std::string get_sdpa_ocl_mixed_image_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
     const auto& p = obj.param;
     return p.token_type_test_data.name + "_SW" + std::to_string(p.sliding_window_size) + "_Past" + std::to_string(p.subsequences[0].past_len) +
-           "_MicroSDPA_MixedImage";
+           "_SdpaOcl_MixedImage";
 }
 
-class paged_attention_token_type_micro_sdpa_mixed_image_test : public paged_attention_token_type_micro_sdpa_mixed_test {};
+class paged_attention_token_type_sdpa_ocl_mixed_image_test : public paged_attention_token_type_sdpa_ocl_mixed_test {};
 
-TEST_P(paged_attention_token_type_micro_sdpa_mixed_image_test, mixed_stage_with_image_in_chunk) {
+TEST_P(paged_attention_token_type_sdpa_ocl_mixed_image_test, mixed_stage_with_image_in_chunk) {
     // Same as mixed_stage, but the chunk has image tokens.
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
@@ -442,11 +441,10 @@ TEST_P(paged_attention_token_type_micro_sdpa_mixed_image_test, mixed_stage_with_
     compare_token_type_output(output_data_mem, expected_output);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_micro_sdpa_mixed_image,
-                         paged_attention_token_type_micro_sdpa_mixed_image_test,
-                         ::testing::ValuesIn(make_micro_sdpa_mixed_image_test_params()),
-                         get_micro_sdpa_mixed_image_test_name);
-#endif
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_sdpa_ocl_mixed_image,
+                         paged_attention_token_type_sdpa_ocl_mixed_image_test,
+                         ::testing::ValuesIn(make_sdpa_ocl_mixed_image_test_params()),
+                         get_sdpa_ocl_mixed_image_test_name);
 
 // PREFILL with two subsequences.
 //
@@ -627,16 +625,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_mixed_multi_subsequenc
                          ::testing::ValuesIn(make_mixed_multi_subsequence_test_params()),
                          get_mixed_multi_subsequence_test_name);
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 // MIXED DPAS SDPA (sdpa_ocl) with token_type_ids at head size 64/128/256.
 //
 // The golden head size is 32. Repeating the head n times (q' = q / sqrt(n), k' = k, v' = v) keeps the scores,
 // and the output is the golden output repeated n times.
 //
 // This checks that the lane's DPAS kernel still builds and is selected (no fallback to paged_attention_opt__multi_tokens).
-class paged_attention_token_type_micro_sdpa_mixed_head_test : public paged_attention_token_type_micro_sdpa_mixed_test {};
+class paged_attention_token_type_sdpa_ocl_mixed_head_test : public paged_attention_token_type_sdpa_ocl_mixed_test {};
 
-TEST_P(paged_attention_token_type_micro_sdpa_mixed_head_test, mixed_stage_head_size) {
+TEST_P(paged_attention_token_type_sdpa_ocl_mixed_head_test, mixed_stage_head_size) {
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
     auto& pam = *this->pam;
@@ -686,7 +683,7 @@ TEST_P(paged_attention_token_type_micro_sdpa_mixed_head_test, mixed_stage_head_s
     compare_token_type_output(result.outputs.at("output_data").get_memory(), expected);
 }
 
-static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_mixed_head_test_params() {
+static std::vector<paged_attention_token_type_test_params> make_sdpa_ocl_mixed_head_test_params() {
     std::vector<paged_attention_token_type_test_params> params;
     const auto all = test::PagedAttentionTokenTypeTestData::GetTestData();
     struct Case { const std::string name; int past; std::vector<int> repeats; };
@@ -706,17 +703,16 @@ static std::vector<paged_attention_token_type_test_params> make_micro_sdpa_mixed
     return params;
 }
 
-static std::string get_micro_sdpa_mixed_head_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
+static std::string get_sdpa_ocl_mixed_head_test_name(const testing::TestParamInfo<paged_attention_token_type_test_params>& obj) {
     const auto& p = obj.param;
     return p.token_type_test_data.name + "_SW" + std::to_string(p.sliding_window_size) + "_Past" + std::to_string(p.subsequences[0].past_len) + "_Head" +
            std::to_string(p.k_head_size);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_micro_sdpa_mixed_head,
-                         paged_attention_token_type_micro_sdpa_mixed_head_test,
-                         ::testing::ValuesIn(make_micro_sdpa_mixed_head_test_params()),
-                         get_micro_sdpa_mixed_head_test_name);
-#endif  // ENABLE_ONEDNN_FOR_GPU
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_token_type_sdpa_ocl_mixed_head,
+                         paged_attention_token_type_sdpa_ocl_mixed_head_test,
+                         ::testing::ValuesIn(make_sdpa_ocl_mixed_head_test_params()),
+                         get_sdpa_ocl_mixed_head_test_name);
 
 // ---- Performance (DISABLED_; run with --gtest_also_run_disabled_tests) ----
 //

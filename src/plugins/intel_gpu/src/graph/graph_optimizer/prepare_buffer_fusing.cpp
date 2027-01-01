@@ -482,8 +482,8 @@ static bool has_fused_dynamic_quantize(const program_node& node) {
 }
 
 // Denylist, not allowlist: eltwise/reorder/rope/vl_sdpa already read padded/strided
-// input correctly via the standard pitch-aware layout addressing; sdpa's 4 kernels
-// (ref/opt/gen_opt/gen_micro) are the only ones known to assume contiguous memory.
+// input correctly via the standard pitch-aware layout addressing; sdpa's kernels
+// (ref/opt/gen_opt) are the only ones known to assume contiguous memory.
 // If another kernel is found to make the same assumption, add it here too.
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.

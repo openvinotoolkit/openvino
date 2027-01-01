@@ -57,9 +57,9 @@
 // Plain SDPA with a per-channel compressed K / V (HPG_PC, the GQA decomposition's fused cache: i8, or 4-bit with
 // PLAIN_KV_U4, two channels per byte, the even one in the low nibble): each K element is code - zp of its channel in half,
 // the K scale folded into Q; each V element is its code in half, the V scale and zp applied to the output column,
-// vscale * (acc / l - vzp) (exact: l is the sum of P; as sdpa_micro). The channels' scales and zps are staged once per
+// vscale * (acc / l - vzp) (exact: l is the sum of P). The channels' scales and zps are staged once per
 // workgroup (K zp in SLM, V in registers).
-// i8 with a [key][value] V (HPG_PC_XOR) widens K and V by the 0x6480 XOR alone (half 1152 + code, as sdpa_micro's copy):
+// i8 with a [key][value] V (HPG_PC_XOR) widens K and V by the 0x6480 XOR alone (half 1152 + code):
 // the K offset and zp shift every logit of a query alike (softmax-invariant, no sink here), the V offset leaves the
 // accumulator once per key tile (pc_v_off), the V zp in the epilogue. A transposed i8 V keeps the code - zp / code reads.
 #define HPG_PC (KV_COMP_PER_CHANNEL && !IS_PAGED_ATTENTION)

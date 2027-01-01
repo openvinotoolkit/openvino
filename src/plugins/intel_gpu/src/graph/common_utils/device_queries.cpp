@@ -4,56 +4,15 @@
 
 #include "device_queries.hpp"
 
-#include <charconv>
 #include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <tuple>
-#include <vector>
 
 #include "impls/ocl/kernels_cache.hpp"
 #include "intel_gpu/runtime/device.hpp"
 #include "intel_gpu/runtime/kernel_args.hpp"
-
-namespace {
-
-bool parse_driver_version(const std::string& driver_version, size_t num_components, std::vector<int>& components) {
-    components.assign(num_components, 0);
-    const char* first = driver_version.data();
-    const char* last = driver_version.data() + driver_version.size();
-    for (size_t i = 0; i < num_components; i++) {
-        auto [ptr, ec] = std::from_chars(first, last, components[i]);
-        if (ec != std::errc()) {
-            return false;
-        }
-        if (i + 1 < num_components) {
-            // Expect a '.' separator before the next component
-            if (ptr == last || *ptr != '.') {
-                return false;
-            }
-            first = ptr + 1;
-        }
-    }
-    return true;
-}
-
-bool driver_version_supports_microkernels(const std::string& driver_version) {
-    std::vector<int> v;
-#ifdef _WIN32
-    if (!parse_driver_version(driver_version, 4, v))
-        return false;
-    return std::tie(v[0], v[1], v[2], v[3]) >= std::make_tuple(31, 0, 101, 6987);
-#else
-    if (!parse_driver_version(driver_version, 3, v)) {
-        return false;
-    }
-    return std::tie(v[0], v[1], v[2]) >= std::make_tuple(24, 22, 29735);
-#endif
-}
-
-}  // namespace
 
 namespace cldnn {
 
@@ -151,61 +110,6 @@ bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config
     }
     return cache.at(device);
 #endif  // ENABLE_CM_FOR_GPU
-}
-
-bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
-    auto* device = e.get_device().get();
-
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-    static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
-    }
-
-    // The probe uses Intel specific instructions, so skip it for other vendors.
-    if (e.get_device_info().vendor_id != INTEL_VENDOR_ID) {
-        cache[device] = false;
-        return false;
-    }
-
-    // Fast path mirroring oneDNN's mayiuse_microkernels(): when the driver runtime version is
-    // known to support microkernels, skip building the igc_check probe kernel.
-    if (driver_version_supports_microkernels(e.get_device_info().driver_version)) {
-        cache[device] = true;
-        return true;
-    }
-
-    auto kernel_string = std::make_shared<cldnn::kernel_string>();
-    // This program check that all required vISA features are supported by current IGC version
-    const char* kernel_code = R""""(
-        kernel void igc_check() {
-            __asm__ volatile(
-                    ".decl AA0 v_type=G type=ud num_elts=1\n"
-                    ".decl AA1 v_type=G type=ud num_elts=1\n"
-                    ".implicit_PSEUDO_INPUT AA0 offset=256 size=4\n"
-                    ".implicit_PSEUDO_INPUT AA1 offset=256 size=4\n"
-                    "mov (M1_NM,1) AA0(0,0)<1> AA1(0,0)<0;1,0>\n"
-            );
-        }
-        )"""";
-
-    kernel_string->str = kernel_code;
-    kernel_string->options = "";
-    kernel_string->entry_point = "igc_check";
-    kernel_string->batch_compilation = true;
-
-    try {
-        cldnn::kernel_impl_params dummy_params;
-        auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
-        _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
-        _kernels_cache_device_query->build_all();
-        cache[device] = true;
-    } catch (std::exception&) {
-        cache[device] = false;
-    }
-
-    return cache.at(device);
 }
 
 }  // namespace cldnn

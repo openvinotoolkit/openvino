@@ -1656,7 +1656,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
 
             const auto head_size = static_cast<uint64_t>(query_ps[query_ps.size() - 1].get_length());
-            // The DPAS SDPA kernel serves the op: sdpa_ocl on its lane (no oneDNN microkernel support needed). Other XMX
+            // The DPAS SDPA kernel serves the op: sdpa_ocl on its lane. Other XMX
             // devices (xe_hp, unknown arch) take the rules below. The 256 limit is not sdpa_ocl's (it serves heads up to
             // 512); raising it would change which models keep SDPA fused.
             if (device_info.supports_immad && cldnn::paged_attention::sdpa_ocl_selected(device_info) && head_size <= 256) {
@@ -1664,7 +1664,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
 
             // - Head size should be 128 for any model type; or should be in the range of 64 to 512 for stateful LLMs because of performance
-            // reasons and implementation limitations (see sdpa micro and sdpa opt kernels).
+            // reasons and implementation limitations (see sdpa opt kernels).
             //   This limitations is recommended to prevent performance drop in models with small head size, such as SD,
             //   until the SDPA operation is optimized for these cases
             bool valid_head_size = (head_size >= 64 && head_size <= std::min(device_info.max_work_group_size, static_cast<uint64_t>(512)));

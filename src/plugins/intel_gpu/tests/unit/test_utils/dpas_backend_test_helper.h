@@ -17,8 +17,7 @@ namespace tests {
 // follow this: sdpa_ocl_decode ignores enable_sdpa_micro (paged_attention::sdpa_ocl_decode_reader_available()).
 enum class dpas_backend { none, ocl };
 
-// pure: everything the decision needs is an argument, so a host test can walk arch x immad. none without oneDNN
-// (sdpa_ocl_selected()).
+// pure: everything the decision needs is an argument, so a host test can walk arch x immad.
 inline dpas_backend expected_dpas_backend_for(const cldnn::device_info& info) {
     return cldnn::paged_attention::sdpa_ocl_selected(info) ? dpas_backend::ocl : dpas_backend::none;
 }
