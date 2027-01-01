@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -152,7 +152,7 @@ void max_pool(const Values_t* data,
     Shape out_shape_5D{out_shape};
     Shape kernel_3D{kernel};
     Strides strides_3D{strides};
-    Strides dilations_3D{dilations};
+    Strides dilations_3D = dilations.empty() ? Strides(kernel.size(), 1) : dilations;
     Shape pads_begin_3D{pads_begin};
     Shape pads_end_3D{pads_end};
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -1415,6 +1415,35 @@ TEST(eval, max_pool_v1_dynamic) {
     EXPECT_EQ(result_tensor.get_shape(), (Shape{1, 1, 12}));
     auto cval = read_vector<float>(result_tensor);
     vector<float> out{1, 2, 2, 2, 3, 3, 3, 2, 2, 2, 2, 0};
+}
+
+template <class T>
+class MaxPoolEvalTest : public ::testing::Test {};
+
+using MaxPoolVersions = Types<op::v8::MaxPool, op::v14::MaxPool>;
+TYPED_TEST_SUITE(MaxPoolEvalTest, MaxPoolVersions);
+
+TYPED_TEST(MaxPoolEvalTest, default_dilations_with_dynamic_input) {
+    const auto input = make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    const auto pool = make_shared<TypeParam>(input,
+                                             Strides{1},
+                                             Strides{},
+                                             Shape{},
+                                             Shape{},
+                                             Shape{2},
+                                             op::RoundingType::FLOOR,
+                                             op::PadType::SAME_LOWER,
+                                             element::i64,
+                                             -1);
+    const auto model = make_shared<Model>(OutputVector{pool->output(0), pool->output(1)}, ParameterVector{input});
+    const Shape shape{1, 2, 3};
+    const TensorVector inputs{make_tensor<element::Type_t::f32>(shape, {1, 2, 3, 6, 5, 4})};
+    TensorVector outputs(2);
+    ASSERT_TRUE(model->evaluate(outputs, inputs));
+    ASSERT_EQ(outputs[0].get_shape(), shape);
+    ASSERT_EQ(outputs[1].get_shape(), shape);
+    EXPECT_THAT(read_vector<float>(outputs[0]), ElementsAre(1, 2, 3, 6, 6, 5));
+    EXPECT_THAT(read_vector<int64_t>(outputs[1]), ElementsAre(0, 1, 2, 0, 0, 1));
 }
 
 template <class T>

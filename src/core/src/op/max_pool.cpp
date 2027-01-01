@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -101,11 +101,19 @@ private:
     };
 };
 
-static bool evaluate_util(const ov::op::util::MaxPoolBase* op,
-                          TensorVector& outputs,
-                          const TensorVector& inputs,
-                          const Strides& dilations,
-                          const int64_t axis) {
+template <class T>
+static bool evaluate_util(const T* op, TensorVector& outputs, const TensorVector& inputs) {
+    const auto input_shapes = ov::util::get_tensors_partial_shapes(inputs);
+    auto pads_begin = op->get_pads_begin();
+    auto pads_end = op->get_pads_end();
+    const auto output_shapes = shape_infer(op, input_shapes, pads_begin, pads_end);
+    OPENVINO_ASSERT(outputs.size() == output_shapes.size());
+    const auto output_shape = output_shapes.front().get_shape();
+    for (auto& output : outputs) {
+        output.set_shape(output_shape);
+    }
+    const auto axis = ov::util::try_normalize_axis(op->get_axis(), input_shapes.front().rank(), *op);
+
     using namespace ov::element;
     return IF_TYPE_OF_CONVERT_TENSORS(MaxPool_evaluate_util,
                                       op,
@@ -118,13 +126,13 @@ static bool evaluate_util(const ov::op::util::MaxPoolBase* op,
                                       outputs[0],
                                       outputs[1],
                                       inputs[0].get_shape(),
-                                      outputs[0].get_shape(),
+                                      output_shape,
                                       op->get_kernel(),
                                       op->get_strides(),
-                                      dilations,
-                                      op->get_pads_begin(),
-                                      op->get_pads_end(),
-                                      axis);
+                                      op->get_dilations(),
+                                      pads_begin,
+                                      pads_end,
+                                      static_cast<int64_t>(axis));
 }
 
 }  // namespace maxpool
@@ -308,14 +316,7 @@ std::shared_ptr<Node> MaxPool::clone_with_new_inputs(const OutputVector& new_arg
 
 bool MaxPool::evaluate(TensorVector& outputs, const TensorVector& inputs) const {
     OV_OP_SCOPE(v8_MaxPool_evaluate);
-
-    const auto input_shapes = std::vector<PartialShape>{inputs[0].get_shape()};
-    auto pads_begin = m_pads_begin;
-    auto pads_end = m_pads_end;
-    const auto output_shapes = shape_infer(this, input_shapes, pads_begin, pads_end);
-
-    outputs[0].set_shape(output_shapes[0].get_shape());
-    return ov::op::maxpool::evaluate_util(this, outputs, inputs, get_dilations(), get_axis());
+    return ov::op::maxpool::evaluate_util(this, outputs, inputs);
 }
 
 bool MaxPool::has_evaluate() const {
@@ -418,14 +419,7 @@ std::shared_ptr<Node> MaxPool::clone_with_new_inputs(const OutputVector& new_arg
 
 bool MaxPool::evaluate(TensorVector& outputs, const TensorVector& inputs) const {
     OV_OP_SCOPE(v14_MaxPool_evaluate);
-    const auto input_shapes = std::vector<PartialShape>{inputs[0].get_shape()};
-    auto pads_begin = m_pads_begin;
-    auto pads_end = m_pads_end;
-    const auto output_shapes = shape_infer(this, input_shapes, pads_begin, pads_end);
-
-    outputs[0].set_shape(output_shapes[0].get_shape());
-
-    return ov::op::maxpool::evaluate_util(this, outputs, inputs, get_dilations(), get_axis());
+    return ov::op::maxpool::evaluate_util(this, outputs, inputs);
 }
 
 bool MaxPool::has_evaluate() const {
