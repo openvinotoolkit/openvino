@@ -4,9 +4,13 @@
 
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert_like.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/log.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/subtract.hpp"
 #include "utils.hpp"
 
@@ -23,9 +27,15 @@ OutputVector translate_logaddexp(const NodeContext& context) {
     // Find maximum of inputs
     auto max_val = context.mark_node(std::make_shared<v1::Maximum>(input1, input2));
 
-    // Calculate x1 - max and x2 - max
-    auto diff1 = context.mark_node(std::make_shared<v1::Subtract>(input1, max_val));
-    auto diff2 = context.mark_node(std::make_shared<v1::Subtract>(input2, max_val));
+    // Avoid inf - inf -> NaN by using a difference of 0 when an input equals max
+    auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}));
+    auto zero_like_max = context.mark_node(std::make_shared<v1::ConvertLike>(zero, max_val));
+    auto raw_diff1 = context.mark_node(std::make_shared<v1::Subtract>(input1, max_val));
+    auto raw_diff2 = context.mark_node(std::make_shared<v1::Subtract>(input2, max_val));
+    auto is_max1 = context.mark_node(std::make_shared<v1::Equal>(input1, max_val));
+    auto is_max2 = context.mark_node(std::make_shared<v1::Equal>(input2, max_val));
+    auto diff1 = context.mark_node(std::make_shared<v1::Select>(is_max1, zero_like_max, raw_diff1));
+    auto diff2 = context.mark_node(std::make_shared<v1::Select>(is_max2, zero_like_max, raw_diff2));
 
     // Calculate exp(x1 - max) and exp(x2 - max)
     auto exp1 = context.mark_node(std::make_shared<v0::Exp>(diff1));
