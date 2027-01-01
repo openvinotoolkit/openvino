@@ -1,4 +1,4 @@
-# Copyright (C) 2018-2026 Intel Corporation
+# Copyright (C) 2018-2027 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 #
 
@@ -8,6 +8,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/behavior/infer_request.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/inference_precision.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/memory_dyn_batch.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/behavior/memory_mode_import_mismatch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/model_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/moe_offload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/properties.cpp

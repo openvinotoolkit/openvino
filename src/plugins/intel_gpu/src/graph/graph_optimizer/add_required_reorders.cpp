@@ -1,8 +1,9 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -270,6 +271,7 @@ void add_required_reorders::run(program& p) {
         }
 
         if (usr->is_type<eltwise>()) {
+            std::map<const program_node*, program_node*> inserted;  // producer -> reorder created for this usr
             for (size_t i = 0; i < usr->get_dependencies().size(); i++) {
                 auto& eltwise_node = usr->as<eltwise>();
                 auto& dep = usr->get_dependency(i);
@@ -282,10 +284,22 @@ void add_required_reorders::run(program& p) {
                                         (usr->is_in_shape_of_subgraph() && (out_layout.data_type != dep_layout.data_type));
                 required_reorder &= !eltwise_node.need_align_for_numpy_broadcast(dep_layout);
                 if (required_reorder) {
-                    auto new_reorder = std::make_shared<reorder>(dep.id() + "_reorder_" + usr->id(), dep.id(), out_layout.format, out_layout.data_type);
+                    if (const auto it = inserted.find(&dep); it != inserted.end()) {
+                        usr->replace_dependency(i, *it->second);
+                        continue;
+                    }
+                    const auto base_id = dep.id() + "_reorder_" + usr->id();
+                    auto reorder_id = base_id;
+                    for (size_t n = 1; dep.get_outputs_count() == 1 && p.has_node(reorder_id); ++n) {
+                        reorder_id = base_id + "_" + std::to_string(n);
+                    }
+                    auto new_reorder = std::make_shared<reorder>(reorder_id, dep.id(), out_layout.format, out_layout.data_type);
                     auto& new_reorder_node = p.get_or_create(new_reorder);
                     p.add_intermediate(new_reorder_node, *usr, dep);
                     new_reorder_node.recalc_output_layouts(false);
+                    if (dep.get_outputs_count() == 1) {
+                        inserted.emplace(&dep, &new_reorder_node);
+                    }
                 }
             }
         }
