@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -93,6 +93,20 @@ struct memory {
 
     // Device ==> Host
     virtual event::ptr copy_to(stream& stream, void* dst_ptr, size_t src_offset, size_t dst_offset, size_t size, bool blocking) const = 0;
+
+    struct copy_rect {
+        size_t src_offset;
+        size_t dst_offset;
+        size_t width_bytes;
+        size_t rows;
+        size_t src_pitch;
+        size_t dst_pitch;
+    };
+
+    // A blocking read. Return false to let the caller copy individual rows.
+    virtual bool try_copy_to_host_rect(stream& /* stream */, void* /* data_ptr */, const copy_rect& /* rect */) const {
+        return false;
+    }
 
     // Device ==> Device
     virtual event::ptr copy_to(stream& stream, memory& dst_mem, size_t src_offset, size_t dst_offset, size_t size, bool blocking) const {

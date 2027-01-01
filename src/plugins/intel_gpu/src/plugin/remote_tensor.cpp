@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -69,6 +69,10 @@ struct MemWrapper {
         }
     }
 
+    bool try_copy_to_host_rect(const MemWrapper& dst, const cldnn::memory::copy_rect& rect) const {
+        return m_mem_ptr && dst.m_data_ptr != nullptr && m_mem_ptr->try_copy_to_host_rect(m_stream, dst.m_data_ptr, rect);
+    }
+
 private:
     cldnn::stream& m_stream;
     cldnn::memory_ptr m_mem_ptr = nullptr;
@@ -84,22 +88,26 @@ void copy_roi_recursively(const MemWrapper& src_mem,
                           const ov::Strides& src_strides,
                           const ov::Strides& dst_strides,
                           const ov::Strides& roi_strides) {
-    // Check if the current dimension and all inner dimensions can be copied as a single chunk.
-    bool can_copy_as_chunk = true;
+    // All axes after the last stride mismatch form one contiguous chunk.
+    size_t chunk_axis = axis;
     for (size_t i = axis; i < roi_shape.size(); i++) {
         if (roi_shape[i] > 1 && (src_strides[i] != roi_strides[i] || dst_strides[i] != roi_strides[i])) {
-            can_copy_as_chunk = false;
-            break;
+            chunk_axis = i + 1;
         }
     }
 
-    if (can_copy_as_chunk) {
+    if (chunk_axis == axis) {
         const auto chunk_size = roi_strides[axis] * roi_shape[axis];
         src_mem.copy_to(dst_mem, src_offset, dst_offset, chunk_size);
         return;
     }
 
-    OPENVINO_ASSERT(axis + 1 < roi_shape.size(), "[GPU] The innermost transfer axis must be contiguous");
+    OPENVINO_ASSERT(chunk_axis < roi_shape.size(), "[GPU] The innermost transfer axis must be contiguous");
+    if (chunk_axis == axis + 1 &&
+        src_mem.try_copy_to_host_rect(dst_mem, {src_offset, dst_offset, roi_strides[axis], roi_shape[axis], src_strides[axis], dst_strides[axis]})) {
+        return;
+    }
+
     for (size_t i = 0; i < roi_shape[axis]; i++) {
         const auto src_offset_new = src_offset + i * src_strides[axis];
         const auto dst_offset_new = dst_offset + i * dst_strides[axis];

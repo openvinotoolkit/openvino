@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -3187,18 +3187,23 @@ TEST_P(RemoteTensorStridedCopy, smoke_FloatRoiWithStridedHostTensor) {
     }
 
     const auto type = ov::element::f32;
-    const ov::Shape owner_shape{2, 4};
+    const ov::Shape owner_shape{3, 4};
     auto owner = create_tensor(context, sharing_type, type, owner_shape);
-    std::vector<float> owner_data(8, -1.0f);
+    std::vector<float> owner_data(12, -1.0f);
     ov::Tensor owner_host(type, owner_shape, owner_data.data());
     owner.copy_from(owner_host);
-    ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
+    ov::RemoteTensor roi(owner, {1, 1}, {3, 3});
 
     std::vector<float> input{2.25f, -1.0f, 3.5f, -1.0f, 6.75f, -1.0f, 7.5f, -1.0f};
     const ov::Strides input_strides{4 * sizeof(float), 2 * sizeof(float)};
     roi.copy_from(ov::Tensor(type, {2, 2}, input.data(), input_strides));
     owner.copy_to(owner_host);
-    EXPECT_EQ(owner_data, (std::vector<float>{-1.0f, 2.25f, 3.5f, -1.0f, -1.0f, 6.75f, 7.5f, -1.0f}));
+    EXPECT_EQ(owner_data, (std::vector<float>{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 2.25f, 3.5f, -1.0f, -1.0f, 6.75f, 7.5f, -1.0f}));
+
+    std::vector<float> padded_output(7, 99.0f);
+    ov::Tensor padded(type, roi.get_shape(), padded_output.data() + 1, {3 * sizeof(float), sizeof(float)});
+    roi.copy_to(padded);
+    EXPECT_EQ(padded_output, (std::vector<float>{99.0f, 2.25f, 3.5f, 99.0f, 6.75f, 7.5f, 99.0f}));
 
     const ov::Shape output_shape{1, 2, 3};
     const ov::Strides output_strides{12 * sizeof(float), 6 * sizeof(float), 2 * sizeof(float)};
