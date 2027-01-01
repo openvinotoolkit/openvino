@@ -1,10 +1,11 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #include "rdft.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -57,6 +58,26 @@ static constexpr size_t DATA_INDEX = 0;
 static constexpr size_t AXES_INDEX = 1;
 static constexpr size_t SIGNAL_SIZE_INDEX = 2;
 static constexpr double PI = 3.14159265358979323846;
+
+// Real and imaginary parts of exp(2 * PI * i * step / N), or of exp(-2 * PI * i * step / N) for the forward transform,
+// for step = 0 ... N - 1. Quarter turns are exact. std::sin(PI) is 1.2e-16 and not 0, and such values leave a rounding
+// residue with a random sign in the imaginary part of the Nyquist bin of a real signal, so the phase of that bin would
+// jump between PI and -PI.
+static std::vector<std::pair<float, float>> dftRoots(size_t N, bool isInverse) {
+    static constexpr std::array<std::pair<float, float>, 4> quarterTurns{
+        {{1.0F, 0.0F}, {0.0F, 1.0F}, {-1.0F, 0.0F}, {0.0F, -1.0F}}};
+    std::vector<std::pair<float, float>> roots(N);
+    for (size_t step = 0; step < N; step++) {
+        auto& root = roots[isInverse ? step : (N - step) % N];
+        if (4 * step % N == 0) {
+            root = quarterTurns[4 * step / N];
+        } else {
+            const double angle = 2 * PI * static_cast<double>(step) / static_cast<double>(N);
+            root = {static_cast<float>(std::cos(angle)), static_cast<float>(std::sin(angle))};
+        }
+    }
+    return roots;
+}
 
 bool RDFT::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
@@ -982,6 +1003,7 @@ struct RDFTJitExecutor : public RDFTExecutor {
                                            const CpuParallelPtr& cpuParallel,
                                            enum dft_type type) override {
         std::vector<float> twiddles(inputSize * outputSize * 2);
+        const auto roots = dftRoots(inputSize, isInverse);
         int simdSize = vlen / sizeof(float);
         if (type == real_to_complex) {
             simdSize /= 2;  // there are two floats per one complex element in the output
@@ -990,19 +1012,15 @@ struct RDFTJitExecutor : public RDFTExecutor {
         cpuParallel->parallel_for2d(outputSize / simdSize, inputSize, [&](size_t K, size_t n) {
             if (type == real_to_complex) {
                 for (int k = 0; k < simdSize; k++) {
-                    double angle = 2 * PI * (K * simdSize + k) * n / inputSize;
-                    twiddles[((K * inputSize + n) * simdSize + k) * 2] = static_cast<float>(std::cos(angle));
-                    twiddles[((K * inputSize + n) * simdSize + k) * 2 + 1] = static_cast<float>(-std::sin(angle));
+                    const auto& [re, im] = roots[(K * simdSize + k) * n % inputSize];
+                    twiddles[((K * inputSize + n) * simdSize + k) * 2] = re;
+                    twiddles[((K * inputSize + n) * simdSize + k) * 2 + 1] = im;
                 }
             } else if (any_of(type, complex_to_real, complex_to_complex)) {
                 for (int k = 0; k < simdSize; k++) {
-                    double angle = 2 * PI * (K * simdSize + k) * n / inputSize;
-                    twiddles[(K * inputSize + n) * 2 * simdSize + k] = static_cast<float>(std::cos(angle));
-                }
-                for (int k = 0; k < simdSize; k++) {
-                    double angle = 2 * PI * (K * simdSize + k) * n / inputSize;
-                    twiddles[((K * inputSize + n) * 2 + 1) * simdSize + k] =
-                        isInverse ? static_cast<float>(std::sin(angle)) : static_cast<float>(-std::sin(angle));
+                    const auto& [re, im] = roots[(K * simdSize + k) * n % inputSize];
+                    twiddles[(K * inputSize + n) * 2 * simdSize + k] = re;
+                    twiddles[((K * inputSize + n) * 2 + 1) * simdSize + k] = im;
                 }
             }
         });
@@ -1010,10 +1028,9 @@ struct RDFTJitExecutor : public RDFTExecutor {
             size_t start = (outputSize / simdSize) * simdSize;
             cpuParallel->parallel_for2d(outputSize - start, inputSize, [&](size_t k, size_t n) {
                 k += start;
-                double angle = 2 * PI * k * n / inputSize;
-                twiddles[2 * (k * inputSize + n)] = static_cast<float>(std::cos(angle));
-                twiddles[2 * (k * inputSize + n) + 1] =
-                    isInverse ? static_cast<float>(std::sin(angle)) : static_cast<float>(-std::sin(angle));
+                const auto& [re, im] = roots[k * n % inputSize];
+                twiddles[2 * (k * inputSize + n)] = re;
+                twiddles[2 * (k * inputSize + n) + 1] = im;
             });
         }
         return twiddles;
@@ -1084,13 +1101,11 @@ private:
                                            const CpuParallelPtr& cpuParallel,
                                            [[maybe_unused]] enum dft_type type) override {
         std::vector<float> twiddles(inputSize * outputSize * 2);
+        const auto roots = dftRoots(inputSize, isInverse);
         cpuParallel->parallel_for2d(outputSize, inputSize, [&](size_t k, size_t n) {
-            double angle = 2 * PI * k * n / inputSize;
-            if (!isInverse) {
-                angle = -angle;
-            }
-            twiddles[(k * inputSize + n) * 2] = static_cast<float>(std::cos(angle));
-            twiddles[(k * inputSize + n) * 2 + 1] = static_cast<float>(std::sin(angle));
+            const auto& [re, im] = roots[k * n % inputSize];
+            twiddles[(k * inputSize + n) * 2] = re;
+            twiddles[(k * inputSize + n) * 2 + 1] = im;
         });
         return twiddles;
     }
