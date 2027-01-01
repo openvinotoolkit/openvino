@@ -8,6 +8,7 @@
 #include "openvino/core/type/element_type.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "utils/sequence_lengths_test_utils.hpp"
 #include "transformations/op_conversions/bidirectional_sequences_decomposition.hpp"
 #include "transformations/op_conversions/convert_sequences_to_tensor_iterator.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
@@ -162,15 +163,31 @@ protected:
                 throw std::runtime_error("Could not find Sequence length input.");
 
             auto lenData = seqLenInput->second.data<ov::element_type_traits<ElementType::i64>::value_type>();
-            for (size_t i = 0; i < batchSize; i++) {
-                lenData[i] = std::max<int64_t>(1, maxSeqLen - static_cast<int64_t>(i));
+            std::fill(lenData, lenData + batchSize, maxSeqLen);
+
+            if (shortSequences) {
+                fill_short_sequence_lengths(seqLenInput->second, maxSeqLen);
+                for (size_t i = 0; i < 3; i++) {
+                    scale_f32_tensor(inputs.at(funcInputs[i].get_node_shared_ptr()), 0.1f);
+                }
             }
         }
     }
+
+    bool shortSequences = false;
 };
 TEST_P(LSTMSequenceCPUTest, CompareWithRefs) {
     run();
     CheckPluginRelatedResults(compiledModel, "RNNSeq");
+}
+
+TEST_P(LSTMSequenceCPUTest, CompareWithRefsShortSequences) {
+    if (function->inputs().size() <= 3) {
+        GTEST_SKIP() << "sequence_lengths is not a model input";
+    }
+    shortSequences = true;
+    scale_f32_constants(function, 0.05f);
+    run();
 }
 
 namespace {
@@ -187,7 +204,8 @@ std::vector<ov::test::utils::SequenceTestsMode> mode{ov::test::utils::SequenceTe
 std::vector<std::vector<std::string>> activations = {{"sigmoid", "tanh", "tanh"}};
 // oneDNN supports only zero clip
 std::vector<float> clip{0.f};
-std::vector<ov::op::RecurrentSequenceDirection> direction = {ov::op::RecurrentSequenceDirection::FORWARD, ov::op::RecurrentSequenceDirection::REVERSE};
+std::vector<ov::op::RecurrentSequenceDirection> direction = {ov::op::RecurrentSequenceDirection::FORWARD,
+                                                            ov::op::RecurrentSequenceDirection::REVERSE};
 
 std::vector<ElementType> netPrecisions = { ElementType::f32 };
 
