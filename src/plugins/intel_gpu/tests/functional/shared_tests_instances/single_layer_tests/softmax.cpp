@@ -23,7 +23,9 @@ const std::vector<ov::Shape> inputShapes2D = {
     {100, 10},
     {1024, 300},
     {1024, 304},
-    {1024, 306}
+    {1024, 306},
+    {16, 1024},
+    {7, 1025}
 };
 
 const std::vector<int64_t> axis2D = {

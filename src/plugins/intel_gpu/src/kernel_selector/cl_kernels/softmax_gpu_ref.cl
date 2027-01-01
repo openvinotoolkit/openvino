@@ -18,13 +18,15 @@ KERNEL(softmax)(
     , FUSED_OPS_DECLS
 #endif
 ) {
+    const uint lane = ROW_WORKERS > 1 ? get_local_id(0) : 0;
     uint cls = 0;
 #if INPUT0_SIMPLE == 1
+    const uint row = ROW_WORKERS > 1 ? get_group_id(0) : get_global_id(0);
 #if INPUT0_DIMS == 5
-    const uint other0 = (uint)get_global_id(0) % INPUT0_OTHER0_SIZE;
-    const uint other2 = (uint)get_global_id(0) / INPUT0_OTHER0_SIZE;
+    const uint other0 = row % INPUT0_OTHER0_SIZE;
+    const uint other2 = row / INPUT0_OTHER0_SIZE;
 #else
-    const uint other0 = get_global_id(0);
+    const uint other0 = row;
     const uint other2 = 0;
 #endif
     const uint other1 = get_global_id(1);
@@ -85,14 +87,13 @@ KERNEL(softmax)(
     const size_t class_num = INPUT0_CLASS_NUM;
     ACCUMULATOR_TYPE max_value = TO_ACCUMULATOR_TYPE(INPUT0_VAL_MIN);
 #if IS_DYNAMIC
-    #define TMP_CLASS_PITCH INPUT0_CLASS_PITCH
+    #define TMP_INDEX(i) ((i) * INPUT0_CLASS_PITCH)
     __global ACCUMULATOR_TYPE* data = tmp_buffer + in_depth_offset;
 #else
-    #define TMP_CLASS_PITCH 1
-    ACCUMULATOR_TYPE data[INPUT0_CLASS_NUM];
+    #define TMP_INDEX(i) ((i) / ROW_WORKERS)
+    ACCUMULATOR_TYPE data[CEIL_DIV(INPUT0_CLASS_NUM, ROW_WORKERS)];
 #endif
-    for (cls = 0; cls < INPUT0_CLASS_NUM; ++cls)
-    {
+    for (cls = lane; cls < class_num; cls += ROW_WORKERS) {
 #if INPUT0_SIMPLE == 1
         const uint index = in_depth_offset + cls*INPUT0_CLASS_PITCH;
 #else
@@ -104,29 +105,52 @@ KERNEL(softmax)(
 #endif
         ACCUMULATOR_TYPE in = DECODE_INPUT0_COMPUTE_TYPE(input[index]);
         max_value = max(max_value, in);
-        data[cls*TMP_CLASS_PITCH] = in;
+        data[TMP_INDEX(cls)] = in;
     }
+
+#if ROW_WORKERS > 1
+    __local ACCUMULATOR_TYPE partial_max[ROW_WORKERS];
+    partial_max[lane] = max_value;
+    for (uint stride = ROW_WORKERS / 2; stride > 0; stride /= 2) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane < stride)
+            partial_max[lane] = max(partial_max[lane], partial_max[lane + stride]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    max_value = partial_max[0];
+#endif
 
     // TODO: currently we calculate on float32 because it's lot of "add" operation and it stuck on the value "8192.0f"
     ACCUMULATOR_TYPE denominator = 0.0;
-    for (cls = 0; cls < class_num; ++cls) {
-        ACCUMULATOR_TYPE t = native_exp(data[cls*TMP_CLASS_PITCH] - max_value);
+    for (cls = lane; cls < class_num; cls += ROW_WORKERS) {
+        ACCUMULATOR_TYPE t = native_exp(data[TMP_INDEX(cls)] - max_value);
         denominator += t;
 #if !LOG_SOFTMAX
-        data[cls*TMP_CLASS_PITCH] = t;
+        data[TMP_INDEX(cls)] = t;
 #endif
     }
+#if ROW_WORKERS > 1
+    __local ACCUMULATOR_TYPE partial_sum[ROW_WORKERS];
+    partial_sum[lane] = denominator;
+    for (uint stride = ROW_WORKERS / 2; stride > 0; stride /= 2) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane < stride)
+            partial_sum[lane] += partial_sum[lane + stride];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    denominator = partial_sum[0];
+#endif
 #if LOG_SOFTMAX
     // LogSoftmax keeps x instead of exp(x - max) and writes (x - max) - log(sum(exp(x - max))).
     // log(softmax(x)) would give -inf as soon as softmax(x) underflows, e.g. for x - max < -17.3 in f16.
     const ACCUMULATOR_TYPE log_denominator = log(denominator);
 #endif
 
-    for (cls = 0; cls < class_num; ++cls) {
+    for (cls = lane; cls < class_num; cls += ROW_WORKERS) {
 #if LOG_SOFTMAX
-        const ACCUMULATOR_TYPE res = data[cls*TMP_CLASS_PITCH] - max_value - log_denominator;
+        const ACCUMULATOR_TYPE res = data[TMP_INDEX(cls)] - max_value - log_denominator;
 #else
-        const ACCUMULATOR_TYPE res = data[cls*TMP_CLASS_PITCH] / denominator;
+        const ACCUMULATOR_TYPE res = data[TMP_INDEX(cls)] / denominator;
 #endif
 #if INPUT0_SIMPLE == 1
         const uint output_idx = out_depth_offset + cls*OUTPUT_CLASS_PITCH;
