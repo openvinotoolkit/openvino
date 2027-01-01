@@ -282,6 +282,26 @@ def get_numpy_tensors(numpy_paths: list[str], info: AppInputInfo, batch_sizes: l
 
     return tensors
 
+
+def copy_binary_batch_item(source: np.ndarray, destination: np.ndarray, info: AppInputInfo, shape: list[int], item: int):
+    """Copies one batch item between two flat arrays which both hold the whole tensor."""
+    batch_axis = info.layout.get_index_by_name("N") % len(shape)
+    if info.element_type.bitwidth >= 8:
+        item_slice = (slice(None),) * batch_axis + (item,)
+        destination.reshape(shape)[item_slice] = source.reshape(shape)[item_slice]
+        return
+
+    # Elements are packed, so only items which occupy a continuous range of whole bytes can be copied
+    item_bit_size = info.element_type.bitwidth * int(np.prod(shape[batch_axis + 1:]))
+    if int(np.prod(shape[:batch_axis])) != 1 or item_bit_size % 8 != 0:
+        raise Exception(
+            f"Input '{info.name}' of type {info.element_type.get_type_name()} and shape {shape} can't be filled "
+            f"from several binary files, because its batch items are not aligned to bytes. Provide a single file.")
+    item_byte_size = item_bit_size // 8
+    item_slice = slice(item * item_byte_size, (item + 1) * item_byte_size)
+    destination[item_slice] = source[item_slice]
+
+
 def get_binary_tensors(binary_paths: list[str], info: AppInputInfo, batch_sizes: list[int]) -> list[Tensor]:
     num_shapes = len(info.shapes)
     num_binaries = len(binary_paths)
@@ -292,7 +312,7 @@ def get_binary_tensors(binary_paths: list[str], info: AppInputInfo, batch_sizes:
         shape_id = i % num_shapes
         dtype = np.uint8() if info.element_type.bitwidth < 8 else get_dtype(info.element_type)
         shape = list(info.shapes[shape_id])
-        binaries = np.ndarray(shape=shape, dtype=dtype)
+        binaries = None
         binary_index = processed_frames
         current_batch_size = batch_sizes[shape_id]
         for b in range(current_batch_size):
@@ -301,15 +321,18 @@ def get_binary_tensors(binary_paths: list[str], info: AppInputInfo, batch_sizes:
             extension = binary_filename.lower().split('.')[-1]
             if extension == "bin":
                 binary_file_bit_size = os.path.getsize(binary_filename) * 8
-                blob_bit_size = info.element_type.bitwidth * int(np.prod(shape))
+                # Packed data is padded to a whole number of bytes
+                blob_bit_size = (info.element_type.bitwidth * int(np.prod(shape)) + 7) // 8 * 8
                 if blob_bit_size != binary_file_bit_size:
                     raise Exception(
                         f"File {binary_filename} contains {binary_file_bit_size} bites but model expects {blob_bit_size}")
                 from_file = np.fromfile(binary_filename, dtype)
-                if info.layout.has_name("N"):
-                    binaries[[None] * info.layout.get_index_by_name("N") + [b]] = from_file[b]
-                else:
+                # Every file holds the whole tensor, so the first one is used as is
+                # and the other files only replace their own batch items
+                if binaries is None:
                     binaries = from_file
+                elif num_binaries > 1:
+                    copy_binary_batch_item(from_file, binaries, info, shape, b)
             else:
                 raise Exception(
                     f"Unsupported binary file type: {extension}")
