@@ -70,7 +70,7 @@ struct MemWrapper {
     }
 
     bool try_copy_to_host_rect(const MemWrapper& dst, const cldnn::memory::copy_rect& rect) const {
-        return m_mem_ptr && dst.m_data_ptr && m_mem_ptr->try_copy_to_host_rect(m_stream, dst.m_data_ptr, rect);
+        return m_mem_ptr && dst.m_data_ptr != nullptr && m_mem_ptr->try_copy_to_host_rect(m_stream, dst.m_data_ptr, rect);
     }
 
 private:

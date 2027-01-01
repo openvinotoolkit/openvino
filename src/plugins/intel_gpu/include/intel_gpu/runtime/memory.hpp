@@ -104,7 +104,7 @@ struct memory {
     };
 
     // A blocking read. Return false to let the caller copy individual rows.
-    virtual bool try_copy_to_host_rect(stream&, void*, const copy_rect&) const {
+    virtual bool try_copy_to_host_rect(stream& /* stream */, void* /* data_ptr */, const copy_rect& /* rect */) const {
         return false;
     }
 
