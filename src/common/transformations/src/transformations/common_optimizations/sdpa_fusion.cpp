@@ -736,6 +736,19 @@ SDPASplitAttentionFusionMatcher::SDPASplitAttentionFusionMatcher() {
         auto V_new = pattern_map.at(v_new_input);
         auto mask_value = pattern_map.at(mask_input);
 
+        // SDPA implementations take the batch and row dims from Q. Skip the fusion if the mask, K or V
+        // broadcast them, for example a mask with more rows than Q. Dynamic dims are not rejected.
+        const auto& q_shape = Q.get_partial_shape();
+        const auto& out_shape = add_node->get_output_partial_shape(0);
+        if (out_shape.rank().is_dynamic() || out_shape.size() != q_shape.size()) {
+            return false;
+        }
+        for (size_t i = 0; i + 1 < q_shape.size(); ++i) {
+            if (!out_shape[i].compatible(q_shape[i])) {
+                return false;
+            }
+        }
+
         // Interpret MatMul transpose flags as a physical-layout hint:
         //   qk transpose_b == true -> K stored as [B,H,S,D] (standard); MatMul performs Q * K^T.
         //   qk transpose_b == false -> K stored as [B,H,D,S] (already K^T in memory).
