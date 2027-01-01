@@ -12,6 +12,7 @@
 #include "cpu_memory.h"
 #include "dnnl_scratch_pad.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
+#include "memory_control.hpp"
 #include "common_test_utils/test_assertions.hpp"
 
 using namespace ov::intel_cpu;
@@ -79,6 +80,43 @@ TEST(MemoryTest, ConcurrentResizeGetPrimitive) {
         worker2.join();
         ASSERT_EQ(dnnl_mem.get_data_handle(), cpu_mem2.getData());
     }
+}
+
+TEST(NetworkMemoryControlTest, RepeatedScratchpadReleaseRestoresMemory) {
+    const dnnl::engine eng(dnnl::engine::kind::cpu, 0);
+    auto memoryControl = std::make_shared<NetworkMemoryControl>();
+    auto scratchpad = std::make_shared<DnnlScratchPad>(eng, memoryControl);
+    auto memory = scratchpad->createScratchPadMem(std::make_shared<CpuBlockedMemoryDesc>(ov::element::u8, Shape{64}));
+    auto childScratchpad = scratchpad->child(0);
+    auto childMemory =
+        childScratchpad->createScratchPadMem(std::make_shared<CpuBlockedMemoryDesc>(ov::element::u8, Shape{32}));
+    auto block = memory->getMemoryBlock();
+    auto childBlock = childMemory->getMemoryBlock();
+    ASSERT_NE(block->getRawPtr(), nullptr);
+    ASSERT_NE(childBlock->getRawPtr(), nullptr);
+
+    memoryControl->releaseMemory();
+    ASSERT_EQ(block->getRawPtr(), nullptr);
+    ASSERT_EQ(childBlock->getRawPtr(), nullptr);
+    memoryControl->releaseMemory();
+    memoryControl->allocateMemory();
+
+    EXPECT_NE(block->getRawPtr(), nullptr);
+    EXPECT_NE(childBlock->getRawPtr(), nullptr);
+}
+
+TEST(NetworkMemoryControlTest, DoesNotRetainTransientAllocations) {
+    const dnnl::engine eng(dnnl::engine::kind::cpu, 0);
+    NetworkMemoryControl memoryControl;
+    std::weak_ptr<IMemoryBlockObserver> block;
+    {
+        auto memory = memoryControl.allocate(
+            eng,
+            std::make_shared<CpuBlockedMemoryDesc>(ov::element::u8, Shape{64}));
+        block = memory->getMemoryBlock();
+    }
+
+    EXPECT_TRUE(block.expired());
 }
 
 TEST(StaticMemoryTest, UnsupportedDnnlPrecision) {

@@ -385,7 +385,22 @@ void StridedSlice::prepareParams() {
             dstMemory.push_back(getDstMemoryAtPort(i));
         }
     }
-    execPtr = std::make_shared<StridedSliceCommonExecutor>(attrs, srcMemory, dstMemory);
+    auto executor = std::make_shared<StridedSliceCommonExecutor>(attrs, srcMemory, dstMemory);
+    execPtr = executor;
+    executorMemoryState->executor = executor;
+    if (!memoryCallbacksRegistered) {
+        std::weak_ptr<ExecutorMemoryState> weakState = executorMemoryState;
+        getAuxiliaryMemoryControl()->registerMemoryCallbacks(
+            [weakState]() {
+                if (const auto state = weakState.lock()) {
+                    if (const auto executor = state->executor.lock()) {
+                        executor->releaseMemory();
+                    }
+                }
+            },
+            []() {});
+        memoryCallbacksRegistered = true;
+    }
 }
 
 bool StridedSlice::needShapeInfer() const {
@@ -414,6 +429,11 @@ StridedSlice::StridedSliceCommonExecutor::StridedSliceCommonExecutor(const Strid
     dimsNormalization();
     dimsGluing();
     indicesCalculation();
+}
+
+void StridedSlice::StridedSliceCommonExecutor::releaseMemory() {
+    VectorDims{}.swap(srcIndices);
+    VectorDims{}.swap(dstIndices);
 }
 
 void StridedSlice::StridedSliceCommonExecutor::orderParametersByLayouts(
@@ -906,6 +926,9 @@ void StridedSlice::StridedSliceCommonExecutor::execSliceScatter(const std::vecto
 
 void StridedSlice::StridedSliceCommonExecutor::exec(const std::vector<MemoryCPtr>& srcMemory,
                                                     const std::vector<MemoryCPtr>& dstMemory) {
+    if (srcIndices.empty() && workAmount != 0) {
+        indicesCalculation();
+    }
     if (params.attrs.isSliceScatterOp) {
         execSliceScatter(srcMemory, dstMemory);
     } else {

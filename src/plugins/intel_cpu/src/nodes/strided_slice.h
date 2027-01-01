@@ -92,6 +92,7 @@ private:
         void exec(const std::vector<MemoryCPtr>& srcMemory, const std::vector<MemoryCPtr>& dstMemory) override;
         void execSliceScatter(const std::vector<MemoryCPtr>& srcMemory, const std::vector<MemoryCPtr>& dstMemory);
         void execStridedSlice(const std::vector<MemoryCPtr>& srcMemory, const std::vector<MemoryCPtr>& dstMemory);
+        void releaseMemory();
 
     private:
         struct StridedSliceParams {
@@ -123,8 +124,14 @@ private:
         size_t srcShift = 0LU;
         size_t m_threads_num = 0LU;
     };
+    struct ExecutorMemoryState {
+        std::weak_ptr<StridedSliceCommonExecutor> executor;
+    };
+
     using executorPtr = std::shared_ptr<StridedSliceExecutor>;
     executorPtr execPtr = nullptr;
+    std::shared_ptr<ExecutorMemoryState> executorMemoryState = std::make_shared<ExecutorMemoryState>();
+    bool memoryCallbacksRegistered = false;
 
     bool isStrideSpecified = false;
     bool isAxesSpecified = false;
