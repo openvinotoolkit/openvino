@@ -209,6 +209,32 @@ event::ptr gpu_buffer::copy_to(stream& stream, void* data_ptr, size_t src_offset
     return result_event;
 }
 
+bool gpu_buffer::try_copy_to_host_rect(stream& stream, void* data_ptr, const copy_rect& rect) const {
+    if (rect.width_bytes == 0 || rect.rows == 0 || rect.src_pitch < rect.width_bytes || rect.dst_pitch < rect.width_bytes) {
+        return false;
+    }
+
+    const auto fits = [&rect](size_t size, size_t offset, size_t pitch) {
+        return offset <= size && rect.width_bytes <= size - offset && rect.rows - 1 <= (size - offset - rect.width_bytes) / pitch;
+    };
+    OPENVINO_ASSERT(fits(_bytes_count, rect.src_offset, rect.src_pitch) && fits(SIZE_MAX, rect.dst_offset, rect.dst_pitch),
+                    "[GPU] Rectangular read exceeds buffer bounds");
+
+    const auto& queue = downcast<ocl_stream>(stream).get_cl_queue();
+    auto* dst_ptr = static_cast<char*>(data_ptr) + rect.dst_offset;
+    TRY_CATCH_CL_ERROR(queue.enqueueReadBufferRect(_buffer,
+                                                   CL_TRUE,
+                                                   {rect.src_offset % rect.src_pitch, rect.src_offset / rect.src_pitch, 0},
+                                                   {0, 0, 0},
+                                                   {rect.width_bytes, rect.rows, 1},
+                                                   rect.src_pitch,
+                                                   0,
+                                                   rect.dst_pitch,
+                                                   0,
+                                                   dst_ptr));
+    return true;
+}
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
 dnnl::memory gpu_buffer::get_onednn_memory(dnnl::memory::desc desc, int64_t offset) const {
 #ifdef OV_GPU_VENDOR_INTEL
