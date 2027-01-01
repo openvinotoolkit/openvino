@@ -59,11 +59,8 @@ KERNEL(quantize_input)(
 
     // Pair of quantizing_scale and quantized activation_sum for each group
     quan_var[offset * 2] = convert_half(quan_scale);
-    #if COMPRESSED_WEIGHTS_INT8
+    #if COMPRESSED_WEIGHTS_INT8 || U4_FP16_ZP_POST_OP
         quan_var[(offset * 2) + 1] = convert_half(quantized_sum);
-    #elif U4_FP16_ZP_POST_OP
-        // Keep the signed sum exact in the existing two-byte slot.
-        ((__global short*)quan_var)[offset * 2 + 1] = (short)quantized_sum;
     #endif
 }
 #else  // !FC_KERNEL_DYNAMIC_QUANTIZE
@@ -1107,11 +1104,8 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
     PACKED_DQ_TYPE                                  packed_in_0[HALF_TILE_B] = { };     // Packing char4 inputs to 1 integer
     INPUT0_TYPE                                     de_quantize_scale[TILE_B];
 
-    #if COMPRESSED_WEIGHTS_INT8
+    #if COMPRESSED_WEIGHTS_INT8 || USE_U4_FP16_ZP_POST_OP
         INPUT0_TYPE activation_sum[TILE_B] = { };
-    #elif USE_U4_FP16_ZP_POST_OP
-        short activation_sum[TILE_B] = { };
-        const __global short* group_sums = (const __global short*)quan_var;
     #endif
 
     #if COMPRESSED_WEIGHTS && DECOMPRESSION_SCALE_GROUPS_NUM == 1 && OUTER_OFM == 1
@@ -1215,14 +1209,9 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
             #if !PER_TOKEN_SIZE_DYN_QUANTIZE && (NUM_LOOP_IN_DYN_QUAN_GROUP == 1)
                 de_quantize_scale[bi * 2] = quan_var[scale_offset * 2];
                 de_quantize_scale[bi * 2 + 1] = quan_var[scale_offset * 2 + scale_pitch * 2];
-                #if COMPRESSED_WEIGHTS_INT8
-                    // Need additional accumulation of quantized activation along the dyn-quan group
-                    //  to use i8 multiplier for int8 weight
+                #if COMPRESSED_WEIGHTS_INT8 || USE_U4_FP16_ZP_POST_OP
                     activation_sum[bi * 2] = quan_var[scale_offset * 2 + 1];
                     activation_sum[bi * 2 + 1] = quan_var[scale_offset * 2 + 1 + scale_pitch * 2];
-                #elif USE_U4_FP16_ZP_POST_OP
-                    activation_sum[bi * 2] = group_sums[scale_offset * 2 + 1];
-                    activation_sum[bi * 2 + 1] = group_sums[scale_offset * 2 + 1 + scale_pitch * 2];
                 #endif
                 scale_offset += (scale_pitch * 2);
             #endif
@@ -1232,10 +1221,8 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
             if (ni % NUM_LOOP_IN_DYN_QUAN_GROUP == 0) {
                 unroll_for (uint bi = 0; bi < TILE_B; ++bi) {
                     de_quantize_scale[bi] = quan_var[scale_offset * 2];
-                    #if COMPRESSED_WEIGHTS_INT8
+                    #if COMPRESSED_WEIGHTS_INT8 || USE_U4_FP16_ZP_POST_OP
                         activation_sum[bi] = quan_var[scale_offset * 2 + 1];
-                    #elif USE_U4_FP16_ZP_POST_OP
-                        activation_sum[bi] = group_sums[scale_offset * 2 + 1];
                     #endif
                     scale_offset += scale_pitch;
                 }
