@@ -20,6 +20,9 @@ class TestSum(PytorchLayerTest):
         # compute correct output shape based on axes and keep_dims
         input_shape = [1, 3, 5, 5]
         ndim = len(input_shape)
+        if axes == ():
+            # PyTorch reduces over all dimensions if dim is empty
+            axes = tuple(range(ndim))
         if axes is None:
             out_shape = ()
         elif keep_dims:
@@ -92,7 +95,8 @@ class TestSum(PytorchLayerTest):
         return aten_sum(input_torch_dtype, axes, keep_dims, torch_dtype, out), "aten::sum"
 
     @pytest.mark.parametrize("axes,keep_dims",
-                             [(None, None), (None, False), (-1, None), (1, None), ((2, 3), False), ((3, 2), True)])
+                             [(None, None), (None, False), (-1, None), (1, None), ((2, 3), False), ((3, 2), True),
+                              ((), None), ((), True)])
     @pytest.mark.parametrize("dtype", [None, "float32", "int64"])
     @pytest.mark.parametrize("out", [True, False])
     @pytest.mark.parametrize("input_dtype", ["float32", "uint8", "bool", "int64"])
@@ -103,5 +107,7 @@ class TestSum(PytorchLayerTest):
         self._test(*self.create_model(axes, keep_dims, out, dtype, input_dtype),
                    ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"out": out, "input_dtype": input_dtype, "out_dtype": dtype,
-                                            "axes": axes, "keep_dims": keep_dims}
+                                            "axes": axes, "keep_dims": keep_dims},
+                   # scripting this model stores empty dim as a str[] constant, which the decoder can't convert
+                   trace_model=out and axes == ()
                    )
