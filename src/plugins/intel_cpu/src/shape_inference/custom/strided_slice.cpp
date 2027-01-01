@@ -89,8 +89,9 @@ Result StridedSliceShapeInfer::infer(const std::vector<std::reference_wrapper<co
     for (size_t axis_idx = 0, out_idx = 0, in_idx = 0;
          axis_idx < maxAxisSize && in_idx < shapeInSize && out_idx < outputShapeSize;
          axis_idx++) {
-        newAxis = (m_new_axis_mask_set.count(axis_idx) != 0U);
-        shrinkAxis = (m_shrink_axis_mask_set.count(axis_idx) != 0U);
+        // mask values beyond the length of begin are ignored
+        newAxis = axis_idx < begin_size && m_new_axis_mask_set.count(axis_idx) != 0U;
+        shrinkAxis = axis_idx < begin_size && m_shrink_axis_mask_set.count(axis_idx) != 0U;
         if (newAxis) {
             // from test when shrinkAxis && newAxis, only newAxis is working in NgraphShapeInfer,
             // so merge if(newAxis) and if(shrinkAxis && newAxis) together.

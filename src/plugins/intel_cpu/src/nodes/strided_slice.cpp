@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <oneapi/dnnl/dnnl_common.hpp>
@@ -109,15 +110,25 @@ StridedSlice::StridedSlice(const std::shared_ptr<ov::Node>& op, const GraphConte
         }
     }
 
-    const size_t inputRank = getInputShapeAtPort(attrs.DATA_ID).getRank();
-    const size_t outputRank = getOutputShapeAtPort(0).getRank();
-    const size_t nDims = std::max(inputRank, outputRank);
+    size_t nDims = getInputShapeAtPort(attrs.DATA_ID).getRank();
 
     if (attrs.isStridedSliceOp) {
         auto ss = ov::as_type_ptr<const ov::op::v1::StridedSlice>(op);
 
+        // mask values beyond the length of begin/end/stride have to be ignored
+        size_t maxMaskSize = std::numeric_limits<size_t>::max();
+        for (size_t i = attrs.BEGIN_ID; i < op->get_input_size(); i++) {
+            if (const auto& shape = op->get_input_partial_shape(i); shape.is_static()) {
+                maxMaskSize = std::min(maxMaskSize, static_cast<size_t>(shape[0].get_length()));
+            }
+        }
+
+        // a new axis takes an entry in begin/end/stride but doesn't consume an input dimension
+        const auto& newAxisMask = ss->get_new_axis_mask();
+        nDims += std::count(newAxisMask.begin(), newAxisMask.begin() + std::min(newAxisMask.size(), maxMaskSize), 1);
+
         auto createMask = [&](const std::vector<int64_t>& origMask, const int bit = 0, bool needReverse = false) {
-            std::vector<int> mask(origMask.size());
+            std::vector<int> mask(std::min(origMask.size(), maxMaskSize));
             for (size_t i = 0; i < mask.size(); i++) {
                 mask[i] = static_cast<int>(origMask[i]);
                 if (needReverse) {
@@ -476,7 +487,7 @@ void StridedSlice::StridedSliceCommonExecutor::paramsInitialization(const Stride
 
     const size_t inputRank = srcMemory[0]->getShape().getRank();
     const size_t outputRank = dstMemory[0]->getShape().getRank();
-    const size_t nDims = std::max(inputRank, outputRank);
+    const size_t nDims = inputRank + std::count(attrs.newAxisMask.begin(), attrs.newAxisMask.end(), 1);
 
     auto fillingInParameters = [&](std::vector<int>& parameter, const size_t type, const size_t size, const int value) {
         const auto* ptr = srcMemory[type]->getDataAs<const int32_t>();

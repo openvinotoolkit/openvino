@@ -209,6 +209,35 @@ INSTANTIATE_TEST_SUITE_P(smoke_CompareWithRefs_Plain_Dynamic_2D,
                                             ::testing::Values(emptyCPUSpec)),
                          StridedSliceLayerCPUTest::getTestCaseName);
 
+// begin/end are shorter than input rank + number of new axes: x[1, newaxis], x[newaxis, 1], x[1, newaxis, 1:3]
+const std::vector<StridedSliceParams> paramsNewAxisShrink3D = {
+    StridedSliceParams{{1, 0}, {2, 1}, {1, 1}, {0, 0}, {0, 0}, {0, 1}, {1, 0}, {}},
+    StridedSliceParams{{0, 1}, {1, 2}, {1, 1}, {0, 0}, {0, 0}, {1, 0}, {0, 1}, {}},
+    StridedSliceParams{{1, 0, 1}, {2, 1, 3}, {1, 1, 1}, {0, 0, 0}, {0, 0, 0}, {0, 1, 0}, {1, 0, 0}, {}},
+    // mask values beyond the length of begin are ignored
+    StridedSliceParams{{1}, {2}, {1}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 1}, {}, {}},
+    StridedSliceParams{{0, 0}, {2, 4}, {1, 1}, {0, 0, 0}, {0, 0, 0}, {0, 0, 1}, {}, {}},
+    StridedSliceParams{{1, 0}, {2, 1}, {1, 1}, {0, 0, 0}, {0, 0, 0}, {0, 1, 0}, {1, 0, 1}, {}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_NewAxisShrink_Static_3D,
+                         StridedSliceLayerCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(static_shapes_to_test_representation({{3, 4, 5}})),
+                                            ::testing::ValuesIn(paramsNewAxisShrink3D),
+                                            ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
+                                            ::testing::ValuesIn(inputPrecisions),
+                                            ::testing::Values(emptyCPUSpec)),
+                         StridedSliceLayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_NewAxisShrink_Dynamic_3D,
+                         StridedSliceLayerCPUTest,
+                         ::testing::Combine(::testing::Values(InputShape{{-1, -1, -1}, {{3, 4, 5}, {2, 6, 4}}}),
+                                            ::testing::ValuesIn(paramsNewAxisShrink3D),
+                                            ::testing::ValuesIn(inputLayerTypes),
+                                            ::testing::ValuesIn(inputPrecisions),
+                                            ::testing::Values(emptyCPUSpec)),
+                         StridedSliceLayerCPUTest::getTestCaseName);
+
 const std::vector<StridedSliceParams> testCasesCommon4D = {
     StridedSliceParams{{0, 2, 5, 4}, {1, 4, 28, 27}, {1, 1, 1, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, {}, {}, {}},
     StridedSliceParams{{0, 0, 10, 0}, {1, 3, 20, 20}, {1, 1, 1, 1}, {0, 0, 0, 0}, {0, 1, 0, 0}, {}, {}, {}},
