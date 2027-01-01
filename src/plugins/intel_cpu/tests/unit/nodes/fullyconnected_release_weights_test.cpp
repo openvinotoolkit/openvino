@@ -18,6 +18,7 @@
 #    include "openvino/op/parameter.hpp"
 #    include "openvino/op/reshape.hpp"
 #    include "openvino/op/result.hpp"
+#    include "openvino/runtime/system_conf.hpp"
 #    include "ov_ops/fully_connected.hpp"
 #    include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #    include "unit_test_utils/mocks/openvino/runtime/mock_iplugin.hpp"
@@ -29,7 +30,7 @@ namespace {
 
 constexpr size_t IC = 64, OC = 48, groups = 2;
 
-std::shared_ptr<ov::Model> makeModel() {
+std::shared_ptr<ov::Model> makeModel(const ov::element::Type& type) {
     std::vector<int> values(OC * IC);
     for (size_t i = 0; i < values.size(); i++) {
         values[i] = static_cast<int>(i * 7 % 16) - 8;
@@ -39,12 +40,11 @@ std::shared_ptr<ov::Model> makeModel() {
         scales[i] = 0.1F + 0.01F * static_cast<float>(i);
     }
     const auto constant = v0::Constant::create(ov::element::i4, {OC, groups, IC / groups}, values);
-    const auto multiply =
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(constant, ov::element::f32),
-                                       v0::Constant::create(ov::element::f32, {OC, groups, 1}, scales));
+    const auto multiply = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(constant, type),
+                                                         v0::Constant::create(type, {OC, groups, 1}, scales));
     const auto reshape =
         std::make_shared<v1::Reshape>(multiply, v0::Constant::create(ov::element::i32, {2}, {OC, IC}), false);
-    const auto data = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, IC});
+    const auto data = std::make_shared<v0::Parameter>(type, ov::PartialShape{-1, IC});
     const auto fc = std::make_shared<internal::FullyConnected>(data, reshape);
     return std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{data});
 }
@@ -66,31 +66,51 @@ public:
     }
 };
 
-}  // namespace
-
-TEST(FullyConnectedReleaseWeightsTest, CompiledModelReleasesDecompressedWeights) {
+// Counts the buffers between the i4 constant and the FullyConnected node, and how many of them still hold data
+std::pair<size_t, size_t> countBuffers(const ov::element::Type& type) {
     const auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
     const auto plugin = std::make_shared<testing::NiceMock<ov::MockIPlugin>>();
     plugin->set_core(core);
-    const auto compiled = std::make_shared<const CompiledModel>(makeModel(), plugin, Config(), false);
+    const auto compiled = std::make_shared<const CompiledModel>(makeModel(type), plugin, Config(), false);
 
     const CompiledModelHolder holder(compiled);
     const auto node = findFullyConnected(holder.graph());
-    ASSERT_NE(node, nullptr);
-    // All the buffers between the i4 constant and the FullyConnected node
-    size_t buffers = 0;
+    OPENVINO_ASSERT(node);
+    size_t buffers = 0, held = 0;
     for (auto edge = node->getParentEdgeAt(1); edge->getParent()->getType() != Type::Input;
          edge = edge->getParent()->getParentEdgeAt(0)) {
-        EXPECT_EQ(edge->getMemoryPtr()->getMemoryBlock()->getRawPtr(), nullptr) << edge->getParent()->getName();
+        held += edge->getMemoryPtr()->getMemoryBlock()->getRawPtr() != nullptr;
         buffers++;
     }
-    EXPECT_GT(buffers, 0U);
+    return {buffers, held};
 }
 
-// If ACL rejects a shape at runtime (more than 2^31 - 17 elements), the next executor (KleidiAI or oneDNN) reads the
+}  // namespace
+
+TEST(FullyConnectedReleaseWeightsTest, CompiledModelReleasesDecompressedWeights) {
+    if (!ov::with_cpu_neon_fp16()) {
+        GTEST_SKIP();
+    }
+    const auto [buffers, held] = countBuffers(ov::element::f16);
+    EXPECT_GT(buffers, 0U);
+    EXPECT_EQ(held, 0U);
+}
+
+// In f32 KleidiAI takes over from ACL and looks packed weights up in the cache by data address. A freed address can be
+// given to another layer's weights, which would then get this layer's pack, so f32 weights must stay allocated.
+TEST(FullyConnectedReleaseWeightsTest, CompiledModelKeepsF32Weights) {
+    const auto [buffers, held] = countBuffers(ov::element::f32);
+    EXPECT_GT(buffers, 0U);
+    EXPECT_EQ(held, buffers);
+}
+
+// If ACL rejects a shape at runtime (more than 2^31 - 17 elements), the next executor (oneDNN in f16) reads the
 // original weights after they have been freed. They must be decompressed again to exactly the same values.
 TEST(FullyConnectedReleaseWeightsTest, WeightsAreDecompressedAgainOnDemand) {
-    const std::shared_ptr<const ov::Model> model = makeModel();
+    if (!ov::with_cpu_neon_fp16()) {
+        GTEST_SKIP();
+    }
+    const std::shared_ptr<const ov::Model> model = makeModel(ov::element::f16);
     Graph graph;
     graph.CreateGraph(model, std::make_shared<GraphContext>(Config(), std::make_shared<WeightsSharing>(), false));
 
@@ -99,8 +119,8 @@ TEST(FullyConnectedReleaseWeightsTest, WeightsAreDecompressedAgainOnDemand) {
     const auto weights = [&] {
         return node->getParentEdgeAt(1)->getMemoryPtr();
     };
-    const auto* data_before = weights()->getDataAs<const float>();
-    const std::vector<float> expected(data_before, data_before + OC * IC);
+    const auto* data_before = weights()->getDataAs<const ov::float16>();
+    const std::vector<ov::float16> expected(data_before, data_before + OC * IC);
     // Convert -> Multiply -> Reshape
     const auto reshape = node->getParentEdgeAt(1)->getParent();
     const auto multiply = reshape->getParentEdgeAt(0)->getParent();
@@ -131,7 +151,7 @@ TEST(FullyConnectedReleaseWeightsTest, WeightsAreDecompressedAgainOnDemand) {
 
     scalesEdge->replaceMemory(scales);
     const auto* restored = weights()->getData();
-    EXPECT_EQ(std::memcmp(restored, expected.data(), expected.size() * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(restored, expected.data(), expected.size() * sizeof(ov::float16)), 0);
     // The second read returns the same buffer
     EXPECT_EQ(weights()->getData(), restored);
 }

@@ -857,6 +857,11 @@ void FullyConnected::releaseDecompressedWeights() {
     if (tp_cfg.enable_tensor_parallel || !executor->ownsWeights()) {
         return;
     }
+    // In f32 KleidiAI takes over from ACL and looks packed weights up by data address, so a freed and reused address
+    // could give it another layer's pack.
+    if (memory.at(ARG_WEI)->getPrecision() == ov::element::f32) {
+        return;
+    }
 
     // The constant nodes that have computed the weights, in the execution order
     std::vector<NodePtr> producers;
@@ -870,7 +875,7 @@ void FullyConnected::releaseDecompressedWeights() {
         return;
     }
 
-    // ACL rejects tensors with more than 2^31 - 17 elements. The next executor (KleidiAI or oneDNN) is created at that
+    // ACL rejects tensors with more than 2^31 - 17 elements. The next executor (oneDNN) is created at that
     // moment and reads the original weights, so decompress them again from the model constant.
     auto restore = [producers, engine = getEngine()] {
         std::vector<MemoryPtr> released;
