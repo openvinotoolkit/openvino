@@ -440,6 +440,87 @@ TEST_F(IRFrontendTests, const_layer_with_missing_element_type_attribute) {
                     testing::HasSubstr("Missing attribute 'element_type' for Const"));
 }
 
+// Layer type, attributes of the data element, and the expected constant data or error message.
+using InlineConstParams = std::tuple<std::string, std::string, std::string>;
+
+class IRFrontendInlineConstTests : public ::testing::TestWithParam<InlineConstParams>, public IRFrontendTestsImpl {
+protected:
+    std::shared_ptr<ov::Model> read_const_model(const std::string& type, const std::string& data) {
+        return getWithIRFrontend(R"(
+<net name="Network" version="11">
+    <layers>
+        <layer id="0" name="const" type=")" +
+                                 type + R"(" version="opset1">
+            <data )" + data + R"(/>
+            <output>
+                <port id="0" precision="FP32"/>
+            </output>
+        </layer>
+        <layer id="1" name="output" type="Result" version="opset1">
+            <input>
+                <port id="0"/>
+            </input>
+        </layer>
+    </layers>
+    <edges>
+        <edge from-layer="0" from-port="0" to-layer="1" to-port="0"/>
+    </edges>
+</net>
+)");
+    }
+};
+
+using IRFrontendValidInlineConstTests = IRFrontendInlineConstTests;
+using IRFrontendInvalidInlineConstTests = IRFrontendInlineConstTests;
+
+TEST_P(IRFrontendValidInlineConstTests, read_value) {
+    const auto& [type, data, expected_data] = GetParam();
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = read_const_model(type, data));
+    ASSERT_NE(model, nullptr);
+
+    const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(constant, nullptr);
+    EXPECT_EQ(std::string(static_cast<const char*>(constant->get_data_ptr()), expected_data.size()), expected_data);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    IRFrontend,
+    IRFrontendValidInlineConstTests,
+    ::testing::Values(InlineConstParams{"Const", R"(element_type="f32" shape="2" value="abcdefgh")", "abcdefgh"},
+                      InlineConstParams{"Const", R"(element_type="F32" shape="2" value="abcdefgh")", "abcdefgh"},
+                      InlineConstParams{"Const", R"(element_type="f32" shape="" value="abcd")", "abcd"},
+                      InlineConstParams{"Const", R"(element_type="u4" shape="3" value="ab")", "ab"},
+                      InlineConstParams{"Const", R"(element_type="u8" shape="2" value="abcd")", "ab"},
+                      InlineConstParams{"Const", R"(element_type="f32" shape="0" value="")", ""},
+                      InlineConstParams{"Const", R"(element_type="dynamic" shape="0" value="")", ""},
+                      InlineConstParams{"Const", R"(element_type="u8" shape="65536,65536,65536,65536,0" value="")", ""},
+                      InlineConstParams{"Constant", R"(element_type="u8" shape="4" value="abcd")", "abcd"}));
+
+TEST_P(IRFrontendInvalidInlineConstTests, read_model_throws) {
+    const auto& [type, data, expected_error] = GetParam();
+    OV_EXPECT_THROW(read_const_model(type, data), ov::Exception, testing::HasSubstr(expected_error));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    IRFrontend,
+    IRFrontendInvalidInlineConstTests,
+    ::testing::Values(
+        InlineConstParams{"Const", R"(element_type="f32" shape="2" value="abcdefg")", "inconsistent for Const op"},
+        InlineConstParams{"Const", R"(element_type="f32" shape="" value="abc")", "inconsistent for Const op"},
+        InlineConstParams{"Const", R"(element_type="u4" shape="3" value="a")", "inconsistent for Const op"},
+        InlineConstParams{"Const", R"(element_type="u8" shape="1" value="")", "inconsistent for Const op"},
+        // The number of elements fits in size_t, but the number of bytes does not.
+        InlineConstParams{"Const",
+                          R"(element_type="f32" shape=")" +
+                              std::to_string(std::numeric_limits<size_t>::max() / sizeof(float) + 1) + R"(" value="a")",
+                          "inconsistent for Const op"},
+        InlineConstParams{"Const", R"(element_type="u8" shape="-1" value="a")", "Cannot parse '-1'"},
+        InlineConstParams{"Const", R"(element_type="dynamic" shape="1" value="a")", "inconsistent for Const op"},
+        InlineConstParams{"CONSTANT", R"(element_type="u8" shape="2" value="a")", "inconsistent for CONSTANT op"},
+        InlineConstParams{"Const", R"(shape="1" value="a")", "Missing attribute 'element_type' for Const"},
+        InlineConstParams{"Const", R"(element_type="u8" value="a")", "Missing attribute 'shape' for Const"}));
+
 TEST_P(IRFrontendMMapTests, model_with_weights_reading_from_disk) {
     std::string xmlModel = R"V0G0N(
 <?xml version="1.0" ?>
