@@ -192,6 +192,8 @@ public:
 /// them to the canonical [B,H,S,D] layout required by v13::ScaledDotProductAttention.
 /// Scale is set to 1.0 because the matched pattern does not contain a separate scale node;
 /// any required scaling is assumed to be pre-applied to Q by the model.
+/// The fusion is skipped if the mask, K or V would broadcast the batch or row dims of Q.
+/// Only static dims are compared; a dynamic dim is assumed to match.
 class TRANSFORMATIONS_API SDPASplitAttentionFusionMatcher : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("SDPASplitAttentionFusionMatcher", "0");

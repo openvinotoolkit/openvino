@@ -1711,3 +1711,130 @@ TEST_F(TransformationTestsF, SDPAFusionTest_SplitAttention_WrongSoftmaxAxisNoFus
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
+
+namespace {
+// Split-attention graph in the standard layout (K and V stored as [B,H,S,D]) with a shape per input,
+// for cases where the inputs broadcast against each other. build_split_attention_model(SplitAttnDims, ...)
+// above ties all inputs to one set of dims, so it cannot express these.
+struct SplitAttnShapes {
+    PartialShape q, k_cache, k_new, v_cache, v_new, mask;
+    std::vector<int64_t> split_sizes;
+};
+
+std::shared_ptr<ov::Model> build_split_attention_model(const SplitAttnShapes& s) {
+    const auto et = ov::element::f32;
+    auto Q = std::make_shared<v0::Parameter>(et, s.q);
+    auto Kc = std::make_shared<v0::Parameter>(et, s.k_cache);
+    auto Kn = std::make_shared<v0::Parameter>(et, s.k_new);
+    auto Vc = std::make_shared<v0::Parameter>(et, s.v_cache);
+    auto Vn = std::make_shared<v0::Parameter>(et, s.v_new);
+    auto M = std::make_shared<v0::Parameter>(et, s.mask);
+
+    auto qk_cache = std::make_shared<v0::MatMul>(Q, Kc, false, true);
+    auto qk_new = std::make_shared<v0::MatMul>(Q, Kn, false, true);
+    auto scores = std::make_shared<v0::Concat>(ov::OutputVector{qk_cache, qk_new}, -1);
+    auto probs = std::make_shared<v8::Softmax>(std::make_shared<v1::Add>(scores, M), -1);
+    auto split_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+    auto split_sizes = v0::Constant::create(ov::element::i64, ov::Shape{2}, s.split_sizes);
+    auto split = std::make_shared<v1::VariadicSplit>(probs, split_axis, split_sizes);
+    auto attn_cache = std::make_shared<v0::MatMul>(split->output(0), Vc, false, false);
+    auto attn_new = std::make_shared<v0::MatMul>(split->output(1), Vn, false, false);
+    auto out = std::make_shared<v1::Add>(attn_cache, attn_new);
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{Q, Kc, Kn, Vc, Vn, M});
+}
+
+std::shared_ptr<ov::Model> build_split_attention_reference(const SplitAttnShapes& s) {
+    const auto et = ov::element::f32;
+    auto Q = std::make_shared<v0::Parameter>(et, s.q);
+    auto Kc = std::make_shared<v0::Parameter>(et, s.k_cache);
+    auto Kn = std::make_shared<v0::Parameter>(et, s.k_new);
+    auto Vc = std::make_shared<v0::Parameter>(et, s.v_cache);
+    auto Vn = std::make_shared<v0::Parameter>(et, s.v_new);
+    auto M = std::make_shared<v0::Parameter>(et, s.mask);
+
+    auto k_in = std::make_shared<v0::Concat>(ov::OutputVector{Kc, Kn}, 2);
+    auto v_in = std::make_shared<v0::Concat>(ov::OutputVector{Vc, Vn}, 2);
+    auto scale = v0::Constant::create(et, ov::Shape{}, {1.0f});
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(Q, k_in, v_in, M, scale, /*is_causal=*/false);
+    return std::make_shared<ov::Model>(ov::OutputVector{sdpa}, ov::ParameterVector{Q, Kc, Kn, Vc, Vn, M});
+}
+}  // namespace
+
+// The fused SDPA would take its batch or row dims from the mask, K or V instead of Q: no fusion.
+using SplitAttnNotFusedParams = std::tuple<std::string, SplitAttnShapes>;
+
+class SDPAFusionSplitAttentionNotFused : public TransformationTestsF,
+                                         public testing::WithParamInterface<SplitAttnNotFusedParams> {
+public:
+    SDPAFusionSplitAttentionNotFused() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+
+    static std::string getTestCaseName(const testing::TestParamInfo<SplitAttnNotFusedParams>& info) {
+        return std::get<0>(info.param);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        model = build_split_attention_model(std::get<1>(GetParam()));
+        manager.register_pass<ov::pass::SDPAFusion>();
+    }
+};
+
+TEST_P(SDPAFusionSplitAttentionNotFused, SplitAttention) {}
+
+INSTANTIATE_TEST_SUITE_P(
+    SDPAFusion,
+    SDPAFusionSplitAttentionNotFused,
+    testing::Values(
+        // One query row; the mask adds 8 rows.
+        SplitAttnNotFusedParams{
+            "MaskAddsRows",
+            {{1, 4, 1, 64}, {1, 4, 16, 64}, {1, 4, 1, 64}, {1, 4, 16, 64}, {1, 4, 1, 64}, {1, 1, 8, 1}, {16, 1}}},
+        SplitAttnNotFusedParams{
+            "MaskAddsBatch",
+            {{1, 4, 8, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {2, 1, 8, 20}, {16, 4}}},
+        SplitAttnNotFusedParams{
+            "MaskAddsRank",
+            {{1, 4, 8, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {2, 1, 1, 8, 20}, {16, 4}}},
+        SplitAttnNotFusedParams{
+            "KeyAddsBatch",
+            {{1, 4, 8, 64}, {2, 4, 16, 64}, {2, 4, 4, 64}, {2, 4, 16, 64}, {2, 4, 4, 64}, {1, 1, 8, 20}, {16, 4}}},
+        SplitAttnNotFusedParams{
+            "KeyAddsHeads",
+            {{1, 1, 8, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {1, 1, 8, 20}, {16, 4}}},
+        SplitAttnNotFusedParams{
+            "ValueAddsBatch",
+            {{1, 4, 8, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {2, 4, 16, 64}, {2, 4, 4, 64}, {1, 1, 8, 20}, {16, 4}}},
+        SplitAttnNotFusedParams{
+            "ValueAddsHeads",
+            {{1, 1, 8, 64}, {1, 1, 16, 64}, {1, 1, 4, 64}, {1, 4, 16, 64}, {1, 4, 4, 64}, {1, 1, 8, 20}, {16, 4}}}),
+    SDPAFusionSplitAttentionNotFused::getTestCaseName);
+
+// Valid fusions that must still happen.
+TEST_F(TransformationTestsF, SDPAFusionTest_SplitAttention_GroupedKeyHeads) {
+    // K and V have one head shared by all query heads.
+    const SplitAttnShapes
+        s{{1, 4, 8, 64}, {1, 1, 16, 64}, {1, 1, 4, 64}, {1, 1, 16, 64}, {1, 1, 4, 64}, {1, 1, 8, 20}, {16, 4}};
+    model = build_split_attention_model(s);
+    manager.register_pass<ov::pass::SDPAFusion>();
+    model_ref = build_split_attention_reference(s);
+
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, SDPAFusionTest_SplitAttention_DynamicShapes) {
+    // Each input has its own dynamic dims, as in a model with a KV cache and a separate mask input.
+    const auto d = ov::Dimension::dynamic();
+    const SplitAttnShapes
+        s{{d, 8, d, 64}, {d, 8, d, 64}, {d, 8, 1, 64}, {d, 8, d, 64}, {d, 8, 1, 64}, {d, 1, d, d}, {-1, 1}};
+    model = build_split_attention_model(s);
+    manager.register_pass<ov::pass::SDPAFusion>();
+    model_ref = build_split_attention_reference(s);
+
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
