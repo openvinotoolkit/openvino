@@ -23,12 +23,15 @@ public:
                     std::shared_ptr<ov::frontend::tensorflow_lite::QuantizationInfo> quantization,
                     std::shared_ptr<ov::frontend::tensorflow_lite::SparsityInfo> sparsity,
                     const void* data,
-                    size_t data_size = 0)
+                    size_t data_size = 0,
+                    bool has_known_data_size = false)
         : ov::frontend::tensorflow::TensorPlace(input_model, pshape, type, names),
           m_quantization(quantization),
           m_sparsity(sparsity),
           m_data(m_sparsity == nullptr || m_sparsity->is_disabled() ? data : m_sparsity->dense_data()),
-          m_data_size(m_sparsity == nullptr || m_sparsity->is_disabled() ? data_size : 0) {};
+          m_data_size(m_sparsity == nullptr || m_sparsity->is_disabled() ? data_size : 0),
+          m_has_known_data_size((m_sparsity == nullptr || m_sparsity->is_disabled()) &&
+                                (data_size > 0 || has_known_data_size)) {};
 
     void translate(ov::Output<ov::Node>& output, bool convert_tensor_attrs_to_nodes = false);
 
@@ -61,12 +64,17 @@ public:
         return m_data_size;
     }
 
+    bool has_known_data_size() const {
+        return m_has_known_data_size;
+    }
+
 protected:
     std::shared_ptr<ov::frontend::tensorflow_lite::QuantizationInfo> m_quantization;
     std::shared_ptr<ov::frontend::tensorflow_lite::SparsityInfo> m_sparsity;
     int64_t m_input_idx = -1, m_output_idx = -1;
     const void* m_data;
     size_t m_data_size = 0;
+    bool m_has_known_data_size = false;
 };
 
 }  // namespace ov::frontend::tensorflow_lite

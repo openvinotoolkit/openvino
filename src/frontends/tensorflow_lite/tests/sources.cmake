@@ -16,12 +16,15 @@ set(OV_TENSORFLOW_LITE_TESTS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/telemetry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tf_utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tf_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom_graph_iterator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/extract_subgraph.cpp
 )
 
 set(TENSORFLOW_GEN_SCRIPTS
     ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_2in_2out.py
     ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_bad_buffer_size.py
     ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_bad_header.py
+    ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_decoder_null_and_empty_buffer.py
     ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_densify.py
     ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_dequantize.py
     ${CMAKE_CURRENT_LIST_DIR}/test_models/gen_scripts/generate_malformed_indices.py

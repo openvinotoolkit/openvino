@@ -241,6 +241,11 @@ ov::Any DecoderFlatBuffer::get_attribute(const std::string& name) const {
         return static_cast<int64_t>(this->get_attribute(&tflite::SplitOptions::num_splits));
     } else if (name == "axis" && m_type == "SQUEEZE") {
         auto squeeze_dims = this->get_attribute(&tflite::SqueezeOptions::squeeze_dims);
+        // squeeze_dims is an optional vector; when the field is absent the accessor returns null.
+        // Treat it as an empty axis list (squeeze all size-1 dims), matching the two-argument
+        // get_attribute default used by the SQUEEZE translator, instead of dereferencing null.
+        if (squeeze_dims == nullptr)
+            return std::vector<int64_t>{};
         std::vector<int64_t> axes{squeeze_dims->begin(), squeeze_dims->end()};
         return axes;
     } else if (name == "begin_mask" && m_type == "STRIDED_SLICE") {

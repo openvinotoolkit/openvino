@@ -97,3 +97,133 @@ INSTANTIATE_TEST_SUITE_P(OobBuiltinOpcode,
                          ::testing::Values("oob_builtin_opcode/oob_deprecated_builtin_code.tflite",
                                            "oob_builtin_opcode/oob_builtin_code.tflite",
                                            "oob_builtin_opcode/null_sentinel_builtin_code.tflite"));
+
+// Verifier-valid files whose load() must throw, not crash:
+//   empty_dense_buffer        - dense constant with a present-but-empty Buffer.data vector; before the
+//                               fix the loader copied the 16 KiB its shape requires out of it
+//   empty_dense_buffer_large  - the same with a 1 MiB shape; before the fix loading it crashed
+//   empty_dense_buffer_incomplete_sparsity - the same with a sparsity table that has no fields, which
+//                               the frontend ignores, so the tensor is read as dense
+INSTANTIATE_TEST_SUITE_P(
+    DecoderNullAndEmptyBuffer,
+    MalformedModelLoadTest,
+    ::testing::Values("decoder_null_and_empty_buffer/empty_dense_buffer.tflite",
+                      "decoder_null_and_empty_buffer/empty_dense_buffer_large.tflite",
+                      "decoder_null_and_empty_buffer/empty_dense_buffer_incomplete_sparsity.tflite"));
+
+// A valid model where Buffer[0].data is present and empty ([]) and referenced by graph inputs,
+// intermediate tensors, and graph outputs with nonzero static shapes must still load, convert,
+// and evaluate cleanly because those tensors are never materialized as constants.
+TEST(TensorFlowLiteEmptyBufferZero, valid_inputs_and_intermediates_load_and_convert) {
+    FrontEndManager fem;
+    auto fe = fem.load_by_framework(TF_LITE_FE);
+    ASSERT_NE(fe, nullptr);
+    auto model_filename = FrontEndTestUtils::make_model_path(
+        std::string(TEST_TENSORFLOW_LITE_MODELS_DIRNAME) + "decoder_null_and_empty_buffer/empty_buffer_zero_io.tflite");
+    InputModel::Ptr input_model;
+    OV_ASSERT_NO_THROW(input_model = fe->load(model_filename));
+    ASSERT_NE(input_model, nullptr);
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = fe->convert(input_model));
+    ASSERT_NE(model, nullptr);
+
+    ASSERT_EQ(model->get_output_size(), 1u);
+    EXPECT_EQ(model->output(0).get_partial_shape(), ov::PartialShape({1, 4}));
+    EXPECT_EQ(model->output(0).get_element_type(), ov::element::i32);
+
+    const std::vector<int32_t> input_values{1, 2, 3, 4};
+    const std::vector<int32_t> expected_values{21, 42, 63, 84};
+    ov::Tensor input_tensor(ov::element::i32, ov::Shape{1, 4});
+    std::copy(input_values.begin(), input_values.end(), input_tensor.data<int32_t>());
+    ov::TensorVector outputs{ov::Tensor(ov::element::i32, ov::Shape{})};
+    ASSERT_TRUE(model->evaluate(outputs, {input_tensor}));
+    EXPECT_EQ(outputs[0].get_shape(), ov::Shape({1, 4}));
+    const auto* out_data = outputs[0].data<const int32_t>();
+    ASSERT_NE(out_data, nullptr);
+    EXPECT_EQ(std::vector<int32_t>(out_data, out_data + outputs[0].get_size()), expected_values);
+}
+
+// Legal boundary: a dense constant with a zero-element static shape ([0, 4], 0 bytes required) and
+// a present-but-empty Buffer.data vector satisfies buffer_size >= required_size (0 >= 0) and must
+// still load and convert cleanly.
+TEST(TensorFlowLiteEmptyBufferZero, zero_element_dense_constant_loads_and_converts) {
+    FrontEndManager fem;
+    auto fe = fem.load_by_framework(TF_LITE_FE);
+    ASSERT_NE(fe, nullptr);
+    auto model_filename =
+        FrontEndTestUtils::make_model_path(std::string(TEST_TENSORFLOW_LITE_MODELS_DIRNAME) +
+                                           "decoder_null_and_empty_buffer/empty_dense_buffer_zero_elements.tflite");
+    InputModel::Ptr input_model;
+    OV_ASSERT_NO_THROW(input_model = fe->load(model_filename));
+    ASSERT_NE(input_model, nullptr);
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = fe->convert(input_model));
+    ASSERT_NE(model, nullptr);
+
+    ASSERT_EQ(model->get_output_size(), 1u);
+    EXPECT_EQ(model->output(0).get_partial_shape(), ov::PartialShape({0, 4}));
+    EXPECT_EQ(model->output(0).get_element_type(), ov::element::i32);
+}
+
+// A SQUEEZE op whose SqueezeOptions table is present but whose optional squeeze_dims vector is absent
+// previously dereferenced the null vector. It must now load, convert, and squeeze all size-1
+// dimensions (verified on [1, 3, 1] -> [3] so removing all singleton axes is distinguished from
+// removing only axis 0).
+TEST(TensorFlowLiteSqueezeWithoutDims, loads_and_converts) {
+    FrontEndManager fem;
+    auto fe = fem.load_by_framework(TF_LITE_FE);
+    ASSERT_NE(fe, nullptr);
+    auto model_filename = FrontEndTestUtils::make_model_path(
+        std::string(TEST_TENSORFLOW_LITE_MODELS_DIRNAME) + "decoder_null_and_empty_buffer/squeeze_without_dims.tflite");
+    InputModel::Ptr input_model;
+    OV_ASSERT_NO_THROW(input_model = fe->load(model_filename));
+    ASSERT_NE(input_model, nullptr);
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = fe->convert(input_model));
+    ASSERT_NE(model, nullptr);
+
+    ASSERT_EQ(model->get_output_size(), 1u);
+    EXPECT_EQ(model->output(0).get_partial_shape(), ov::PartialShape({3}));
+    EXPECT_EQ(model->output(0).get_element_type(), ov::element::f32);
+
+    const std::vector<float> input_values{1.5f, -2.25f, 3.75f};
+    ov::Tensor input_tensor(ov::element::f32, ov::Shape{1, 3, 1});
+    std::copy(input_values.begin(), input_values.end(), input_tensor.data<float>());
+    ov::TensorVector outputs{ov::Tensor(ov::element::f32, ov::Shape{})};
+    ASSERT_TRUE(model->evaluate(outputs, {input_tensor}));
+    EXPECT_EQ(outputs[0].get_shape(), ov::Shape({3}));
+    const auto* out_data = outputs[0].data<const float>();
+    ASSERT_NE(out_data, nullptr);
+    EXPECT_EQ(std::vector<float>(out_data, out_data + outputs[0].get_size()), input_values);
+}
+
+// Control: a SQUEEZE op on [1, 3, 1] with explicit squeeze_dims = [0] must preserve the non-null
+// squeeze_dims path and produce shape [3, 1] with unchanged values.
+TEST(TensorFlowLiteSqueezeWithoutDims, explicit_dims_control_loads_and_converts) {
+    FrontEndManager fem;
+    auto fe = fem.load_by_framework(TF_LITE_FE);
+    ASSERT_NE(fe, nullptr);
+    auto model_filename =
+        FrontEndTestUtils::make_model_path(std::string(TEST_TENSORFLOW_LITE_MODELS_DIRNAME) +
+                                           "decoder_null_and_empty_buffer/squeeze_with_explicit_dims.tflite");
+    InputModel::Ptr input_model;
+    OV_ASSERT_NO_THROW(input_model = fe->load(model_filename));
+    ASSERT_NE(input_model, nullptr);
+    std::shared_ptr<ov::Model> model;
+    OV_ASSERT_NO_THROW(model = fe->convert(input_model));
+    ASSERT_NE(model, nullptr);
+
+    ASSERT_EQ(model->get_output_size(), 1u);
+    EXPECT_EQ(model->output(0).get_partial_shape(), ov::PartialShape({3, 1}));
+    EXPECT_EQ(model->output(0).get_element_type(), ov::element::f32);
+
+    const std::vector<float> input_values{1.5f, -2.25f, 3.75f};
+    ov::Tensor input_tensor(ov::element::f32, ov::Shape{1, 3, 1});
+    std::copy(input_values.begin(), input_values.end(), input_tensor.data<float>());
+    ov::TensorVector outputs{ov::Tensor(ov::element::f32, ov::Shape{})};
+    ASSERT_TRUE(model->evaluate(outputs, {input_tensor}));
+    EXPECT_EQ(outputs[0].get_shape(), ov::Shape({3, 1}));
+    const auto* out_data = outputs[0].data<const float>();
+    ASSERT_NE(out_data, nullptr);
+    EXPECT_EQ(std::vector<float>(out_data, out_data + outputs[0].get_size()), input_values);
+}
