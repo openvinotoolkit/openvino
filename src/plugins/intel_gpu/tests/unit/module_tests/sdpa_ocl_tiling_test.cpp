@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Host-only checks of sdpa_ocl_describe_tiling(), the base tilings supported() admits head sizes with: their invariants

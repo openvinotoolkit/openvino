@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -83,18 +83,19 @@ TEST_F(CompatibilityStringGPU, GenerateAndCheckSupported) {
 // compatibility schema, so descriptors of a previous layout are reported as UNSUPPORTED:
 //   - meta=1.0 -> 1.1: custom primitives persist their shape-inference operation.
 //   - meta=1.1 -> 1.2: oneDNN primitives persist the deterministic attribute.
+//   - meta=1.2 -> 1.3: legacy kernel_selector kernels no longer persist a micro-kernel count.
 TEST_F(CompatibilityStringGPU, CustomCacheSchemaRejectsLegacyRequirements) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
     auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU);
     const auto requirements = compiled.get_property(ov::runtime_requirements);
-    const std::string current_schema = "meta=1.2;";
+    const std::string current_schema = "meta=1.3;";
     EXPECT_EQ(requirements.find(current_schema), 0u);
     EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
                                ov::compatibility_check,
                                {{ov::runtime_requirements.name(), requirements}}),
               ov::CompatibilityCheck::SUPPORTED);
-    for (const std::string legacy_schema : {"meta=1.1;", "meta=1.0;"}) {
+    for (const std::string legacy_schema : {"meta=1.2;", "meta=1.1;", "meta=1.0;"}) {
         auto legacy = requirements;
         legacy.replace(0, current_schema.size(), legacy_schema);
         EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
@@ -225,11 +226,11 @@ TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
         EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
     }
 
-    // Keep the magic but write version 4, the layout before oneDNN primitives persisted the
-    // deterministic attribute: import must fail instead of misreading the primitives.
+    // Keep the magic but write version 5, the layout before legacy kernel_selector kernels stopped
+    // persisting a micro-kernel count: import must fail instead of misreading the kernels.
     {
         std::string corrupted = original;
-        const uint32_t previous_layout_version = 4u;
+        const uint32_t previous_layout_version = 5u;
         std::memcpy(&corrupted[version_offset], &previous_layout_version, sizeof(previous_layout_version));
         std::stringstream blob(corrupted);
         EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);

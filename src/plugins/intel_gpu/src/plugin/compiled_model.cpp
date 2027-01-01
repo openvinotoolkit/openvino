@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -410,7 +410,7 @@ std::string CompiledModel::build_runtime_requirements(const cldnn::device_info& 
     //   rt (compile-time runtime - OCL/ZE store incompatible kernel binaries), driver (owns the
     //   kernel binaries), ip (GFX IP hardware version), eus (execution units).
     std::ostringstream ss;
-    ss << "meta=1.2"
+    ss << "meta=1.3"
        << ";ov=" << OPENVINO_VERSION_MAJOR << "." << OPENVINO_VERSION_MINOR << "." << OPENVINO_VERSION_PATCH
        << ";desc=[rt=" << cldnn::get_runtime_cache_tag()
        << ";driver=" << info.driver_version
