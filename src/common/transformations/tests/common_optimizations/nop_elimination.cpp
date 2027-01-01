@@ -1464,6 +1464,64 @@ TEST(SplitConcatElimination, no_sequence_found) {
                                                          "The number of Split ops is not 1";
 }
 
+struct SequenceSplitConcatParams {
+    std::string name;
+    size_t batch;
+    ov::Dimension seq_len;
+    int64_t split_axis;
+    size_t num_splits;
+    size_t outputs_to_take;
+};
+
+// Sequence:0 -> Squeeze -> Split -> Concat(the first `outputs_to_take` Split outputs, Sequence:1)
+class SequenceSplitConcatNotEliminated : public TransformationTestsF,
+                                         public testing::WithParamInterface<SequenceSplitConcatParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<SequenceSplitConcatParams>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(SequenceSplitConcatNotEliminated, CompareWithOriginal) {
+    const auto& p = GetParam();
+    const size_t input_size = 4, hidden_size = 2;
+    auto data = make_shared<v0::Parameter>(element::f32, PartialShape{ov::Dimension(p.batch), p.seq_len, input_size});
+    auto H = make_shared<v0::Parameter>(element::f32, Shape{p.batch, 1, hidden_size});
+    auto seq_lengths = make_shared<v0::Parameter>(element::i64, Shape{p.batch});
+    auto W = v0::Constant::create(element::f32, Shape{1, 3 * hidden_size, input_size}, {1.f});
+    auto R = v0::Constant::create(element::f32, Shape{1, 3 * hidden_size, hidden_size}, {1.f});
+    auto B = v0::Constant::create(element::f32, Shape{1, 3 * hidden_size}, {1.f});
+    auto sequence = make_shared<v5::GRUSequence>(data,
+                                                 H,
+                                                 seq_lengths,
+                                                 W,
+                                                 R,
+                                                 B,
+                                                 hidden_size,
+                                                 op::RecurrentSequenceDirection::FORWARD);
+    auto squeeze = make_shared<v0::Squeeze>(sequence->output(0), v0::Constant::create(element::i64, Shape{}, {1}));
+    auto split_axis = v0::Constant::create(element::i64, Shape{}, {p.split_axis});
+    auto split = make_shared<v1::Split>(squeeze, split_axis, p.num_splits);
+
+    OutputVector concat_inputs;
+    for (size_t i = 0; i < p.outputs_to_take; ++i)
+        concat_inputs.push_back(split->output(i));
+    concat_inputs.push_back(sequence->output(1));
+    auto concat = make_shared<v0::Concat>(concat_inputs, p.split_axis);
+    auto relu = make_shared<v0::Relu>(concat);
+
+    model = make_shared<ov::Model>(OutputVector{relu}, ParameterVector{data, H, seq_lengths});
+    manager.register_pass<ov::pass::EliminateSplitConcat>();
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         SequenceSplitConcatNotEliminated,
+                         testing::Values(SequenceSplitConcatParams{"MissingSplitOutputs", 1, 4, 1, 4, 1},
+                                         SequenceSplitConcatParams{"AllSplitOutputs", 1, 4, 1, 4, 4},
+                                         SequenceSplitConcatParams{"SplitByBatch", 2, 1, 0, 2, 1},
+                                         SequenceSplitConcatParams{"SplitByHiddenSizeDynamicSeqLen", 1, -1, 2, 2, 1}),
+                         SequenceSplitConcatNotEliminated::getTestCaseName);
+
 TEST(nop_elimination, gather_to_squeeze) {
     auto generate_func = [](int64_t gather_axis) {
         ov::Shape shape{3, 3, 4, 4};
@@ -1864,6 +1922,79 @@ TEST_F(TransformationTestsF, EliminateConcatStridedSliceTopKConcat) {
         model_ref = std::make_shared<ov::Model>(ResultVector{result}, ParameterVector{param1, param2});
     }
 }
+
+TEST_F(TransformationTestsF, EliminateConcatStridedSliceNonUnitStride) {
+    const std::vector<int64_t> mask{0};
+    auto param1 = make_shared<v0::Parameter>(element::f32, Shape{4});
+    auto param2 = make_shared<v0::Parameter>(element::f32, Shape{4});
+    auto concat = make_shared<v0::Concat>(OutputVector{param1, param2}, 0);
+
+    // The range is equal to the first Concat input, but only one element is taken.
+    auto strided_slice1 = make_shared<v1::StridedSlice>(concat,
+                                                        v0::Constant::create(element::i64, Shape{1}, {0}),
+                                                        v0::Constant::create(element::i64, Shape{1}, {4}),
+                                                        v0::Constant::create(element::i64, Shape{1}, {4}),
+                                                        mask,
+                                                        mask);
+    auto strided_slice2 = make_shared<v1::StridedSlice>(concat,
+                                                        v0::Constant::create(element::i64, Shape{1}, {4}),
+                                                        v0::Constant::create(element::i64, Shape{1}, {8}),
+                                                        mask,
+                                                        mask);
+    auto relu1 = make_shared<v0::Relu>(strided_slice1);
+    auto relu2 = make_shared<v0::Relu>(strided_slice2);
+
+    model = make_shared<ov::Model>(OutputVector{relu1, relu2}, ParameterVector{param1, param2});
+    manager.register_pass<ov::pass::EliminateConcatStridedSlice>();
+}
+
+// Parameter is the range that a slice takes from Concat({1}, {4}); it never covers the whole second input.
+class EliminateConcatStridedSlicePartialInput : public TransformationTestsF,
+                                                public testing::WithParamInterface<std::pair<int64_t, int64_t>> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<std::pair<int64_t, int64_t>>& info) {
+        return "begin_" + std::to_string(info.param.first) + "_end_" + std::to_string(info.param.second);
+    }
+};
+
+TEST_P(EliminateConcatStridedSlicePartialInput, SliceIsKept) {
+    const auto& [begin, end] = GetParam();
+    const std::vector<int64_t> mask{0};
+    const auto make_slice = [&mask](const Output<Node>& data, int64_t from, int64_t to) {
+        return make_shared<v1::StridedSlice>(data,
+                                             v0::Constant::create(element::i64, Shape{1}, {from}),
+                                             v0::Constant::create(element::i64, Shape{1}, {to}),
+                                             mask,
+                                             mask);
+    };
+    {
+        auto param1 = make_shared<v0::Parameter>(element::f32, Shape{1});
+        auto param2 = make_shared<v0::Parameter>(element::f32, Shape{4});
+        auto param3 = make_shared<v0::Parameter>(element::f32, Shape{1});
+        auto concat = make_shared<v0::Concat>(OutputVector{param1, param2}, 0);
+        auto relu = make_shared<v0::Relu>(make_slice(concat, 0, 1));
+        auto concat1 = make_shared<v0::Concat>(OutputVector{make_slice(concat, begin, end), param3}, 0);
+
+        model = make_shared<ov::Model>(OutputVector{relu, concat1}, ParameterVector{param1, param2, param3});
+        manager.register_pass<ov::pass::EliminateConcatStridedSlice>();
+    }
+    {
+        auto param1 = make_shared<v0::Parameter>(element::f32, Shape{1});
+        auto param2 = make_shared<v0::Parameter>(element::f32, Shape{4});
+        auto param3 = make_shared<v0::Parameter>(element::f32, Shape{1});
+        auto relu = make_shared<v0::Relu>(param1);
+        auto concat = make_shared<v0::Concat>(OutputVector{param2}, 0);
+        auto concat1 = make_shared<v0::Concat>(OutputVector{make_slice(concat, begin - 1, end - 1), param3}, 0);
+
+        model_ref = make_shared<ov::Model>(OutputVector{relu, concat1}, ParameterVector{param1, param2, param3});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         EliminateConcatStridedSlicePartialInput,
+                         testing::Values(std::make_pair(1, 2), std::make_pair(2, 5), std::make_pair(2, 3)),
+                         EliminateConcatStridedSlicePartialInput::getTestCaseName);
 
 TEST_F(TransformationTestsF, EliminateConcatStridedSliceConcatDiffAxis) {
     {
