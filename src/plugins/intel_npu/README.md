@@ -393,4 +393,14 @@ The implementation of state variables in the NPU plugin will be improved for upc
 <br>
 
 ## Dynamic shapes
-Dynamic shapes are not supported by the NPU plugin yet.
+
+Dynamic shape support on NPU is available as a preview (experimental) feature.
+
+- **Supported platforms:** NPU40XX (Lunar Lake generation) and newer.
+- **Driver requirements:** Windows NPU driver 32.0.100.4621 or newer, or Linux NPU driver 1.30 or newer.
+- **Shape constraints:** Only bounded dynamic shapes are supported. Each dynamic dimension must specify an upper bound, for example `ov::Dimension(1, 512)`.
+- **Compiler support:** Dynamic shapes are supported with Compiler-In-Plugin.
+- **Model coverage:** Preview support is currently limited to vision models and has been validated on super-resolution models such as ESPCN.
+- **Limitations:** Unbounded dynamic shapes and broader model coverage are planned for future releases.
+
+For more details, see the [NPU Device documentation](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html#dynamic-shapes).
