@@ -6,8 +6,10 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -462,6 +464,40 @@ TEST_P(ZeroMemPoolTests, PoolIsEmptiedAfterContextIsDestroyed) {
 
     mem0 = {};
     mem1 = {};
+}
+
+TEST_P(ZeroMemPoolTests, AllocatedMemoryIsZeroInitialized) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const auto is_zero = [](const uint8_t value) {
+        return value == 0;
+    };
+
+    for (const bool is_input : {false, true}) {
+        for (const size_t size : {size_t{4096}, size_t{64 * 1024}, size_t{1024 * 1024}}) {
+            // the driver may return the memory which was just released
+            for (int i = 0; i < 8; ++i) {
+                const auto zero_mem = ::intel_npu::zero_mem::allocate_memory(init_struct, size, 4096, is_input);
+                auto* data = static_cast<uint8_t*>(zero_mem->data());
+                ASSERT_TRUE(std::all_of(data, data + zero_mem->size(), is_zero))
+                    << "size=" << size << " is_input=" << is_input << " iteration=" << i;
+                std::fill_n(data, zero_mem->size(), uint8_t{0xA5});
+            }
+        }
+    }
+}
+
+TEST_P(ZeroMemPoolTests, AllocatedMemoryPaddingIsZeroInitialized) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    // the size is rounded up to the alignment, the device can access the whole allocation
+    for (int i = 0; i < 8; ++i) {
+        const auto zero_mem = ::intel_npu::zero_mem::allocate_memory(init_struct, 100, 4096);
+        ASSERT_EQ(zero_mem->size(), 4096);
+        auto* data = static_cast<uint8_t*>(zero_mem->data());
+        ASSERT_EQ(std::count(data, data + 4096, uint8_t{0}), 4096) << "iteration=" << i;
+        std::fill_n(data, 4096, uint8_t{0xA5});
+    }
 }
 
 TEST_P(ZeroMemPoolTests, AllocateMemoryLogsPurposeNameAndType) {

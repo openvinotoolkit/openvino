@@ -35,7 +35,7 @@ private:
     friend class zero_mem::ZeroMemPoolManager;
 
     /**
-     * @brief Allocates a new memory region in the level zero context provided through init_structs.
+     * @brief Allocates a new zero-initialized memory region in the level zero context provided through init_structs.
      * @param init_structs Holder for the level zero structures.
      * @param bytes Size in bytes of the memory that must be allocated.
      * @param alignment Alignment needed for the memory; it must be a multiple of the standard page size
