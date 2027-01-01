@@ -148,3 +148,80 @@ class TestLogAddExp(PytorchLayerTest):
             kwargs_to_prepare_input={"input1": input1, "input2": input2},
             rtol=1e-5
         )
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize(
+        "input1,input2",
+        [
+            (np.inf, 0.0),
+            (0.0, np.inf),
+            (np.inf, np.inf),
+            (-np.inf, -np.inf),
+            (np.inf, -np.inf),
+            (-np.inf, np.inf),
+            (-np.inf, 1.0),
+            (1.0, -np.inf),
+            ([-np.inf, 0.0, np.inf], [-np.inf, -np.inf, 1.0]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "out", (False, True)
+    )
+    def test_logaddexp_inf(self, input1, input2, out, ie_device, precision, ir_version):
+        # Restricted to float32 because OpenVINO CPU clamps float64 ±inf to ±FLT_MAX
+        self._test(
+            *self.create_model(out),
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={
+                "input1": input1,
+                "input2": input2,
+                "dtype1": "float32",
+                "dtype2": "float32",
+                "out": out,
+            },
+            rtol=1e-5
+        )
+
+    @pytest.mark.nightly
+    @pytest.mark.parametrize(
+        "dtype1",
+        [
+            "float32",
+            "float64",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "dtype2",
+        [
+            "float32",
+            "float64",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "input1,input2",
+        [
+            (np.nan, 0.0),
+            (0.0, np.nan),
+            (np.nan, np.nan),
+            (np.nan, np.inf),
+            (np.inf, np.nan),
+            (np.nan, -np.inf),
+            (-np.inf, np.nan),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "out", (False, True)
+    )
+    def test_logaddexp_nan(self, dtype1, dtype2, input1, input2, out, ie_device, precision, ir_version):
+        self._test(
+            *self.create_model(out),
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={"input1": input1, "input2": input2, "dtype1": dtype1, "dtype2": dtype2, "out": out},
+            rtol=1e-5
+        )
