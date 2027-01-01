@@ -349,3 +349,58 @@ class TestAminAmax(PytorchLayerTest):
                    ie_device, precision, ir_version, kwargs_to_prepare_input=
                    {"input_dtype": input_dtype, "out": out, "axes": axis, "keep_dims": keep_dims},
                    fx_kind=f"aten.{op_type}")
+
+
+class TestMinMaxBool(PytorchLayerTest):
+    def _prepare_input(self, num_inputs=1):
+        return tuple(self.random.random_bool(2, 3, 4) for _ in range(num_inputs))
+
+    def create_reduce_model(self, op_type, axis, keep_dims):
+        import torch
+
+        class aten_reduce_bool(torch.nn.Module):
+            def __init__(self, op, axis, keep_dims):
+                super().__init__()
+                self.op = op
+                self.axis = axis
+                self.keep_dims = keep_dims
+
+            def forward(self, x):
+                if self.axis is None:
+                    return self.op(x)
+                return self.op(x, dim=self.axis, keepdim=self.keep_dims)
+
+        return aten_reduce_bool(getattr(torch, op_type), axis, keep_dims), f"aten::{op_type}"
+
+    def create_elementwise_model(self, op_type):
+        import torch
+
+        class aten_elementwise_bool(torch.nn.Module):
+            def __init__(self, op):
+                super().__init__()
+                self.op = op
+
+            def forward(self, x, y):
+                return self.op(x, y)
+
+        return aten_elementwise_bool(getattr(torch, op_type)), f"aten::{op_type}"
+
+    @pytest.mark.parametrize("op_type", ["max", "min", "amax", "amin", "aminmax"])
+    @pytest.mark.parametrize("axis,keep_dims", [(None, False), (0, False), (1, True), (-1, False)])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_reduce_bool(self, op_type, axis, keep_dims, ie_device, precision, ir_version):
+        self._test(*self.create_reduce_model(op_type, axis, keep_dims), ie_device, precision, ir_version,
+                   fx_kind=f"aten.{op_type}", use_convert_model=True)
+
+    @pytest.mark.parametrize("op_type", ["max", "min", "maximum", "minimum"])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_elementwise_bool(self, op_type, ie_device, precision, ir_version):
+        self._test(*self.create_elementwise_model(op_type), ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"num_inputs": 2}, fx_kind=f"aten.{op_type}",
+                   use_convert_model=True)

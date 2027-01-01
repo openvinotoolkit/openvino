@@ -6,8 +6,12 @@
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/logical_and.hpp"
+#include "openvino/op/logical_or.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
+#include "openvino/op/reduce_logical_and.hpp"
+#include "openvino/op/reduce_logical_or.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_min.hpp"
 #include "openvino/op/squeeze.hpp"
@@ -30,6 +34,54 @@ static bool is_empty_axes(const Output<Node>& dims_input) {
     return false;
 }
 
+// OpenVINO min/max operations do not support boolean inputs. For boolean values, max is logical OR and min is logical
+// AND.
+static bool is_boolean(const Output<Node>& x) {
+    return x.get_element_type() == element::boolean;
+}
+
+static Output<Node> reduce_max(const NodeContext& context,
+                               const Output<Node>& x,
+                               const Output<Node>& axes,
+                               bool keep_dims) {
+    if (is_boolean(x)) {
+        return context.mark_node(std::make_shared<v1::ReduceLogicalOr>(x, axes, keep_dims));
+    }
+    return context.mark_node(std::make_shared<v1::ReduceMax>(x, axes, keep_dims));
+}
+
+static Output<Node> reduce_min(const NodeContext& context,
+                               const Output<Node>& x,
+                               const Output<Node>& axes,
+                               bool keep_dims) {
+    if (is_boolean(x)) {
+        return context.mark_node(std::make_shared<v1::ReduceLogicalAnd>(x, axes, keep_dims));
+    }
+    return context.mark_node(std::make_shared<v1::ReduceMin>(x, axes, keep_dims));
+}
+
+static Output<Node> elementwise_max(const NodeContext& context, const Output<Node>& x, const Output<Node>& y) {
+    if (is_boolean(x) && is_boolean(y)) {
+        return context.mark_node(std::make_shared<v1::LogicalOr>(x, y));
+    }
+    return context.mark_node(std::make_shared<v1::Maximum>(x, y));
+}
+
+static Output<Node> elementwise_min(const NodeContext& context, const Output<Node>& x, const Output<Node>& y) {
+    if (is_boolean(x) && is_boolean(y)) {
+        return context.mark_node(std::make_shared<v1::LogicalAnd>(x, y));
+    }
+    return context.mark_node(std::make_shared<v1::Minimum>(x, y));
+}
+
+// TopK does not support boolean inputs
+static Output<Node> to_topk_input(const NodeContext& context, const Output<Node>& x) {
+    if (is_boolean(x)) {
+        return context.mark_node(std::make_shared<v0::Convert>(x, element::i32));
+    }
+    return x;
+}
+
 OutputVector translate_max(const NodeContext& context) {
     // torch.max (same for torch.min) actually has two interfaces smashed together:
     // torch.max(x, dim, keepdim) and torch.max(x, y)
@@ -38,22 +90,26 @@ OutputVector translate_max(const NodeContext& context) {
     // torch.max(input)
     if (context.input_is_none(1) && context.input_is_none(2)) {
         auto axes = get_axes_range(context, 0);
-        return {context.mark_node(std::make_shared<v1::ReduceMax>(x, axes, false))};
+        return {reduce_max(context, x, axes, false)};
     }
     // torch.max(input, other)
     if (context.input_is_none(2)) {
         Output<Node> y;
         std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
-        return {context.mark_node(std::make_shared<v1::Maximum>(x, y))};
+        return {elementwise_max(context, x, y)};
     }
     // torch.max(input, dim, keepdim), returns values and indices
     auto axes_node = context.get_input(1);
     auto axis_const = context.const_input<int64_t>(1);
     auto keepdims = context.const_input<bool>(2);
-    auto values = context.mark_node(std::make_shared<v1::ReduceMax>(x, axes_node, keepdims));
+    auto values = reduce_max(context, x, axes_node, keepdims);
     auto k = context.mark_node(std::make_shared<v0::Constant>(element::i32, Shape{}, 1));
-    auto topk = context.mark_node(
-        std::make_shared<v11::TopK>(x, k, axis_const, TopKMode::MAX, TopKSortType::NONE, element::i64));
+    auto topk = context.mark_node(std::make_shared<v11::TopK>(to_topk_input(context, x),
+                                                              k,
+                                                              axis_const,
+                                                              TopKMode::MAX,
+                                                              TopKSortType::NONE,
+                                                              element::i64));
     auto indices = topk->output(1);
     if (!keepdims) {
         indices = context.mark_node(std::make_shared<v0::Squeeze>(indices, axes_node));
@@ -69,22 +125,26 @@ OutputVector translate_min(const NodeContext& context) {
     // torch.min(input)
     if (context.input_is_none(1) && context.input_is_none(2)) {
         auto axes = get_axes_range(context, 0);
-        return {context.mark_node(std::make_shared<v1::ReduceMin>(x, axes, false))};
+        return {reduce_min(context, x, axes, false)};
     }
     // torch.min(input, other)
     if (context.input_is_none(2)) {
         Output<Node> y;
         std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
-        return {context.mark_node(std::make_shared<v1::Minimum>(x, y))};
+        return {elementwise_min(context, x, y)};
     }
     // torch.min(input, dim, keepdim), returns values and indices
     auto axes_node = context.get_input(1);
     auto axis_const = context.const_input<int64_t>(1);
     auto keepdims = context.const_input<bool>(2);
-    auto values = context.mark_node(std::make_shared<v1::ReduceMin>(x, axes_node, keepdims));
+    auto values = reduce_min(context, x, axes_node, keepdims);
     auto k = context.mark_node(std::make_shared<v0::Constant>(element::i32, Shape{}, 1));
-    auto topk = context.mark_node(
-        std::make_shared<v11::TopK>(x, k, axis_const, TopKMode::MIN, TopKSortType::NONE, element::i64));
+    auto topk = context.mark_node(std::make_shared<v11::TopK>(to_topk_input(context, x),
+                                                              k,
+                                                              axis_const,
+                                                              TopKMode::MIN,
+                                                              TopKSortType::NONE,
+                                                              element::i64));
     auto indices = topk->output(1);
     if (!keepdims) {
         indices = context.mark_node(std::make_shared<v0::Squeeze>(indices, axes_node));
@@ -101,7 +161,7 @@ OutputVector translate_maximum(const NodeContext& context) {
     Output<Node> x;
     Output<Node> y;
     std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
-    auto res = context.mark_node(std::make_shared<v1::Maximum>(x, y));
+    auto res = elementwise_max(context, x, y);
     if (!context.input_is_none(2)) {
         context.mutate_input(2, res);
     }
@@ -117,7 +177,7 @@ OutputVector translate_minimum(const NodeContext& context) {
     Output<Node> x;
     Output<Node> y;
     std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
-    auto res = context.mark_node(std::make_shared<v1::Minimum>(x, y));
+    auto res = elementwise_min(context, x, y);
     if (!context.input_is_none(2)) {
         context.mutate_input(2, res);
     }
@@ -137,7 +197,7 @@ OutputVector translate_amin(const NodeContext& context) {
     if (!context.input_is_none(2)) {
         keep_dims = context.const_input<bool>(2);
     }
-    auto res = context.mark_node(std::make_shared<v1::ReduceMin>(x, dim, keep_dims));
+    auto res = reduce_min(context, x, dim, keep_dims);
     if (!context.input_is_none(3)) {
         context.mutate_input(3, res);
     }
@@ -157,7 +217,7 @@ OutputVector translate_amax(const NodeContext& context) {
     if (!context.input_is_none(2)) {
         keep_dims = context.const_input<bool>(2);
     }
-    auto res = context.mark_node(std::make_shared<v1::ReduceMax>(x, dim, keep_dims));
+    auto res = reduce_max(context, x, dim, keep_dims);
     if (!context.input_is_none(3)) {
         context.mutate_input(3, res);
     }
@@ -178,8 +238,8 @@ OutputVector translate_aminmax(const NodeContext& context) {
     // check if keepdim is provided, if not, set it to false like PyTorch
     bool keep_dims = get_const_input_or_attribute(context, 2, "keepdim", false);
 
-    auto amin = context.mark_node(std::make_shared<v1::ReduceMin>(input, dim, keep_dims));
-    auto amax = context.mark_node(std::make_shared<v1::ReduceMax>(input, dim, keep_dims));
+    auto amin = reduce_min(context, input, dim, keep_dims);
+    auto amax = reduce_max(context, input, dim, keep_dims);
 
     PYTORCH_OP_CONVERSION_CHECK(context.input_is_none(3), "out argument is not supported for aten::aminmax");
 
