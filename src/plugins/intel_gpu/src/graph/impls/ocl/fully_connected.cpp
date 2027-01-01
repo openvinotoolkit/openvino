@@ -206,6 +206,8 @@ public:
             params.decompression_scale = convert_decompression_tensor(updated_impl_param.input_layouts[2], primitive->transpose_b_scale);
             if (with_zp) {
                 params.has_decompression_zp = true;
+                params.decompression_zero_point_is_integral = primitive->decompression_zero_point_is_integral;
+                params.max_u4_weight_delta = primitive->max_u4_weight_delta;
                 params.decompression_zero_point = convert_decompression_tensor(updated_impl_param.input_layouts[3], primitive->transpose_b_zp);
                 if (fc_has_scalar_zero_point(*primitive, updated_impl_param.input_layouts[3])) {
                     params.scalar_zp = true;

@@ -6,6 +6,7 @@
 
 #include "intel_gpu/op/fc_weights_layout.hpp"
 #include "primitive.hpp"
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -184,6 +185,9 @@ struct fully_connected : public primitive_base<fully_connected> {
     bool compressed_weights = false;
     input_info decompression_scale;
     input_info decompression_zero_point;
+    bool decompression_zero_point_is_integral = false;
+    // Infinity means the zero point values are unknown at compile time.
+    float max_u4_weight_delta = std::numeric_limits<float>::infinity();
     bool dynamic_quantized_activation = false;
     bool dynamic_quantized_activation_zp = false;
     bool dynamic_quantized_precomputed_reduction = false;
@@ -231,6 +235,8 @@ struct fully_connected : public primitive_base<fully_connected> {
         seed = hash_combine(seed, compressed_weights);
         seed = hash_combine(seed, !decompression_scale.is_valid());
         seed = hash_combine(seed, !decompression_zero_point.is_valid());
+        seed = hash_combine(seed, decompression_zero_point_is_integral);
+        seed = hash_combine(seed, max_u4_weight_delta);
         seed = hash_combine(seed, activation_scale.is_valid());
         seed = hash_combine(seed, activation_zero_point.is_valid());
         seed = hash_combine(seed, activation_precomputed_reduction.is_valid());
@@ -249,22 +255,19 @@ struct fully_connected : public primitive_base<fully_connected> {
 
         auto rhs_casted = downcast<const fully_connected>(rhs);
 
-        return input_size == rhs_casted.input_size &&
-               weights_rank == rhs_casted.weights_rank &&
-               weights_transposed == rhs_casted.weights_transposed &&
-               transpose_b_scale == rhs_casted.transpose_b_scale &&
-               transpose_b_zp == rhs_casted.transpose_b_zp &&
-               weights_layout == rhs_casted.weights_layout &&
-               bias.is_valid() == rhs_casted.bias.is_valid() &&
-               compressed_weights == rhs_casted.compressed_weights &&
-               decompression_scale.is_valid() == rhs_casted.decompression_scale.is_valid() &&
+        return input_size == rhs_casted.input_size && weights_rank == rhs_casted.weights_rank && weights_transposed == rhs_casted.weights_transposed &&
+               transpose_b_scale == rhs_casted.transpose_b_scale && transpose_b_zp == rhs_casted.transpose_b_zp &&
+               weights_layout == rhs_casted.weights_layout && bias.is_valid() == rhs_casted.bias.is_valid() &&
+               compressed_weights == rhs_casted.compressed_weights && decompression_scale.is_valid() == rhs_casted.decompression_scale.is_valid() &&
                decompression_zero_point.is_valid() == rhs_casted.decompression_zero_point.is_valid() &&
+               decompression_zero_point_is_integral == rhs_casted.decompression_zero_point_is_integral &&
+               max_u4_weight_delta == rhs_casted.max_u4_weight_delta &&
                activation_scale.is_valid() == rhs_casted.activation_scale.is_valid() &&
                activation_zero_point.is_valid() == rhs_casted.activation_zero_point.is_valid() &&
                activation_precomputed_reduction.is_valid() == rhs_casted.activation_precomputed_reduction.is_valid() &&
                decompression_zero_point_scalar.value_or(0.0F) == rhs_casted.decompression_zero_point_scalar.value_or(0.0F) &&
-               decompression_zero_point_after_scale == rhs_casted.decompression_zero_point_after_scale &&
-               hadamard_block == rhs_casted.hadamard_block && hadamard_signs == rhs_casted.hadamard_signs;
+               decompression_zero_point_after_scale == rhs_casted.decompression_zero_point_after_scale && hadamard_block == rhs_casted.hadamard_block &&
+               hadamard_signs == rhs_casted.hadamard_signs;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -274,6 +277,8 @@ struct fully_connected : public primitive_base<fully_connected> {
         ob << compressed_weights;
         ob << decompression_scale;
         ob << decompression_zero_point;
+        ob << decompression_zero_point_is_integral;
+        ob << max_u4_weight_delta;
         ob << activation_scale;
         ob << activation_zero_point;
         ob << activation_precomputed_reduction;
@@ -306,6 +311,8 @@ struct fully_connected : public primitive_base<fully_connected> {
         ib >> compressed_weights;
         ib >> decompression_scale;
         ib >> decompression_zero_point;
+        ib >> decompression_zero_point_is_integral;
+        ib >> max_u4_weight_delta;
         ib >> activation_scale;
         ib >> activation_zero_point;
         ib >> activation_precomputed_reduction;
