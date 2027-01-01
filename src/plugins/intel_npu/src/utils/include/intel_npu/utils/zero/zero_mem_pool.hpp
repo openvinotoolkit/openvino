@@ -52,7 +52,7 @@ struct ZeroMemPool {
 namespace zero_mem {
 
 /**
- * @brief Returns a new memory region allocated in the level zero context and adds it to the pool.
+ * @brief Returns a new zero-initialized memory region allocated in the level zero context and adds it to the pool.
  * @param init_structs Holder for the level zero structures.
  * @param bytes Size in bytes of the memory that must be allocated.
  * @param alignment Alignment needed for the memory; it must be a multiple of the standard page size.
