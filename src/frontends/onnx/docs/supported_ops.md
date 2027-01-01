@@ -112,7 +112,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |                        |MaxRoiPool                                              |1                       |22, 1                           |                                |
 |                        |MaxUnpool                                               |9                       |22, 11, 9                       |                                |
 |                        |Mean                                                    |1                       |13, 8, 6, 1                     |                                |
-|                        |MeanVarianceNormalization                               |9, 1                    |13, 9                           |                                |
+|                        |MeanVarianceNormalization                               |9, 1                    |29, 13, 9                       |                                |
 |                        |MelWeightMatrix                                         |                        |17                              |                                |
 |                        |Min                                                     |8, 1                    |13, 12, 8, 6, 1                 |                                |
 |                        |Mish                                                    |18                      |22, 18                          |                                |

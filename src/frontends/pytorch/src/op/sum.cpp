@@ -2,12 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::pytorch::op {
+
+namespace {
+// PyTorch reduces over all dimensions if dim is None or an empty list,
+// while ReduceSum with empty axes returns its input unchanged.
+Output<Node> get_sum_axes(const NodeContext& context, size_t dim_idx) {
+    if (!context.input_is_none(dim_idx)) {
+        const auto dims = get_input_concat_if_list(context, dim_idx);
+        if (!ov::util::is_empty_constant_tensor(dims)) {
+            return dims;
+        }
+    }
+    return get_axes_range(context, 0);
+}
+}  // namespace
 
 OutputVector translate_sum(const NodeContext& context) {
     // aten::sum.dim_IntList(Tensor self, int[1]? dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor
@@ -24,7 +39,6 @@ OutputVector translate_sum(const NodeContext& context) {
     size_t dtype_idx;
     size_t keep_dims_idx;
     size_t out_idx;
-    ov::Output<ov::Node> axes;
     if (num_inputs < 4) {
         // move parameters that not in signature out of number of inputs range
         keep_dims_idx = 4;
@@ -45,11 +59,7 @@ OutputVector translate_sum(const NodeContext& context) {
          data_dtype.as<element::Type>().is_integral())) {
         data = context.mark_node(std::make_shared<ov::op::v0::Convert>(data, element::i64));
     }
-    if (context.input_is_none(axis_idx)) {
-        axes = get_axes_range(context, 0);
-    } else {
-        axes = get_input_concat_if_list(context, axis_idx);
-    }
+    const auto axes = get_sum_axes(context, axis_idx);
     if (!context.input_is_none(keep_dims_idx)) {
         keep_dims = context.const_input<bool>(keep_dims_idx);
     }
@@ -81,17 +91,7 @@ OutputVector translate_sum_fx(const NodeContext& context) {
         // PyTorch sum converts any integer type or bool to i64 for preventing overflow
         data = context.mark_node(std::make_shared<ov::op::v0::Convert>(data, element::i64));
     }
-    Output<Node> axes;
-    if (context.input_is_none(1)) {
-        axes = get_axes_range(context, 0);
-    } else {
-        axes = get_input_concat_if_list(context, 1);
-        // empty constant means default axes
-        if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(axes.get_node_shared_ptr())) {
-            if (constant->get_byte_size() == 0)
-                axes = get_axes_range(context, 0);
-        }
-    }
+    const auto axes = get_sum_axes(context, 1);
     if (!context.input_is_none(2)) {
         keep_dims = context.const_input<bool>(2);
     }

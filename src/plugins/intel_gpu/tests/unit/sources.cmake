@@ -104,6 +104,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_shape_of_subgraphs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_state_init_subgraphs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/memory_dependency_construction_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/memory_pool_stale_user_records_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/oooq_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/post_optimize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_buffer_fusing_test.cpp
@@ -179,6 +180,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_avg_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_max_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/add_reorders_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/alloc_failure_state_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/arg_max_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/barriers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/batch_to_space_gpu_test.cpp
@@ -229,6 +231,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/group_normalization_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/histc_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/internal_buffer_zero_size_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lora_gpu_test.cpp
@@ -265,6 +268,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/permute_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/pooling_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/port_fixes_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/prior_box_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/propagate_constants_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/proposal_cpu_test.cpp
@@ -281,6 +285,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorder_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorg_yolo_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/resample_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_ctor_alloc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_sequence_gpu_test.cpp
@@ -391,6 +396,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/optimize_subsequent_reshapes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/preserve_single_selective_ssm_output_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/gated_residual_fusion_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/qkv_split_matmul_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/reduce_fc_dimensions_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/remove_fq_before_dw_conv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/scale_down_gated_mlp_input_test.cpp
@@ -541,6 +547,8 @@ set(GPU_UNIT_TESTS_TRANSFORMATIONS_SRCS
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/convert_gated_residual_scale_layout.cpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/gated_residual_fusion.cpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/gated_residual_fusion.hpp
+    ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/qkv_split_matmul.cpp
+    ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/qkv_split_matmul.hpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/reduce_fc_dimensions.cpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/reduce_fc_dimensions.hpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/remove_fq_before_dw_conv.cpp

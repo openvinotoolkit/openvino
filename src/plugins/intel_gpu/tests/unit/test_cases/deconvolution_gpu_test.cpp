@@ -45,18 +45,6 @@ struct deconvolution_traits<ov::float16> {
     using accumulator_type = float;
 };
 
-template<typename T>
-T kahan_summation(std::vector<T> &input) {
-    T sum = 0;
-    T c = 0;
-    for (T x : input) {
-        T y = x - c;
-        T t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    return sum;
-}
 
 template <typename InputT, typename WeightsT, typename OutputT, typename AccumulatorT = typename deconvolution_traits<InputT>::accumulator_type>
 VVVF<OutputT> reference_deconvolution(
@@ -89,37 +77,81 @@ VVVF<OutputT> reference_deconvolution(
     int64_t out_z = 2 * offset_z + (in_z - 1) * stride_z + filter_z;
     VVVF<OutputT> output(static_cast<size_t>(out_z), VVF<OutputT>(static_cast<size_t>(out_y), VF<OutputT>(static_cast<size_t>(out_x))));
 
-    for (int oz = 0; oz < out_z; ++oz) {
-        for (int oy = 0; oy < out_y; ++oy) {
-            for (int ox = 0; ox < out_x; ++ox) {
-                VF<AccumulatorT> values;
-                for (int fz = 0; fz < filter_z; ++fz) {
-                    int iz = oz - filter_z + 1 - offset_z + fz;
-                    if (iz < 0 || iz >= in_z * stride_z || iz % stride_z != 0)
-                        continue;
-                    iz = iz / stride_z;
+    // For every output coordinate on one axis, precompute the valid filter taps:
+    // the input index and the flipped weight index. This hoists the offset math,
+    // the bounds checks and the stride modulo/division out of the hot loops.
+    // Taps stay in ascending filter order, so the summation order is unchanged.
+    struct tap {
+        size_t in;
+        size_t wei;
+    };
+    auto build_taps = [](int64_t out_size, int64_t filter, int64_t off, int64_t stride_v, int64_t in_size) {
+        std::vector<std::vector<tap>> taps(static_cast<size_t>(out_size));
+        const int64_t in_limit = in_size * stride_v;
+        for (int64_t o = 0; o < out_size; ++o) {
+            const int64_t base = o - filter + 1 - off;
+            auto& t = taps[static_cast<size_t>(o)];
+            t.reserve(static_cast<size_t>(filter));
+            for (int64_t f = 0; f < filter; ++f) {
+                const int64_t i = base + f;
+                if (i < 0 || i >= in_limit || i % stride_v != 0)
+                    continue;
+                t.push_back({static_cast<size_t>(i / stride_v), static_cast<size_t>(filter - f - 1)});
+            }
+        }
+        return taps;
+    };
+    const auto taps_z = build_taps(out_z, filter_z, offset_z, stride_z, in_z);
+    const auto taps_y = build_taps(out_y, filter_y, offset_y, stride_y, in_y);
+    const auto taps_x = build_taps(out_x, filter_x, offset_x, stride_x, in_x);
 
-                    for (int fy = 0; fy < filter_y; ++fy) {
-                        int iy = oy - filter_y + 1 - offset_y + fy;
-                        if (iy < 0 || iy >= in_y * stride_y || iy % stride_y != 0)
-                            continue;
-                        iy = iy / stride_y;
+    const OutputT bias_out = static_cast<OutputT>(bias);
 
-                        for (int fx = 0; fx < filter_x; ++fx) {
-                            int ix = ox - filter_x + 1 - offset_x + fx;
-                            if (ix < 0 || ix >= in_x * stride_x || ix % stride_x != 0)
-                                continue;
-                            ix = ix / stride_x;
+    // Convert to the accumulator type once and flatten channel-last ([position][channel]),
+    // so the hot loop does no per-product conversion, no nested-vector indexing,
+    // and reads both arrays contiguously over the channel dimension.
+    const size_t uin_z = static_cast<size_t>(in_z), uin_y = static_cast<size_t>(in_y), uin_x = static_cast<size_t>(in_x);
+    const size_t uf_z = static_cast<size_t>(filter_z), uf_y = static_cast<size_t>(filter_y), uf_x = static_cast<size_t>(filter_x);
+    const size_t in_ch_size = uin_z * uin_y * uin_x;
+    const size_t wei_ch_size = uf_z * uf_y * uf_x;
+    std::vector<AccumulatorT> in_flat(ifm * in_ch_size);
+    std::vector<AccumulatorT> wei_flat(ifm * wei_ch_size);
+    for (size_t c = 0; c < ifm; ++c) {
+        size_t pos = 0;
+        for (size_t z = 0; z < uin_z; ++z)
+            for (size_t y = 0; y < uin_y; ++y)
+                for (size_t x = 0; x < uin_x; ++x, ++pos)
+                    in_flat[pos * ifm + c] = static_cast<AccumulatorT>(input[input_f_start + c][z][y][x]);
+        pos = 0;
+        for (size_t z = 0; z < uf_z; ++z)
+            for (size_t y = 0; y < uf_y; ++y)
+                for (size_t x = 0; x < uf_x; ++x, ++pos)
+                    wei_flat[pos * ifm + c] = static_cast<AccumulatorT>(weights[c][z][y][x]);
+    }
 
+    for (size_t oz = 0; oz < static_cast<size_t>(out_z); ++oz) {
+        for (size_t oy = 0; oy < static_cast<size_t>(out_y); ++oy) {
+            for (size_t ox = 0; ox < static_cast<size_t>(out_x); ++ox) {
+                // Inlined Kahan summation (Kahan summation).
+                AccumulatorT sum = 0;
+                AccumulatorT comp = 0;
+                for (const auto& tz : taps_z[oz]) {
+                    for (const auto& ty : taps_y[oy]) {
+                        for (const auto& tx : taps_x[ox]) {
+                            const size_t in_pos = (tz.in * uin_y + ty.in) * uin_x + tx.in;
+                            const size_t wei_pos = (tz.wei * uf_y + ty.wei) * uf_x + tx.wei;
+                            const AccumulatorT* in_p = in_flat.data() + in_pos * ifm;
+                            const AccumulatorT* wei_p = wei_flat.data() + wei_pos * ifm;
                             for (size_t ifi = 0; ifi < ifm; ++ifi) {
-                                auto in_val = input[input_f_start + ifi][iz][iy][ix];
-                                auto wei_val = weights[ifi][filter_z - fz - 1][filter_y - fy - 1][filter_x - fx - 1];
-                                values.push_back(static_cast<AccumulatorT>(in_val) * static_cast<AccumulatorT>(wei_val));
+                                const AccumulatorT y = in_p[ifi] * wei_p[ifi] - comp;
+                                const AccumulatorT t = sum + y;
+                                comp = (t - sum) - y;
+                                sum = t;
                             }
                         }
                     }
                 }
-                output[oz][oy][ox] = static_cast<OutputT>(kahan_summation<AccumulatorT>(values)) + static_cast<OutputT>(bias);
+                output[oz][oy][ox] = static_cast<OutputT>(sum) + bias_out;
             }
         }
     }

@@ -471,3 +471,71 @@ INSTANTIATE_TEST_SUITE_P(smoke, custom_layout_test,
             }
         },
     }));
+
+// Covers only the paths changed in layout::get_tensor(): upper-bound reads for dynamic dims, rejection of
+// unbounded dims (including ones dropped because the default format has fewer dims than the shape), padding
+// and dropping by out_rank. Plain static shapes are already covered by data_layout_test/weights_layout_test.
+// Note: the reference uses format::get_default_format too, so the choice of default format is not verified here.
+// Rules: dynamic dims use the upper bound, missing dims are padded with 1, extra trailing dims
+// are dropped, and any dim without an upper bound (including dropped ones) is rejected.
+namespace {
+struct get_tensor_case {
+    std::vector<ov::Dimension> dims;
+    format fmt;
+    bool should_throw;
+};
+
+tensor get_tensor_reference(const std::vector<ov::Dimension>& dims, const format& fmt) {
+    const bool is_weights = format::is_weights_format(fmt);
+    const bool is_grouped = format::is_grouped(fmt);
+    const auto rank = std::max(fmt.order().size(), dims.size());
+    const auto default_fmt = format::get_default_format(rank, is_weights, is_grouped);
+    const size_t out_rank = default_fmt.dimension();
+    std::vector<tensor::value_type> vals(out_rank, 1);
+    for (size_t i = 0; i < out_rank && i < dims.size(); ++i) {
+        vals[i] = static_cast<tensor::value_type>(dims[i].get_max_length());
+    }
+    return tensor(default_fmt, vals);
+}
+}  // namespace
+
+TEST(layout_test, get_tensor_matches_reference) {
+    const ov::Dimension unbounded = ov::Dimension::dynamic();
+    const std::vector<get_tensor_case> cases = {
+        // zero-sized dimension is a valid static size and must be passed through as 0
+        {{2, 0, 4, 5}, format::bfyx, false},
+        // bounded dynamic dims must use the upper bound, alone and mixed with static ones
+        {{ov::Dimension(1, 8), 3, ov::Dimension(2, 16), 5}, format::bfyx, false},
+        {{ov::Dimension(0, 4), ov::Dimension(1, 1), 4, 5, 6}, format::bfzyx, false},
+        // unbounded dims inside the consumed range (get_max_length() < 0) must be rejected
+        {{unbounded, 3, 4, 5}, format::bfyx, true},
+        {{2, 3, 4, unbounded}, format::bfyx, true},
+        {{2, unbounded}, format::bfyx, true},
+        // rank above 8 falls back to a 4-dim default format: trailing dims are dropped
+        {{1, 2, 3, 4, 5, 6, 7, 8, 9}, format::bfyx, false},
+        {{1, 2, 3, 4, 5, 6, 7, 8, ov::Dimension(1, 9)}, format::bfyx, false},
+        // ... but an unbounded dropped dim must still be rejected
+        {{1, 2, 3, 4, 5, 6, 7, 8, unbounded}, format::bfyx, true},
+        {{1, 2, 3, 4, 5, 6, 7, unbounded, 9}, format::bfyx, true},
+        // grouped weights of rank 7 have no matching default format and fall back to a 4-dim one
+        {{1, 2, 3, 4, 5, 6, 7}, format::goiyx, false},
+        {{1, 2, 3, 4, 5, 6, unbounded}, format::goiyx, true},
+        // weights: rank 6 non-grouped weights fall back to a smaller default format
+        {{1, 2, 3, 4, 5, 6}, format::oiyx, false},
+        {{1, 2, 3, 4, 5, ov::Dimension(1, 6)}, format::oiyx, false},
+        {{1, 2, 3, 4, 5, unbounded}, format::oiyx, true},
+    };
+
+    for (size_t idx = 0; idx < cases.size(); ++idx) {
+        const auto& c = cases[idx];
+        SCOPED_TRACE("case #" + std::to_string(idx));
+        const layout l(ov::PartialShape(c.dims), data_types::f32, c.fmt);
+        if (c.should_throw) {
+            EXPECT_THROW(l.get_tensor(), ov::Exception);
+        } else {
+            tensor actual;
+            ASSERT_NO_THROW(actual = l.get_tensor());
+            EXPECT_EQ(get_tensor_reference(c.dims, c.fmt), actual);
+        }
+    }
+}
