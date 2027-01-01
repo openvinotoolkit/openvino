@@ -902,6 +902,14 @@ void Eltwise::selectOptimalPrimitiveDescriptor() {
     selectPreferPrimitiveDescriptor(getImplPriority(), true);
 }
 
+void Eltwise::cleanup() {
+    // A constant node has already been executed, so don't keep its input and output alive
+    if (isConstant()) {
+        m_memory.clear();
+    }
+    Node::cleanup();
+}
+
 bool Eltwise::canBeInPlace() const {
     // Preserve cached constant results across inference calls.
     if (getParentEdgeAt(0)->getParent()->isConstant()) {

@@ -52,7 +52,9 @@
 #    include <arm_compute/runtime/IScheduler.h>
 #    include <arm_compute/runtime/Scheduler.h>
 
+#    include "cpu_types.h"
 #    include "nodes/executors/acl/acl_ie_scheduler.hpp"
+#    include "nodes/fullyconnected.h"
 #endif
 
 using namespace ov::threading;
@@ -154,6 +156,15 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     } else {
         CompiledModel::get_graph();
     }
+#if defined(OV_CPU_WITH_ACL)
+    for (const Graph& graph : m_graphs) {
+        for (const auto& node : graph.GetNodes()) {
+            if (node->getType() == Type::FullyConnected) {
+                std::static_pointer_cast<node::FullyConnected>(node)->releaseDecompressedWeights();
+            }
+        }
+    }
+#endif
     if (m_cfg.numSubStreams > 0) {
         m_has_sub_compiled_models = true;
         auto sub_cfg = m_cfg;

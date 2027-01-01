@@ -66,6 +66,15 @@ public:
 
     void initSupportedPrimitiveDescriptors() override;
     void createPrimitive() override;
+#if defined(OV_CPU_WITH_ACL)
+    /**
+     * Frees the decompressed weights if the executor has packed its own copy of them.
+     * Must be called when the graphs of all the streams are ready: until then the other streams share these weights,
+     * and the packed copies are cached by their address.
+     * f32 weights are kept: the KleidiAI fallback looks them up by address, which must not be reused.
+     */
+    void releaseDecompressedWeights();
+#endif
 
     ov::element::Type getRuntimePrecision() const override;
 

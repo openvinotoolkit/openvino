@@ -72,6 +72,10 @@ public:
         return m_executors[m_implId]->implType();
     }
 
+    [[nodiscard]] bool ownsWeights() const override {
+        return m_executors[m_implId]->ownsWeights();
+    }
+
     void moveMemToNumaNode(int numaID) override {
         m_executors[m_implId]->moveMemToNumaNode(numaID);
     }

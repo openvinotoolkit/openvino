@@ -22,6 +22,10 @@ public:
 
     ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) override;
 
+    [[nodiscard]] bool ownsWeights() const override {
+        return aclfcAttrs.isWeightsRepacked || aclfcAttrs.isConvertedWeights;
+    }
+
 private:
     arm_compute::FullyConnectedLayerInfo fullyConnectedLayerInfo;
     arm_compute::WeightFormat expectedWeightFormat = arm_compute::WeightFormat::UNSPECIFIED;

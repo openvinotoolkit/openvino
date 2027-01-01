@@ -69,6 +69,10 @@ public:
     void allocate(MemoryBlockPtr memBlock);
     void externalAllocate(const WeightsSharing::Ptr& weightsCache);
     void reuse(MemoryPtr ptr);
+    // Swaps the memory of an already validated edge
+    void replaceMemory(MemoryPtr ptr) {
+        memoryPtr = std::move(ptr);
+    }
     void validate();
 
     [[nodiscard]] std::shared_ptr<Node> getParent() const;
