@@ -265,9 +265,10 @@ SDPAReshapeFusion::SDPAReshapeFusion() {
     this->register_matcher(m, callback);
 }
 
-static std::shared_ptr<ov::Node> get_scale(std::shared_ptr<ov::Node> scale_pattern,
-                                           element::Type default_scale_type,
-                                           Matcher& matcher) {
+// Returns the matched output, including its output index, or a null Output if the fusion must be skipped.
+static ov::Output<ov::Node> get_scale(std::shared_ptr<ov::Node> scale_pattern,
+                                      element::Type default_scale_type,
+                                      Matcher& matcher) {
     auto& pm = matcher.get_pattern_value_map();
     if (pm.count(scale_pattern)) {
         auto scale_node = pm.at(scale_pattern);
@@ -276,29 +277,30 @@ static std::shared_ptr<ov::Node> get_scale(std::shared_ptr<ov::Node> scale_patte
         const auto& pshape = scale_node.get_partial_shape();
         auto rank = pshape.rank();
         if (rank.is_dynamic()) {
-            return nullptr;
+            return {};
         }
 
         if (pshape.is_static() && ov::shape_size(pshape.get_shape()) != 1) {
-            return nullptr;
+            return {};
         } else {
             if (rank.get_length() > 1) {
                 scale_node = op_util::make_try_fold<v1::Reshape>(scale_node,
                                                                  v0::Constant::create(ov::element::i64, {1}, {1}),
                                                                  false);
             }
-            return scale_node.get_node_shared_ptr();
+            return scale_node;
         }
     } else {
-        return v0::Constant::create(default_scale_type, ov::Shape{}, {1.0});
+        return v0::Constant::create(default_scale_type, ov::Shape{}, {1.0})->output(0);
     }
 }
 
-static std::shared_ptr<ov::Node> get_mask(std::shared_ptr<ov::Node> mask_pattern,
-                                          std::shared_ptr<ov::Node> opt_mask_add,
-                                          element::Type default_mask_type,
-                                          bool mask_present,
-                                          Matcher& matcher) {
+// Returns the matched output, including its output index, or a null Output if the fusion must be skipped.
+static ov::Output<ov::Node> get_mask(std::shared_ptr<ov::Node> mask_pattern,
+                                     std::shared_ptr<ov::Node> opt_mask_add,
+                                     element::Type default_mask_type,
+                                     bool mask_present,
+                                     Matcher& matcher) {
     auto& pm = matcher.get_pattern_value_map();
     if (mask_present && pm.count(opt_mask_add)) {
         const auto& qk_out = pm.at(opt_mask_add);
@@ -309,14 +311,14 @@ static std::shared_ptr<ov::Node> get_mask(std::shared_ptr<ov::Node> mask_pattern
         auto mask_input_ps = mask_node.get_partial_shape();
 
         if (!qk_out_ps.rank().is_static() || !mask_input_ps.rank().is_static())
-            return nullptr;
+            return {};
         if (qk_out_ps.size() > 4)
-            return nullptr;
+            return {};
         // mask should be broadcastable to qk shape
         // Create temporary copy for broadcast_merge_into as it modifies the first argument
         auto qk_out_ps_temp = qk_out_ps;
         if (!ov::PartialShape::broadcast_merge_into(qk_out_ps_temp, mask_input_ps, ov::op::AutoBroadcastType::NUMPY))
-            return nullptr;
+            return {};
 
         if (mask_input_ps.size() < 2) {
             // OpenVINO SDPA specification requires the attention mask to have rank >= 2.
@@ -346,9 +348,9 @@ static std::shared_ptr<ov::Node> get_mask(std::shared_ptr<ov::Node> mask_pattern
                 mask_node = mask_squeeze;
             }
         }
-        return mask_node.get_node_shared_ptr();
+        return mask_node;
     } else {
-        return v0::Constant::create(default_mask_type, ov::Shape{}, {0});
+        return v0::Constant::create(default_mask_type, ov::Shape{}, {0})->output(0);
     }
 }
 
@@ -505,12 +507,12 @@ SDPAFusionMatcher::SDPAFusionMatcher() {
             return false;
 
         auto T = q_node.get_element_type();
-        std::shared_ptr<ov::Node> scale_node;
-        if (!(scale_node = get_scale(attn_scale, T, m)))
+        const ov::Output<ov::Node> scale_node = get_scale(attn_scale, T, m);
+        if (!scale_node.get_node())
             return false;
 
-        std::shared_ptr<ov::Node> mask_input;
-        if (!(mask_input = get_mask(mask, qk_opt_scaled_opt_mask_added, T, mask_present, m)))
+        const ov::Output<ov::Node> mask_input = get_mask(mask, qk_opt_scaled_opt_mask_added, T, mask_present, m);
+        if (!mask_input.get_node())
             return false;
 
         ov::OutputVector qkv = get_qkv({q_node, k_node, v_node}, mask_input, T, matmul_transposes_k, m);
@@ -597,12 +599,12 @@ SDPAFusionMatcherSinks::SDPAFusionMatcherSinks() {
             return false;
 
         auto T = q_node.get_element_type();
-        std::shared_ptr<ov::Node> scale_node;
-        if (!(scale_node = get_scale(attn_scale, T, m)))
+        const ov::Output<ov::Node> scale_node = get_scale(attn_scale, T, m);
+        if (!scale_node.get_node())
             return false;
 
-        std::shared_ptr<ov::Node> mask_input;
-        if (!(mask_input = get_mask(mask, opt_mask_add, T, mask_present, m)))
+        const ov::Output<ov::Node> mask_input = get_mask(mask, opt_mask_add, T, mask_present, m);
+        if (!mask_input.get_node())
             return false;
 
         ov::OutputVector qkv = get_qkv({q_node, k_node, v_node}, mask_input, T, matmul_transposes_k, m);
