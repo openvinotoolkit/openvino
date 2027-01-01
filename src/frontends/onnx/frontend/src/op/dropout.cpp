@@ -7,8 +7,10 @@
 #include "exceptions.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/identity.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "utils/common.hpp"
 using namespace ov::op;
 
 namespace ov::frontend::onnx::ai_onnx {
@@ -16,16 +18,26 @@ namespace {
 ov::OutputVector build_dropout(const ov::frontend::onnx::Node& node, bool training_mode) {
     CHECK_VALID_NODE(node, !training_mode, "Training mode is not supported for Dropout op");
 
-    const auto input_data = node.get_ov_inputs().at(0);
+    ov::Output<ov::Node> input_data = node.get_ov_inputs().at(0);
     const bool return_mask = node.get_outputs_size() > 1;
+
+    // Returning the input itself would rename it to Dropout's output, so a graph input
+    // fed straight into Dropout would lose its name. Identity keeps both names.
+    ov::Output<ov::Node> output;
+    if (ov::is_type<v0::Constant>(input_data.get_node())) {
+        common::mark_as_optimized_out(input_data);
+        output = input_data;
+    } else {
+        output = std::make_shared<v16::Identity>(input_data);
+    }
 
     if (return_mask) {
         const auto mask =
             std::make_shared<v3::Broadcast>(v0::Constant::create(ov::element::boolean, ov::Shape{}, {true}),
                                             std::make_shared<v3::ShapeOf>(input_data));
-        return {input_data, mask};
+        return {output, mask};
     } else {
-        return {input_data};
+        return {output};
     }
 }
 }  // namespace

@@ -3,6 +3,7 @@
 //
 
 #include "openvino/frontend/pytorch/node_context.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/loop.hpp"
@@ -10,6 +11,7 @@
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_logical_or.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/openvino.hpp"
 #include "utils.hpp"
@@ -41,7 +43,10 @@ OutputVector translate_gcd(const NodeContext& context) {
     auto new_x = context.mark_node(std::make_shared<v1::Select>(condition, y_input, x_input));
     auto new_y = context.mark_node(std::make_shared<v1::Select>(condition, mod, zero));
 
-    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(condition, zero));
+    auto flat_shape = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {-1}));
+    auto reshaped_condition = context.mark_node(std::make_shared<v1::Reshape>(condition, flat_shape, false));
+    auto axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(reshaped_condition, axis));
 
     auto body =
         std::make_shared<Model>(OutputVector{new_x, new_y, reduced_condition}, ParameterVector{x_input, y_input});
@@ -52,11 +57,11 @@ OutputVector translate_gcd(const NodeContext& context) {
     loop->set_merged_input(x_input, x, new_x);
     loop->set_merged_input(y_input, y, new_y);
 
-    auto gcd_output = loop->get_iter_value(new_x, -1);
-    auto gcd_node = gcd_output.get_node_shared_ptr();
+    context.mark_node(loop);
 
-    auto marked_gcd_node = context.mark_node(gcd_node);
-    return {marked_gcd_node};
+    auto gcd_output = loop->get_iter_value(new_x, -1);
+    auto abs_gcd = context.mark_node(std::make_shared<v0::Abs>(gcd_output));
+    return {abs_gcd};
 }
 
 }  // namespace ov::frontend::pytorch::op

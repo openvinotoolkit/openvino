@@ -860,6 +860,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         OPENVINO_ASSERT(m_prefill_chunk_size != 1 || other_dynamic_outputs.empty(),
                         "NPUW_LLM_PREFILL_CHUNK_SIZE=1 is not supported together with non-logits outputs. "
                         "Please use a larger chunk size.");
+        if (m_enable_prefix_caching && !other_dynamic_outputs.empty()) {
+            // A restored prefix is not recomputed, so its rows of these outputs would be stale.
+            LOG_WARN("NPUW_LLM_ENABLE_PREFIX_CACHING is ignored: the model has per-token outputs besides logits, "
+                     "which cannot be restored from the cache.");
+            m_enable_prefix_caching = false;
+        }
     }
 
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
@@ -964,6 +970,19 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             prefill_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID) {
             LOG_WARN("A DYNAMIC attention hint of one stage keeps the dense QSA SDPA of the prefill model "
                      "non-isolated, so its HFA/PYRAMID attention may not match it.");
+        }
+    }
+
+    // Whole prefill never restores a prefix, so only chunked prefill can hit the stale state.
+    if (m_enable_prefix_caching && m_use_chunk_prefill) {
+        for (const auto& input : kvcache_model->inputs()) {
+            for (const auto& name : input.get_names()) {
+                if (ov::npuw::util::starts_with_past_lincache(name)) {
+                    OPENVINO_THROW_NOT_IMPLEMENTED(
+                        "NPUW_LLM_ENABLE_PREFIX_CACHING does not support models with recurrent (conv/ssm) state "
+                        "yet: a restored prefix would leave that state zeroed.");
+                }
+            }
         }
     }
 
@@ -1497,10 +1516,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             OPENVINO_THROW_NOT_IMPLEMENTED("4D float attention_mask mode does not support "
                                            "NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE yet.");
         }
-        OPENVINO_ASSERT(!m_enable_prefix_caching,
-                        "NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE and NPUW_LLM_ENABLE_PREFIX_CACHING "
-                        "cannot be enabled simultaneously — this combination is not yet supported. "
-                        "Please disable one of the two options.");
         if (m_use_chunk_prefill && !m_is_embedding && (prefill_attn_hfa || prefill_attn_pyramid)) {
             const uint32_t block_size = static_cast<uint32_t>(m_prefill_chunk_size);
 
@@ -1534,6 +1549,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                "Ensure the model uses HFA or Pyramid attention pattern.");
             }
             m_is_block_kv_cache = true;
+            if (m_enable_prefix_caching && m_prefix_caching_block_size != m_prefill_chunk_size) {
+                // One cached block must map to exactly one KV pool block.
+                LOG_INFO("Prefix caching block size is adjusted to " << m_prefill_chunk_size
+                                                                     << " to match the KV cache block size");
+                m_prefix_caching_block_size = m_prefill_chunk_size;
+            }
         } else {
             LOG_WARN("NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE=YES was requested but could not be applied. "
                      "Block-based KV cache requires: chunk prefill enabled, "
@@ -1732,6 +1753,18 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
         it != m_non_llm_props.end() && it->second.as<CacheMode>() == CacheMode::OPTIMIZE_SPEED) {
         LOG_INFO("Serialization will be done via flow with weights.");
         is_weightless = false;
+    }
+
+    // The shared weights bank is written below by this wrapper, not by the stages. Let the stages report first: weights
+    // that were banked for an NPU without a device cannot be imported once a stage has failed over to another device.
+    if (!is_weightless) {
+        for (const auto& compiled_variant : m_generate_compiled_variants) {
+            compiled_variant->warn_offline_weights_unimportable();
+        }
+        m_prefill_compiled->warn_offline_weights_unimportable();
+        if (m_lm_head_compiled) {
+            m_lm_head_compiled->warn_offline_weights_unimportable();
+        }
     }
 
     auto write_model_meta = [&](std::ostream& model_stream) {

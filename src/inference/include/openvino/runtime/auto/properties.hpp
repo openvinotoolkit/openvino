@@ -31,26 +31,13 @@ static constexpr Property<bool> enable_startup_fallback{"ENABLE_STARTUP_FALLBACK
 static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK"};
 
 /**
- * @brief auto device setting that compiles the model for the remaining candidate devices in the background,
- * after the actual device is ready, to populate their cache blobs for faster device switching.
- * Disables ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback.
- * Requires ov::cache_dir or ov::cache_path: compiling the model throws when no candidate device has one.
- * Every candidate must have a cache location and must support model caching. A device listed in
- * ov::device::priorities or in the device string which does not makes compiling the model throw; an
- * AUTO-discovered one is dropped from the candidates, and the option has no effect when none is left.
- * Ignored in cumulative throughput mode, with a single candidate, or when ov::cache_blob_id is set.
- * In dynamic device selection, only the active device keeps its compiled model; an inactive device is reloaded from
- * the cache (or recompiled if no blob exists) when selected again.
- *
- * For example, to warm up the cache for GPU and NPU, so that the one not selected by AUTO is compiled in the
- * background:
- * @code
- * core.compile_model(model,
- *                    "AUTO",
- *                    ov::device::priorities("GPU,NPU"),
- *                    ov::cache_dir("model_cache"),
- *                    ov::intel_auto::compile_for_all(true));
- * @endcode
+ * @brief auto device setting that compiles the model for the other candidate devices, including CPU, in the
+ * background to populate their cache blobs. It does not switch the current compiled model to another device.
+ * Requires ov::cache_dir or ov::cache_path and model caching support: compiling the model throws if a listed device
+ * has neither, while an AUTO-discovered one is dropped from the candidates.
+ * When active, startup and runtime fallbacks are disabled.
+ * Ignored in cumulative throughput mode, when ov::cache_blob_id is set, or when there is no other candidate.
+ * See the AUTO device selection article for details.
  */
 static constexpr Property<bool> compile_for_all{"COMPILE_FOR_ALL"};
 

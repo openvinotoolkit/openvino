@@ -166,17 +166,38 @@ struct quant_pages {
 
     std::vector<float> read_row(size_t p, size_t h, size_t tok) const {
         std::vector<float> out(D);
+        const uint8_t* row = &bytes[base(p, h) + tok * lay.row_bytes];
+        const bool is8 = q.bits == 8;
+        auto get_code = [&](size_t c) -> uint8_t {
+            if (is8) {
+                return row[c];
+            }
+            const uint8_t b = row[c / 2];
+            return (c % 2 == 0) ? (b & 0xF) : (b >> 4);
+        };
         if (q.mode == Mode::BY_TOKEN) {
             float s = 0, z = 0;
             get_params_token(p, h, tok, s, z);
-            for (size_t c = 0; c < D; c++) {
-                out[c] = dequant_one(code(p, h, tok, c), z, s);
+            const size_t num_codes = is8 ? 256 : 16;
+            if (D > num_codes) {
+                // f16r(code - zp) depends only on the code: compute it once per code (same calls, same values).
+                float shifted[256];
+                for (size_t k = 0; k < num_codes; k++) {
+                    shifted[k] = f16r(static_cast<float>(static_cast<uint8_t>(k)) - z);
+                }
+                for (size_t c = 0; c < D; c++) {
+                    out[c] = f16r(shifted[get_code(c)] * s);
+                }
+            } else {
+                for (size_t c = 0; c < D; c++) {
+                    out[c] = dequant_one(get_code(c), z, s);
+                }
             }
         } else {
             std::vector<float> s, z;
             get_params_channel(p, h, tok, s, z);
             for (size_t c = 0; c < D; c++) {
-                out[c] = dequant_one(code(p, h, tok, c), z[c], s[c]);
+                out[c] = dequant_one(get_code(c), z[c], s[c]);
             }
         }
         return out;
@@ -589,11 +610,15 @@ std::vector<float> reference_attention(const case_data& c, KRow&& k_row, VRow&& 
     std::vector<float> out(c.tokens * d.Hq * d.Dv, 0.0f);
     const size_t group = d.Hq / d.Hkv;
     const double scale = 1.0 / std::sqrt(static_cast<double>(d.Dh));
+    std::vector<size_t> tokens;
+    std::vector<double> logits;
+    std::vector<double> acc(d.Dv);
+    std::vector<float> kcache, vcache;
     size_t t = 0;
     for (size_t s = 0; s < c.seqs.size(); s++) {
         for (size_t i = 0; i < c.seqs[s].q_len; i++, t++) {
             const size_t abs_pos = c.seqs[s].past + i;
-            std::vector<size_t> tokens;
+            tokens.clear();
             for (int32_t j = 0; j < c.count[t]; j++) {
                 const size_t b = static_cast<size_t>(c.sel[t * d.topk + j]);
                 for (size_t k = 0; k < d.r; k++) {
@@ -603,14 +628,33 @@ std::vector<float> reference_attention(const case_data& c, KRow&& k_row, VRow&& 
             for (size_t p = ((abs_pos + 1) / d.r) * d.r; p <= abs_pos; p++) {
                 tokens.push_back(p);
             }
+            const size_t n_tokens = tokens.size();
+            if (n_tokens == 0) {
+                continue;  // nothing to attend to: output stays zero
+            }
+            logits.resize(n_tokens);
+            // K/V rows depend only on (seq, pos, kv head), not on the query head. Fetch (dequantize) them
+            // once per kv head and reuse them for all `group` query heads that share it.
+            size_t cached_kv = static_cast<size_t>(-1);
+            kcache.resize(n_tokens * d.Dh);
+            vcache.resize(n_tokens * d.Dv);
             for (size_t h = 0; h < d.Hq; h++) {
                 const size_t kv = h / group;
-                std::vector<double> logits(tokens.size());
-                for (size_t n = 0; n < tokens.size(); n++) {
-                    const auto krow = k_row(s, tokens[n], kv);
+                if (kv != cached_kv) {
+                    for (size_t n = 0; n < n_tokens; n++) {
+                        const auto krow = k_row(s, tokens[n], kv);
+                        std::copy(krow.begin(), krow.begin() + d.Dh, kcache.begin() + n * d.Dh);
+                        const auto vrow = v_row(s, tokens[n], kv);
+                        std::copy(vrow.begin(), vrow.begin() + d.Dv, vcache.begin() + n * d.Dv);
+                    }
+                    cached_kv = kv;
+                }
+                const float* q = &c.query[(t * d.Hq + h) * d.Dh];
+                for (size_t n = 0; n < n_tokens; n++) {
+                    const float* krow = &kcache[n * d.Dh];
                     double dot = 0.0;
                     for (size_t j = 0; j < d.Dh; j++) {
-                        dot += static_cast<double>(c.query[(t * d.Hq + h) * d.Dh + j]) * krow[j];
+                        dot += static_cast<double>(q[j]) * krow[j];
                     }
                     logits[n] = dot * scale;
                 }
@@ -620,15 +664,17 @@ std::vector<float> reference_attention(const case_data& c, KRow&& k_row, VRow&& 
                     x = std::exp(x - m);
                     sum += x;
                 }
-                std::vector<double> acc(d.Dv, 0.0);
-                for (size_t n = 0; n < tokens.size(); n++) {
-                    const auto vrow = v_row(s, tokens[n], kv);
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (size_t n = 0; n < n_tokens; n++) {
+                    const float* vrow = &vcache[n * d.Dv];
+                    const double w = logits[n];
                     for (size_t j = 0; j < d.Dv; j++) {
-                        acc[j] += logits[n] * vrow[j];
+                        acc[j] += w * vrow[j];
                     }
                 }
+                float* o = &out[(t * d.Hq + h) * d.Dv];
                 for (size_t j = 0; j < d.Dv; j++) {
-                    out[(t * d.Hq + h) * d.Dv + j] = static_cast<float>(acc[j] / sum);
+                    o[j] = static_cast<float>(acc[j] / sum);
                 }
             }
         }
@@ -1356,6 +1402,9 @@ void run_dense_case(const dense_case& tc, const char* name) {
     // Reference over the dequantized (and, for the accuracy line, the original) K/V.
     const size_t group = d.Hq / d.Hkv;
     std::vector<float> ref(B * d.Hq * L * d.Dv), ref_f16(B * d.Hq * L * d.Dv);
+    std::vector<size_t> tokens;
+    std::vector<double> logits;
+    std::vector<double> acc(d.Dv);
     for (int which = 0; which < 2; which++) {
         auto& dst = which == 0 ? ref : ref_f16;
         const auto& K = which == 0 ? kq.deq : key;
@@ -1363,7 +1412,7 @@ void run_dense_case(const dense_case& tc, const char* name) {
         for (size_t b = 0; b < B; b++) {
             for (size_t l = 0; l < L; l++) {
                 const size_t abs_pos = tc.key_len[b] - L + l;
-                std::vector<size_t> tokens;
+                tokens.clear();
                 for (int32_t j = 0; j < count[b * L + l]; j++) {
                     for (size_t k = 0; k < d.r; k++) {
                         tokens.push_back(static_cast<size_t>(sel[(b * L + l) * d.topk + j]) * d.r + k);
@@ -1372,14 +1421,21 @@ void run_dense_case(const dense_case& tc, const char* name) {
                 for (size_t p = ((abs_pos + 1) / d.r) * d.r; p <= abs_pos; p++) {
                     tokens.push_back(p);
                 }
+                const size_t n_tokens = tokens.size();
+                if (n_tokens == 0) {
+                    continue;  // nothing to attend to: output stays zero
+                }
+                logits.resize(n_tokens);
                 for (size_t h = 0; h < d.Hq; h++) {
                     const size_t kv = h / group;
-                    std::vector<double> logits(tokens.size());
-                    for (size_t n = 0; n < tokens.size(); n++) {
-                        const size_t row = (b * d.Hkv + kv) * S + (S - tc.key_len[b]) + tokens[n];
+                    const size_t base_row = (b * d.Hkv + kv) * S + (S - tc.key_len[b]);
+                    const size_t o_idx = ((b * d.Hq + h) * L + l) * d.Dv;
+                    const auto* q = &query[((b * d.Hq + h) * L + l) * d.Dh];
+                    for (size_t n = 0; n < n_tokens; n++) {
+                        const auto* k = &K[(base_row + tokens[n]) * d.Dh];
                         double dot = 0.0;
                         for (size_t j = 0; j < d.Dh; j++) {
-                            dot += static_cast<double>(query[((b * d.Hq + h) * L + l) * d.Dh + j]) * K[row * d.Dh + j];
+                            dot += static_cast<double>(q[j]) * k[j];
                         }
                         logits[n] = dot * scale;
                     }
@@ -1389,13 +1445,16 @@ void run_dense_case(const dense_case& tc, const char* name) {
                         x = std::exp(x - m);
                         sum += x;
                     }
-                    for (size_t j = 0; j < d.Dv; j++) {
-                        double acc = 0.0;
-                        for (size_t n = 0; n < tokens.size(); n++) {
-                            const size_t row = (b * d.Hkv + kv) * S + (S - tc.key_len[b]) + tokens[n];
-                            acc += logits[n] * V[row * d.Dv + j];
+                    std::fill(acc.begin(), acc.end(), 0.0);
+                    for (size_t n = 0; n < n_tokens; n++) {
+                        const auto* v = &V[(base_row + tokens[n]) * d.Dv];
+                        const double w = logits[n];
+                        for (size_t j = 0; j < d.Dv; j++) {
+                            acc[j] += w * v[j];
                         }
-                        dst[((b * d.Hq + h) * L + l) * d.Dv + j] = static_cast<float>(acc / sum);
+                    }
+                    for (size_t j = 0; j < d.Dv; j++) {
+                        dst[o_idx + j] = static_cast<float>(acc[j] / sum);
                     }
                 }
             }

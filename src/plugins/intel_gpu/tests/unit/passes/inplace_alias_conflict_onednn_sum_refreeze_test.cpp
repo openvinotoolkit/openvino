@@ -44,6 +44,10 @@
 #include "program_wrapper.h"
 #include "registry/implementation_manager.hpp"
 #include "test_utils.h"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#    include "fully_connected_inst.h"
+#    include "graph/impls/onednn/primitive_onednn_base.h"
+#endif
 
 using namespace cldnn;
 using namespace ::tests;
@@ -449,6 +453,8 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_to_binary_add_rewrite
         }
         kinds_before = attr_kinds(W);
         impl_before = W.get_selected_impl();
+        // f16 graph: the accuracy policy leaves the deterministic request off, so set it here to check that the downgrade carries it over
+        W.get_onednn_primitive_attributes()->set_deterministic(true);
         // the post-freeze divergence: X becomes user-visible
         p.get_node("X").set_output(true);
         ASSERT_TRUE(fusing::get_add_fusing_type(W, *op) != add_fusing_type::sum) << "vacuity: the live predicate must now reject the sum";
@@ -493,6 +499,18 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_to_binary_add_rewrite
     EXPECT_TRUE(W.get_selected_impl()->is_onednn());
     EXPECT_EQ(count_inplace_entries(W), 0u);
     expect_inplace_consistent(*prog, net.get(), "W", dep, /*expect_inplace=*/false);
+    // the new attrs keep the deterministic request, and so do the impls created from them (node and network)
+    EXPECT_TRUE(W.get_onednn_primitive_attributes()->get_deterministic()) << "deterministic lost by the downgrade";
+    const auto params = W.get_kernel_impl_params();
+    ASSERT_NE(params->attrs_onednn, nullptr);
+    EXPECT_TRUE(params->attrs_onednn->get_deterministic());
+    const primitive_impl* impls[] = {W.get_selected_impl(), net->get_primitive("W")->get_impl()};
+    for (const auto* impl : impls) {
+        const auto* onednn_impl = dynamic_cast<const cldnn::onednn::typed_primitive_onednn_impl<cldnn::fully_connected>*>(impl);
+        ASSERT_NE(onednn_impl, nullptr);
+        ASSERT_NE(onednn_impl->_attrs, nullptr);
+        EXPECT_TRUE(onednn_impl->_attrs->get_deterministic());
+    }
 }
 
 // =============================================================================================================================
