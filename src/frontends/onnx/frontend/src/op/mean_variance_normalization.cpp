@@ -26,6 +26,8 @@ namespace opset_9 {
 ov::OutputVector mean_variance_normalization(const ov::frontend::onnx::Node& node) {
     auto data = node.get_ov_inputs().at(0);
     auto axes = node.get_attribute_value<std::vector<std::int64_t>>("axes", {0, 2, 3});
+    // "epsilon" was added in MeanVarianceNormalization-29; earlier opsets always use 1e-9.
+    const auto epsilon = node.get_attribute_value<float>("epsilon", 1e-9f);
     auto data_rank = data.get_partial_shape().rank();
     if (data_rank.is_static()) {
         for (auto&& axis : axes) {
@@ -33,7 +35,7 @@ ov::OutputVector mean_variance_normalization(const ov::frontend::onnx::Node& nod
         }
     }
     auto const_axes = v0::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
-    return {std::make_shared<v6::MVN>(data, const_axes, true, 1e-09f, ov::op::MVNEpsMode::OUTSIDE_SQRT)};
+    return {std::make_shared<v6::MVN>(data, const_axes, true, epsilon, ov::op::MVNEpsMode::OUTSIDE_SQRT)};
 }
 
 ONNX_OP("MeanVarianceNormalization", OPSET_SINCE(9), ai_onnx::opset_9::mean_variance_normalization);

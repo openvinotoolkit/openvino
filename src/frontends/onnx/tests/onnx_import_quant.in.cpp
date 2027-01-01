@@ -1475,6 +1475,45 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quantize_linear_blocksize) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quantize_linear_blocksize_dynamic_batch) {
+    auto model = convert_model("quantization/quantize_linear_blocksize_dynamic_batch.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 4, 1},
+                               {-2.549168109893799f,
+                                -4.794857501983643f,
+                                8.413617134094238f,
+                                6.108623504638672f,
+                                1.5f,
+                                -3.25f,
+                                100.0f,
+                                -7.0f});
+    test_case.add_input<float>(Shape{2, 2, 1}, {0.2800687253475189f, 9.343092918395996f, 0.5f, 0.25f});
+    test_case.add_input<uint8_t>(Shape{2, 2, 1}, {128, 189, 10, 250});
+
+    test_case.add_expected_output<uint8_t>(Shape{2, 4, 1}, {119, 111, 190, 190, 13, 4, 255, 222});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quantize_linear_blocksize_dynamic_batch_no_zero_point) {
+    auto model = convert_model("quantization/quantize_linear_blocksize_dynamic_batch_no_zero_point.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 4, 1},
+                               {-2.549168109893799f,
+                                -4.794857501983643f,
+                                8.413617134094238f,
+                                6.108623504638672f,
+                                1.5f,
+                                -3.25f,
+                                100.0f,
+                                -7.0f});
+    test_case.add_input<float>(Shape{2, 2, 1}, {0.2800687253475189f, 9.343092918395996f, 0.5f, 0.25f});
+
+    test_case.add_expected_output<uint8_t>(Shape{2, 4, 1}, {0, 0, 1, 1, 3, 0, 255, 0});
+    test_case.run();
+}
+
 /// 8-bit floating point QuantizeLinear - DequantizeLinear test - f8e4m3 - positive values
 ///
 /// Expected outputs were verified against ONNX Runtime 1.19

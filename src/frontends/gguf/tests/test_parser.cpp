@@ -445,6 +445,74 @@ TEST_F(GGUFParser, RejectsMXFP4WithZeroColumns) {
     }
 }
 
+TEST_F(GGUFParser, GeneralAlignmentAcceptsScalarU32) {
+    GgufWriter writer;
+    writer.kv_u32("general.alignment", 32);
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    const auto loaded = get_gguf_data(m_path);
+    const auto& alignment = std::get<ov::Tensor>(std::get<0>(loaded).at("general.alignment"));
+    EXPECT_EQ(alignment.get_element_type(), ov::element::u32);
+    EXPECT_TRUE(alignment.get_shape().empty());
+    EXPECT_EQ(alignment.data<const uint32_t>()[0], 32u);
+}
+
+TEST_F(GGUFParser, GeneralAlignmentRejectsBoolean) {
+    GgufWriter writer;
+    writer.kv_bool("general.alignment", true);
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
+}
+
+TEST_F(GGUFParser, GeneralAlignmentRejectsString) {
+    GgufWriter writer;
+    writer.kv_str("general.alignment", "32");
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
+}
+
+TEST_F(GGUFParser, GeneralAlignmentRejectsWrongIntegerType) {
+    GgufWriter writer;
+    writer.kv_u16("general.alignment", 32);
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
+}
+
+TEST_F(GGUFParser, GeneralAlignmentRejectsNonScalar) {
+    GgufWriter writer;
+    writer.kv_u32_array("general.alignment", {32});
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
+}
+
+TEST_F(GGUFParser, GeneralAlignmentRejectsEmptyArray) {
+    GgufWriter writer;
+    writer.kv_u32_array("general.alignment", {});
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
+}
+
 class GGUFShards : public ::testing::Test {
 protected:
     void SetUp() override {
