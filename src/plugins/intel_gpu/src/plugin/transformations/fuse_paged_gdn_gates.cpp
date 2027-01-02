@@ -50,7 +50,8 @@ FusePagedGatedDeltaNetGates::FusePagedGatedDeltaNetGates() {
         const auto& pm = m.get_pattern_value_map();
         const auto gdn_node = ov::as_type_ptr<ov::op::internal::PagedGatedDeltaNet>(m.get_match_root());
         OPENVINO_ASSERT(gdn_node, "FusePagedGatedDeltaNetGates: the match root is not a PagedGatedDeltaNet");
-        if (transformation_callback(gdn_node)) {
+        // Per-key gates already contain the activation. The fused kernels apply it only to per-head gates.
+        if (gdn_node->get_input_partial_shape(4).rank() != 2 || transformation_callback(gdn_node)) {
             return false;
         }
         // The kernels index gate_bias / gate_scale by value head, and a, b are [.., heads] in the heads axis. So the constants

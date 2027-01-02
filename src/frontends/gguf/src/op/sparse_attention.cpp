@@ -21,17 +21,20 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/ngram_hash_function.hpp"
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/qsa_indexer.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/sparse_attention_indexer.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
@@ -76,10 +79,18 @@ OutputVector translate_rope_cache(const NodeContext& context) {
     return rename_outputs_with_suffix({table(sin_cos.second), table(sin_cos.first)}, context.get_name());
 }
 
-// Number of keys visible to the last query of every sequence of an additive attention mask
+// Native builders can supply zero-based positions for a single sequence. Otherwise,
+// count the keys visible to the last query of every sequence of an additive attention mask
 // [batch, 1, queries, keys]: the valid key count of a causal, right-aligned (left-padded) batch.
 OutputVector translate_attention_key_length(const NodeContext& context) {
     num_inputs_check(context, 1, 1);
+    if (context.get_attribute<bool>("from_positions", false)) {
+        // Single-sequence cache length after this call, including earlier tokens.
+        auto positions = flat_vector(context.get_input(0), element::i32);
+        auto last = std::make_shared<v1::ReduceMax>(positions, i64s({0}), true);
+        auto length = std::make_shared<v1::Add>(last, v0::Constant::create(element::i32, {1}, {1}));
+        return rename_outputs_with_suffix({length}, context.get_name());
+    }
     auto mask = context.get_input(0);
     auto last_row = std::make_shared<v8::Slice>(mask,
                                                 i64s({-1}),
@@ -100,6 +111,25 @@ OutputVector translate_attention_key_length(const NodeContext& context) {
 // block keys [batch, blocks, Di], incomplete raw keys [batch, block - 1, Di], incomplete RoPE row
 // [batch, 2 * n_dims]. Outputs: block indices, block count and the updated states.
 OutputVector translate_qsa_indexer(const NodeContext& context) {
+    // Builder case 106: gated pooling, a weighted indexer and two retained cache states.
+    if (context.get_op_case() == 106) {
+        num_inputs_check(context, 7, 7);
+        const auto block = context.get_attribute<int64_t>("key_block_size");
+        const auto budget = context.get_attribute<int64_t>("token_budget");
+        const auto lengths = context.get_input(2);
+        const auto prepare = std::make_shared<internal::DSAPrepare>(OutputVector{context.get_input(1),
+                                                                                 context.get_input(3),
+                                                                                 lengths,
+                                                                                 context.get_input(4),
+                                                                                 context.get_input(5)},
+                                                                    block);
+        const auto indexer = std::make_shared<v17::SparseAttentionIndexer>(
+            OutputVector{context.get_input(0), prepare->output(0), lengths, context.get_input(6)},
+            block,
+            budget,
+            1);
+        return {indexer->output(0), indexer->output(1), prepare->output(0), prepare->output(1)};
+    }
     num_inputs_check(context, 10, 10);
     using Indexer = ov::op::internal::QSAIndexer;
     const auto heads = context.get_attribute<int64_t>("heads");
