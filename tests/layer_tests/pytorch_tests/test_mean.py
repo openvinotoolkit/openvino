@@ -85,7 +85,11 @@ class TestMean(PytorchLayerTest):
                               (1, None, None, False),
                               (1, None, None, True),
                               ((2, 3), False, None, False),
-                              ((3, 2), True, None, False)
+                              ((3, 2), True, None, False),
+                              ((), None, None, False),
+                              ((), False, None, False),
+                              ((), True, None, False),
+                              ((), True, "float64", False)
                               ])
     @pytest.mark.nightly
     @pytest.mark.precommit

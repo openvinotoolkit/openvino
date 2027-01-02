@@ -544,9 +544,10 @@ GgufFile read_gguf_file(const std::filesystem::path& file) {
 
     uint64_t alignment = GGUF_DEFAULT_ALIGNMENT;
     if (auto it = metadata.find("general.alignment"); it != metadata.end()) {
-        if (auto* t = std::get_if<ov::Tensor>(&it->second)) {
-            alignment = *(t->data<ov::element_type_traits<ov::element::u32>::value_type>());
-        }
+        const auto* t = std::get_if<ov::Tensor>(&it->second);
+        OPENVINO_ASSERT(t && t->get_element_type() == ov::element::u32 && t->get_shape().empty(),
+                        "[load_gguf] 'general.alignment' must be a scalar u32 value");
+        alignment = t->data<const uint32_t>()[0];
     }
     // The GGUF spec requires alignment to be a non-zero power of two; it is also used below as a
     // modulo divisor, so an unvalidated 0 (a perfectly well-formed u32 scalar KV) would be an
