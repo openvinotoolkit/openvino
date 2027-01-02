@@ -3853,6 +3853,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_per_token,
                          ::testing::Values(sdpa_test_params{128, 8, 2, 128, 128, 1, 4, true}, sdpa_test_params{128, 8, 2, 1, 300, 1, 4, true}),
                          sdpa_gpu_compressed_kv_int4_per_token_test::PrintToStringParamName);
 
+// Head 72, not a multiple of 16: the opt stages cannot unpack a per-token int4 cache there, so SDPARef takes it on every
+// device (SDPAOpt::per_token_int4_kv_unaligned_head()), the symmetric i4 cache too.
+INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_per_token_head72,
+                         sdpa_gpu_compressed_kv_int4_per_token_test,
+                         ::testing::Values(sdpa_test_params{72, 8, 2, 128, 128, 1, 4, true},
+                                           sdpa_test_params{72, 8, 2, 1, 300, 1, 4, true},
+                                           sdpa_test_params{72, 8, 2, 1, 300, 1, 4, false}),
+                         sdpa_gpu_compressed_kv_int4_per_token_test::PrintToStringParamName);
+
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_bf16_int8_zp,
                          sdpa_gpu_compressed_kv_bf16_int8_zp_test,
                          ::testing::Values(sdpa_test_params{128, 40, 10, 256, 256, 1, 8, true},

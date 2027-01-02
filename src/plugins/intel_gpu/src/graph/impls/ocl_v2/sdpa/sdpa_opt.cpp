@@ -161,7 +161,7 @@ public:
         const bool ocl_lane = cldnn::paged_attention::sdpa_ocl_selected(params.get_device_info());
         // Lazy, so only the branches below that need it evaluate the gate. sdpa_ocl reads a single-element runtime mask
         // too, and the lane already means XMX. A per-token int4 cache stays on the opt kernels (execute(): sdpa_ocl unpacks
-        // only the per-channel one), so sdpa_ocl stages must not take the place of the opt stage an unaligned head needs.
+        // only the per-channel one), so sdpa_ocl stages must not take the place of the opt stages it runs on.
         const bool per_token_int4_kv = SDPABase::is_int4_kv_cache(params) && !SDPABase::has_per_channel_compressed_kv(params);
         auto dpas_supported = [&]() {
             return !per_token_int4_kv && SDPAOpt::sdpa_ocl_serves_op(params, true);
@@ -391,6 +391,17 @@ bool SDPAOpt::has_bf16_compressed_kv_zero_point(const kernel_impl_params& params
 
     const auto data_inputs_num = get_data_inputs_num(*desc);
     return params.get_input_layout(data_inputs_num + 2).data_type == ov::element::bf16;
+}
+
+bool SDPAOpt::per_token_int4_kv_unaligned_head(const kernel_impl_params& params) {
+    if (!SDPABase::is_int4_kv_cache(params) || SDPABase::has_per_channel_compressed_kv(params)) {
+        return false;
+    }
+    // The K and V layouts hold two channels per byte.
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    const auto& k_head = params.get_input_layout(1).get_partial_shape()[desc->input_k_transpose_order.back()];
+    const auto& v_head = params.get_input_layout(2).get_partial_shape()[desc->input_v_transpose_order.back()];
+    return k_head.is_static() && v_head.is_static() && ((k_head.get_length() * 2) % 16 != 0 || (v_head.get_length() * 2) % 16 != 0);
 }
 
 bool SDPAOpt::dpas_lane_op_supported(const RuntimeParams& params, bool allow_scalar_mask) {

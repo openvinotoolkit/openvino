@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -49,6 +49,9 @@ struct SDPAOpt : public ImplementationManager {
     // Asymmetric planar compressed KV whose zero-point buffer is bf16: the layout dpas_sdpa_op_supported() refuses,
     // so it has to run on the regular sdpa_opt stages instead.
     [[nodiscard]] static bool has_bf16_compressed_kv_zero_point(const kernel_impl_params& params);
+    // A per-token 4-bit cache at a head that is not a multiple of 16: the opt stages cannot unpack it there and sdpa_ocl does
+    // not read it, so SDPARef takes it.
+    [[nodiscard]] static bool per_token_int4_kv_unaligned_head(const kernel_impl_params& params);
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         const auto desc = node.as<scaled_dot_product_attention>().get_primitive();
         const auto& supported_precisions = ov::intel_gpu::op::SDPA::get_supported_precisions();
@@ -80,6 +83,9 @@ struct SDPAOpt : public ImplementationManager {
         auto k_head_size = k_layout.get_partial_shape()[desc->input_k_transpose_order.back()];
         auto v_head_size = v_layout.get_partial_shape()[desc->input_v_transpose_order.back()];
         if (k_head_size.is_dynamic() || v_head_size.is_dynamic()) {
+            return false;
+        }
+        if (per_token_int4_kv_unaligned_head(*p)) {
             return false;
         }
 
