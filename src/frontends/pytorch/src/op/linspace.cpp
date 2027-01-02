@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -47,6 +47,9 @@ OutputVector translate_linspace(const NodeContext& context) {
         // Case where dtype is inherited from out tensor.
         out_tensor = context.get_input(3);
         apply_dtype = false;
+    } else if (context.has_attribute("dtype")) {
+        // Case where torch.export passes the keyword-only dtype as an attribute.
+        dtype = context.get_attribute<element::Type>("dtype");
     }
 
     auto const_0 = v0::Constant::create(element::f32, Shape{}, {0});
