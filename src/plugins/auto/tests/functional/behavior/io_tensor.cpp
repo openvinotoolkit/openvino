@@ -187,6 +187,18 @@ TEST_P(InferRequest_IOTensor_Test, pass_through_output_on_reused_worker) {
 
     EXPECT_EQ(bound.get_output_tensor().data(), memory.data());
     EXPECT_EQ(memory, values);
+
+    // another input tensor at the same address is set on the workers too
+    std::vector<float> buffer{1.0f, 2.0f, 3.0f};
+    bound.set_output_tensor(ov::Tensor(ov::element::f32, {2}));
+    bound.set_input_tensor(ov::Tensor(ov::element::f32, {2}, buffer.data()));
+    for (uint32_t i = 0; i < compiled_model.get_property(ov::optimal_number_of_infer_requests); ++i) {
+        OV_ASSERT_NO_THROW(bound.infer());
+    }
+    bound.set_input_tensor(ov::Tensor(ov::element::f32, {3}, buffer.data()));
+    OV_ASSERT_NO_THROW(bound.infer());
+
+    EXPECT_EQ(bound.get_output_tensor().get_shape(), ov::Shape{3});
 }
 
 namespace {

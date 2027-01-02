@@ -105,10 +105,10 @@ void ov::auto_plugin::InferRequest::set_tensors_to_another_request(const SoAsync
     for (const auto &it : get_inputs()) {
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
-        auto type = tensor->get_element_type();
         bool is_remote  = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
             std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type))
+        // another tensor can have the same address but other shape or strides
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr)
             req->set_tensor(it, tensor);
     }
     const auto& outputs = get_outputs();
@@ -119,11 +119,11 @@ void ov::auto_plugin::InferRequest::set_tensors_to_another_request(const SoAsync
         auto type = tensor->get_element_type();
         bool is_remote  = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
             std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr) {
             // temp workaround for NMS-like operations been converted to static shape with upper bound in gpu plugin
             // an output connected to an input has the input shape
             if (it.get_partial_shape().is_dynamic() && req->get_tensor(it)->get_size() != 0 &&
-                !get_passthrough_input(i))
+                !get_passthrough_input(i) && (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)))
                 tensor->set_shape(req->get_tensor(it)->get_shape());
             req->set_tensor(it, tensor);
         }

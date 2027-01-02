@@ -131,4 +131,28 @@ TEST(smoke_AutoBatchPassThroughTest, OutputsOfFullBatch) {
     }
 }
 
+TEST(smoke_AutoBatchPassThroughTest, OutputSetWithOtherStridesAtSameAddress) {
+    const ov::Shape shape{1, 2, 2};
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{param}, ov::ParameterVector{param});
+    // one request, so the batch is not collected and the request without batching is used
+    const ov::AnyMap config{{ov::device::priorities.name(), std::string(ov::test::utils::DEVICE_TEMPLATE) + "(4)"},
+                            {ov::auto_batch_timeout(0)}};
+    auto request = ov::test::utils::PluginCache::get()
+                       .core()
+                       ->compile_model(model, ov::test::utils::DEVICE_BATCH, config)
+                       .create_infer_request();
+    std::vector<float> values{1, 2, 3, 4};
+    std::vector<float> memory(8, -100.f);
+    request.set_input_tensor(ov::Tensor(ov::element::f32, shape, values.data()));
+    request.set_output_tensor(
+        ov::Tensor(ov::element::f32, shape, memory.data(), {6 * sizeof(float), 3 * sizeof(float), sizeof(float)}));
+    request.infer();
+
+    request.set_output_tensor(ov::Tensor(ov::element::f32, shape, memory.data()));
+    request.infer();
+
+    EXPECT_EQ(std::vector<float>(memory.begin(), memory.begin() + values.size()), values);
+}
+
 }  // namespace

@@ -94,10 +94,10 @@ void SyncInferRequest::set_tensors_to_another_request(ov::SoPtr<ov::IAsyncInferR
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
         OPENVINO_ASSERT(tensor != nullptr, "The tensor is empty!");
-        auto type = tensor->get_element_type();
         bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
                          std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
+        // another tensor can have the same address but other shape or strides
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr) {
             req->set_tensor(it, tensor);
         }
     }
@@ -105,10 +105,9 @@ void SyncInferRequest::set_tensors_to_another_request(ov::SoPtr<ov::IAsyncInferR
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
         OPENVINO_ASSERT(tensor != nullptr, "The tensor is empty!");
-        auto type = tensor->get_element_type();
         bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
                          std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr) {
             req->set_tensor(it, tensor);
         }
     }
