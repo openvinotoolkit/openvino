@@ -46,7 +46,7 @@ $$
 \end{align}
 $$
 
-using these paramerter, FQ becomes
+using these parameters, FQ becomes
 
 $$
 \begin{align}
@@ -77,7 +77,7 @@ $$
 \end{align}
 $$
 
-here the center value Z0 is substracted before clamp to make a signed quantized value $q_I$ and it was added back later after clamp for mathematical equivalence.
+here the center value Z0 is subtracted before clamp to make a signed quantized value $q_I$ and it was added back later after clamp for mathematical equivalence.
 
 notice:
  - equation (a) is traditional quantization x into q only if Zi is integer:
@@ -85,14 +85,14 @@ notice:
 
 thus inputLow/inputHigh/outputLow/outputHigh is gently tuned from statistical result to satisfy these requirements.
 
-# Symetric quantization
-In symetric quantize: choose `il` to be `-ih` results in non-integer zero points (since levels is even number)
+# Symmetric quantization
+In symmetric quantize: choose `il` to be `-ih` results in non-integer zero points (since levels is even number)
 
 $$
    Z_i = \frac{-il*(levels-1)}{ih - il} = (levels-1)/2
 $$
 
-in symetric quantization, Zi is choosen to be `levels/2`, thus we can increase the range a little by push il to be smaller number
+in symmetric quantization, Zi is chosen to be `levels/2`, thus we can increase the range a little by push il to be smaller number
 
 $$
 \begin{align}
@@ -105,7 +105,7 @@ $$
 for example:
  - levels=256, U8, Zi=128, il = -1.0078740157480315 * ih
 
-I8 is better choice for symetric quantization beause we can also make zero-point to be 0 if we use I8 for symetric quantization:
+I8 is better choice for symmetric quantization because we can also make zero-point to be 0 if we use I8 for symmetric quantization:
 
 $$
    q'_{U8} = clamp(round(x*\frac{1}{S_i} + 128), 0, 255)
@@ -115,20 +115,20 @@ $$
    q'_{I8} = clamp(round(x*\frac{1}{S_i}), -128, 127)
 $$
 
-# Asymetric quantization
+# Asymmetric quantization
 
-In Asymetric quantization, there is a special case where inputLow=outputLow=0, we can use U8 equation and in this case Zi==Zo=0.
+In Asymmetric quantization, there is a special case where inputLow=outputLow=0, we can use U8 equation and in this case Zi==Zo=0.
 
 Otherwise, there is no easy way, either `U8` or `I8` requires non-zero zero-points.
 
 # Quantize-only FQ
 
-The actual tensor in memory is stored in quantized form, so FQ is splited as:
+The actual tensor in memory is stored in quantized form, so FQ is split as:
 
  - `Quantize(clamp)` which is fused into `Producer` node as post ops.
- - `Dequantize` is fused into `Consumer` node capable of benefit from quantized representation with additinal zero-point and scales information.
+ - `Dequantize` is fused into `Consumer` node capable of benefit from quantized representation with additional zero-point and scales information.
 
-In CPU plugin, most FQ has been split by LPT into `Quantize-only FQ` (with Zo==0 and S_o==1) followed by a Dequantize (further represented as and splitted into a `Subtract` and a `Multiply`)
+In CPU plugin, most FQ has been split by LPT into `Quantize-only FQ` (with Zo==0 and S_o==1) followed by a Dequantize (further represented as and split into a `Subtract` and a `Multiply`)
 
 Many oneDNN primitive has standard support for `Quantize-only FQ` post-ops, which is zero-point & output scale, and this usually is the last post-op before storing to memory as quantized tensor.
 
@@ -154,7 +154,7 @@ $$
 
 `Quantize-only FQ` post-ops optimization example:
 - `Quantize-only FQ` is the only post-ops of parent node. We optimize FQ by setting the output-scales of parent node. For example, in below pattern, we set
-$\frac{1}{S_i}$ as the output scale of `conv` or `inner_produce` to optimize the pattern.
+$\frac{1}{S_i}$ as the output scale of `conv` or `inner_product` to optimize the pattern.
 ```
       conv --> FQ
       inner_product --> FQ
