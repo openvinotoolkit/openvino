@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -9,6 +9,8 @@
 
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "common_test_utils/subgraph_builders/llm_builders.hpp"
+#include "intel_gpu/plugin/hsm_common.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
@@ -18,6 +20,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/util/codec_xor.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 namespace {
 
@@ -134,6 +137,109 @@ TEST_F(TestPropertiesGPU, NoRTInfo) {
     OV_ASSERT_NO_THROW(type = compiled_model.get_property(ov::hint::kv_cache_precision));
     OV_ASSERT_NO_THROW(size = compiled_model.get_property(ov::hint::dynamic_quantization_group_size));
     OV_ASSERT_NO_THROW(scale = compiled_model.get_property(ov::hint::activations_scale_factor));
+}
+
+TEST_F(TestPropertiesGPU, TraceModelInfoAcceptedBySetPropertyAndQueryModel) {
+    ov::Core core;
+    const auto trace_info = ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "query_id"}});
+
+    OV_ASSERT_NO_THROW(core.query_model(model, ov::test::utils::DEVICE_GPU, trace_info));
+    OV_ASSERT_NO_THROW(core.set_property(ov::test::utils::DEVICE_GPU, trace_info));
+    EXPECT_EQ(model->get_friendly_name(),
+              core.compile_model(model, ov::test::utils::DEVICE_GPU).get_property(ov::model_name));
+}
+
+class ModelNameBlobTestGPU : public TestPropertiesGPU, public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(ModelNameBlobTestGPU, ImportedModelNameComesFromHsmBlobOrProperty) {
+    const auto [use_hsm, encrypted] = GetParam();
+    ov::Core core;
+    const std::string name = "stored/model_name";
+    const auto name_config = [](const std::string& value) {
+        return ov::trace_model_info(std::map<std::string, std::string>{{"model_name", value}});
+    };
+
+    ov::AnyMap config;
+    if (encrypted) {
+        config.insert(ov::cache_encryption_callbacks(ov::EncryptionCallbacks{ov::util::codec_xor, ov::util::codec_xor}));
+    }
+    auto compile_config = config;
+    compile_config.insert(name_config(name));
+    compile_config.insert(ov::intel_gpu::export_hsm_format(use_hsm));
+    std::stringstream blob;
+    core.compile_model(model, ov::test::utils::DEVICE_GPU, compile_config).export_model(blob);
+    const auto blob_str = blob.str();
+
+    std::stringstream plain{blob_str};
+    // The legacy format does not store the name.
+    EXPECT_EQ(core.import_model(plain, ov::test::utils::DEVICE_GPU, config).get_property(ov::model_name), use_hsm ? name : std::string{});
+
+    auto override_config = config;
+    override_config.insert(name_config("other"));
+    std::stringstream overridden{blob_str};
+    EXPECT_EQ(core.import_model(overridden, ov::test::utils::DEVICE_GPU, override_config).get_property(ov::model_name), "other");
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ModelName,
+                         ModelNameBlobTestGPU,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()),
+                         [](const ::testing::TestParamInfo<std::tuple<bool, bool>>& info) {
+                             return std::string(std::get<0>(info.param) ? "Hsm" : "Legacy") + (std::get<1>(info.param) ? "Encrypted" : "Plain");
+                         });
+
+TEST_F(TestPropertiesGPU, TooLongModelNameIsNotStoredInHsmBlob) {
+    ov::Core core;
+    const auto imported_name = [&](const std::string& name) {
+        std::stringstream blob;
+        core.compile_model(model,
+                           ov::test::utils::DEVICE_GPU,
+                           ov::trace_model_info(std::map<std::string, std::string>{{"model_name", name}}),
+                           ov::intel_gpu::export_hsm_format(true))
+            .export_model(blob);
+        return core.import_model(blob, ov::test::utils::DEVICE_GPU).get_property(ov::model_name);
+    };
+
+    EXPECT_EQ(imported_name(std::string(4096, 'x')), std::string(4096, 'x'));
+    EXPECT_EQ(imported_name(std::string(4097, 'x')), "");
+}
+
+TEST_F(TestPropertiesGPU, HsmBlobWithOversizedModelNameIsRejected) {
+    ov::Core core;
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(true));
+    std::stringstream stream;
+    compiled.export_model(stream);
+    auto blob = stream.str();
+
+    const auto& section = ov::intel_gpu::hsm::model_name;
+    std::string entry(reinterpret_cast<const char*>(&section.device), sizeof(section.device));
+    entry.append(reinterpret_cast<const char*>(&section.tag), sizeof(section.tag));
+    const auto entry_pos = blob.rfind(entry);
+    ASSERT_NE(entry_pos, std::string::npos);
+    const uint64_t forged_size = 4097;
+    std::memcpy(&blob[entry_pos + offsetof(ov::runtime::hsm::ManifestEntry, size)], &forged_size, sizeof(forged_size));
+
+    std::stringstream forged{blob};
+    OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(forged, ov::test::utils::DEVICE_GPU), ov::Exception, "Invalid HSM model name size");
+}
+
+TEST_F(TestPropertiesGPU, HsmBlobWithoutModelNameSectionIsImported) {
+    ov::Core core;
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(true));
+    std::stringstream stream;
+    compiled.export_model(stream);
+    auto blob = stream.str();
+
+    const auto& section = ov::intel_gpu::hsm::model_name;
+    std::string entry(reinterpret_cast<const char*>(&section.device), sizeof(section.device));
+    entry.append(reinterpret_cast<const char*>(&section.tag), sizeof(section.tag));
+    const auto entry_pos = blob.rfind(entry);
+    ASSERT_NE(entry_pos, std::string::npos);
+    blob[entry_pos + entry.size() - 1] += 10;  // unknown tag, so the reader skips the section
+
+    std::stringstream without_name{blob};
+    auto imported = core.import_model(without_name, ov::test::utils::DEVICE_GPU);
+    EXPECT_EQ(imported.get_property(ov::model_name), "");
+    OV_ASSERT_NO_THROW(imported.create_infer_request().infer());
 }
 
 TEST_F(TestPropertiesGPU, AutoDynamicQuantizationGroupSizePreservedOnImport) {

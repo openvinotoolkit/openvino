@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -25,6 +25,7 @@
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/shared_object.hpp"
 #include "transformations/init_node_info.hpp"
@@ -208,7 +209,11 @@ public:
         : ov::ICompiledModel(model, plugin),
           m_config(config),
           m_model(model),
-          m_has_context(false) {}
+          m_has_context(false) {
+        if (const auto name = ov::util::get_trace_model_name(config)) {
+            ov::hetero::tests::mock_trace_names().push_back(*name);
+        }
+    }
 
     MockCompiledModel(const std::shared_ptr<const ov::Model>& model,
                       const std::shared_ptr<const ov::IPlugin>& plugin,
@@ -647,6 +652,7 @@ public:
         const static std::vector<ov::PropertyName> rwProperties{
             RW_property(ov::num_streams.name()),
             RW_property(ov::enable_profiling.name()),
+            ov::PropertyName{ov::trace_model_info.name(), ov::PropertyMutability::WO},
         };
 
         std::string device_id;
@@ -977,6 +983,11 @@ private:
 ov::hetero::tests::MockHsmImport& ov::hetero::tests::mock_hsm_import() {
     static MockHsmImport record;
     return record;
+}
+
+std::vector<std::string>& ov::hetero::tests::mock_trace_names() {
+    static std::vector<std::string> names;
+    return names;
 }
 
 namespace {

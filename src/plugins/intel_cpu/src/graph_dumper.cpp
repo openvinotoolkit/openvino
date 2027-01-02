@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -44,6 +44,7 @@
 #    include "openvino/pass/visualize_tree.hpp"
 #    include "utils/debug_capabilities.h"
 #    include "utils/general_utils.h"
+#    include "utils/node_dumper.h"
 #    include "utils/platform.h"
 #endif
 
@@ -282,8 +283,11 @@ void serialize(const Graph& graph) {
     //   modelA (any stream) -> exec_0_A.xml
     //   modelB (any stream) -> exec_1_B.xml
     static std::unordered_map<std::string, size_t> numPerModel;
-    const auto idx = numPerModel.emplace(graph.GetName(), numPerModel.size()).first->second;
-    const auto fileName = p.stem().string() + "_" + std::to_string(idx) + "_" + graph.GetName() + ext.string();
+    const auto modelName = graph.GetName();
+    const auto idx = numPerModel.emplace(modelName, numPerModel.size()).first->second;
+    auto fileModelName = modelName;
+    formatNodeName(fileModelName);  // a model name like 'org/model' must not create directories or escape the path
+    const auto fileName = p.stem().string() + "_" + std::to_string(idx) + "_" + fileModelName + ext.string();
     const auto filePath = p.parent_path() / fileName;
 
     if (ext == ".xml") {

@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -260,6 +260,22 @@ static constexpr Property<std::vector<std::string>, PropertyMutability::RO> avai
  * @ingroup ov_runtime_cpp_prop_api
  */
 static constexpr Property<std::string, PropertyMutability::RO> model_name{"NETWORK_NAME"};
+
+/**
+ * @brief Write-only property to pass trace information of a model to compile_model and import_model.
+ *
+ * Supported key:
+ *  - "model_name": model name reported by ov::model_name and used in profiling markers.
+ *    It takes priority over the friendly name of the model and over the name stored in a compiled blob.
+ *    A device may store it in the exported or cached blob, then it is reported if no other name is known.
+ *    The name is used for tracing only and does not affect the cache identity.
+ * Pass it to each call: setting it with set_property has no effect.
+ * As a string, only the form "{model_name:<name>}" is accepted.
+ * Devices that do not support the property ignore it.
+ * @ingroup ov_runtime_cpp_prop_api
+ */
+static constexpr Property<std::map<std::string, std::string>, PropertyMutability::WO> trace_model_info{
+    "TRACE_MODEL_INFO"};
 
 /**
  * @brief Read-only property to get an unsigned integer value of optimal number of compiled model infer requests.

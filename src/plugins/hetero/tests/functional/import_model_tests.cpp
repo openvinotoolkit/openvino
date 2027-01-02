@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -282,6 +282,20 @@ TEST_F(HeteroTests, import_single_plugins) {
     auto output_tensor = infer_request.get_output_tensor();
     EXPECT_EQ(input_tensor.get_shape(), model->input().get_shape());
     EXPECT_EQ(input_tensor.get_element_type(), model->input().get_element_type());
+}
+
+TEST_F(HeteroTests, import_ignores_model_id_set_on_plugin) {
+    std::stringstream model_stream;
+    auto model = create_model_with_reshape();
+    model->set_friendly_name("blob_name");
+    core.compile_model(model, ov::test::utils::DEVICE_HETERO, ov::device::priorities("MOCK0"))
+        .export_model(model_stream);
+
+    core.set_property(ov::test::utils::DEVICE_HETERO,
+                      ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "plugin_level_id"}}));
+    auto compiled_model = core.import_model(model_stream, ov::test::utils::DEVICE_HETERO, {});
+
+    EXPECT_EQ("blob_name", compiled_model.get_property(ov::model_name));
 }
 
 TEST_F(HeteroLegacyBlobTests, export_single_plugin_uses_framed_payload) {
@@ -577,6 +591,49 @@ TEST_F(HeteroTests, import_several_plugins) {
     EXPECT_EQ(input_tensor.get_element_type(), output_tensor.get_element_type());
     EXPECT_EQ(memcmp(input_tensor.data(), output_tensor.data(), input_tensor.get_byte_size()), 0);
 }
+
+// The parameter selects the HSM or the legacy blob format.
+class HeteroModelNameTest : public HeteroTests, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(HeteroModelNameTest, ImportPassesModelNameToSubmodels) {
+    const ov::AnyMap config{ov::hetero::export_hsm_format(GetParam())};
+    auto override_config = config;
+    override_config.insert(ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "override"}}));
+    const std::vector<std::string> stored_names{"stored_0", "stored_2"};
+    const std::vector<std::string> override_names{"override_0", "override_2"};
+
+    auto model = create_model_with_subtract_reshape();
+    model->set_friendly_name("stored");
+    const auto blob = export_compiled_model(core.compile_model(model,
+                                                               ov::test::utils::DEVICE_HETERO,
+                                                               ov::device::priorities("MOCK0,MOCK1"),
+                                                               ov::hetero::export_hsm_format(GetParam())));
+
+    mock_trace_names().clear();
+    std::stringstream stored_stream(blob);
+    auto imported = core.import_model(stored_stream, ov::test::utils::DEVICE_HETERO, config);
+    EXPECT_EQ(imported.get_property(ov::model_name), "stored");
+    EXPECT_EQ(mock_trace_names(), stored_names);
+
+    mock_trace_names().clear();
+    std::stringstream override_stream(blob);
+    auto renamed = core.import_model(override_stream, ov::test::utils::DEVICE_HETERO, override_config);
+    EXPECT_EQ(renamed.get_property(ov::model_name), "override");
+    EXPECT_EQ(mock_trace_names(), override_names);
+
+    std::stringstream reexported_stream(export_compiled_model(renamed));
+    mock_trace_names().clear();
+    auto reimported = core.import_model(reexported_stream, ov::test::utils::DEVICE_HETERO, config);
+    EXPECT_EQ(reimported.get_property(ov::model_name), "override");
+    EXPECT_EQ(mock_trace_names(), override_names);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ModelName,
+                         HeteroModelNameTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "Hsm" : "Legacy";
+                         });
 #endif
 }  // namespace tests
 }  // namespace hetero

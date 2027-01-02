@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #pragma once
@@ -9,6 +9,9 @@
 #    include "utils/debug_caps_config.h"
 
 namespace ov::intel_cpu {
+
+// Makes a name usable inside a file name: path separators, spaces and ':' are replaced.
+void formatNodeName(std::string& name);
 
 void dumpInputBlobs(const NodePtr& node, const DebugCapsConfig& config, int count = -1);
 void dumpOutputBlobs(const NodePtr& node, const DebugCapsConfig& config, int count = -1);

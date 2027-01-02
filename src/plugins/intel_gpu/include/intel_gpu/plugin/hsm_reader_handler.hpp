@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -33,6 +33,9 @@ public:
 
     ov::CacheMode cache_mode() const;
 
+    /// Stored model name, or std::nullopt if the container has none.
+    const std::optional<std::string>& stored_model_name() const;
+
     /// Model payload read from @p source, in which the container starts at @p container_start.
     cldnn::BinaryInputBuffer& open_model(std::istream& source,
                                          std::streampos container_start,
@@ -47,6 +50,7 @@ private:
     cldnn::engine& m_engine;
     std::optional<PayloadInfo> m_info;
     std::optional<std::string> m_requirements;
+    std::optional<std::string> m_model_name;
     std::optional<ov::CacheMode> m_cache_mode;
     std::optional<runtime::hsm::Section> m_model;
     runtime::hsm::OffsetType m_model_offset = 0;

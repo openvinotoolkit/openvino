@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -67,10 +67,9 @@ private:
     void export_container(std::ostream& model_stream) const;
     void import_container(const ov::runtime::hsm::Reader& reader, const HsmBlobSource& source);
 
-    ov::AnyMap get_load_config(const std::string& device) const;
+    ov::AnyMap get_load_config(const std::string& device, size_t submodel_index) const;
 
     Configuration m_cfg;
-    std::string m_name;
     const bool m_loaded_from_cache;
     std::vector<ov::Output<const ov::Node>> m_compiled_inputs;
     std::vector<ov::Output<const ov::Node>> m_compiled_outputs;

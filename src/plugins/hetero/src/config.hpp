@@ -1,10 +1,11 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
 
 #include "openvino/runtime/properties.hpp"
@@ -41,6 +42,8 @@ struct Configuration {
     EncryptionCallbacks encryption_callbacks;
 
     bool export_hsm_format = false;
+
+    std::optional<std::string> model_name;
 
     ov::AnyMap device_properties;
 };

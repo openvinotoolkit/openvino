@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -65,7 +65,7 @@ SyncInferRequest::SyncInferRequest(CompiledModelHolder compiled_model)
 }
 
 void SyncInferRequest::create_infer_request() {
-    m_profiling_task = openvino::itt::handle("SyncInferenceCPU::infer::" + m_compiled_model.name());
+    m_profiling_task = openvino::itt::handle("SyncInferenceCPU::infer::" + m_compiled_model.model_name());
 
     // Alocate memory for each tensor if static shape
     for (const auto& it : m_input_ports_map) {

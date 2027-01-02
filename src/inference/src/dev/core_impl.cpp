@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -33,6 +33,7 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/single_file_storage.hpp"
 #include "openvino/runtime/threading/executor_manager.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "openvino/util/container_util.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/log.hpp"
@@ -411,6 +412,30 @@ ov::SoPtr<ov::ICompiledModel> import_compiled_model(const ov::Plugin& plugin,
         }};
     std::visit(apply_model_hint, model_hint);
     return import_compiled_model(plugin, context, cfg);
+}
+
+// The model name is taken from ov::trace_model_info, then from the model friendly name.
+std::optional<std::string> resolve_model_name(const ov::AnyMap& config, const std::shared_ptr<const ov::Model>& model) {
+    if (auto id = ov::util::get_trace_model_name(config)) {
+        return id;
+    }
+    return model ? std::make_optional(model->get_friendly_name()) : std::nullopt;
+}
+
+// Passes the resolved model name to a plugin which supports ov::trace_model_info and drops the property for others.
+void inject_model_name(const ov::Plugin& plugin, ov::AnyMap& config, const std::shared_ptr<const ov::Model>& model) {
+    if (!plugin.is_property_supported(ov::trace_model_info.name())) {
+        config.erase(ov::trace_model_info.name());
+    } else if (const auto id = resolve_model_name(config, model)) {
+        ov::util::set_trace_model_name(config, *id);
+    }
+}
+
+std::string itt_task_name(const std::string& task,
+                          const ov::AnyMap& config,
+                          const std::shared_ptr<const ov::Model>& model) {
+    const auto id = resolve_model_name(config, model);
+    return id ? task + "::" + *id : task;
 }
 
 std::filesystem::path get_cache_model_path(const ov::AnyMap& config) {
@@ -1238,7 +1263,8 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<const ov::Model>& model_,
                                                           const std::string& device_name,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "Core::compile_model::model");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::model", config, model_)));
     auto patched_device_name = device_name;
     auto config_with_batch = config;
     // if auto-batching is applicable, the below function will patch the device name and config accordingly:
@@ -1249,6 +1275,7 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
                                                 config_with_batch,
                                                 is_proxy_device(patched_device_name));
     auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, model);
     const auto& [cache_dir, cache_manager] = parsed.m_core_config.get_cache_config_for_device(plugin);
     auto compiled_model = import_compiled_model(plugin, {}, parsed.m_config, model);
     // Skip caching for proxy plugin. HW plugin will load network from the cache
@@ -1279,7 +1306,8 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<const ov::Model>& model_,
                                                           const ov::SoPtr<ov::IRemoteContext>& context,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "Core::compile_model::RemoteContext");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::RemoteContext", config, model_)));
     if (!context)
         OPENVINO_THROW("Remote context is null");
     auto device_name = context->get_device_name();
@@ -1290,6 +1318,7 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
     auto parsed =
         parse_device_name_into_config(device_name, m_core_config, config_with_batch, is_proxy_device(device_name));
     auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, model);
     const auto& [cache_dir, cache_manager] = parsed.m_core_config.get_cache_config_for_device(plugin);
     auto compiled_model = import_compiled_model(plugin, context, parsed.m_config, model);
     // Skip caching for proxy plugin. HW plugin will load network from the cache
@@ -1320,10 +1349,12 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::filesystem::path& model_path,
                                                           const std::string& device_name,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "Core::compile_model::Path");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::Path", config, nullptr)));
     auto parsed = parse_device_config(device_name, m_core_config, config, false);
     // in case of compile_model(file_name), we need to clear-up core-level properties
     auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
     const auto& [cache_dir, cache_manager] = parsed.m_core_config.get_cache_config_for_device(plugin);
     auto compiled_model = import_compiled_model(plugin, {}, parsed.m_config, model_path);
 
@@ -1356,9 +1387,11 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::string& mod
                                                           const ov::Tensor& weights,
                                                           const std::string& device_name,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::compile_model::from_memory");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::OV,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::from_memory", config, nullptr)));
     auto parsed = parse_device_name_into_config(device_name, m_core_config, config);
     auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
     const auto& [cache_dir, cache_manager] = parsed.m_core_config.get_cache_config_for_device(plugin);
     auto compiled_model = import_compiled_model(plugin, {}, parsed.m_config);
     // Skip caching for proxy plugin. HW plugin will load network from the cache
@@ -1387,43 +1420,57 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::string& mod
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::import_model(std::istream& model,
                                                          const std::string& device_name,
                                                          const ov::AnyMap& config) const {
-    OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::import_model");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::OV,
+                            openvino::itt::handle(itt_task_name("Core::import_model", config, nullptr)));
     auto parsed = parse_device_name_into_config(device_name, config);
-    return get_plugin(parsed.m_device_name, parsed.m_config).import_model(model, parsed.m_config);
+    auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
+    return plugin.import_model(model, parsed.m_config);
 }
 
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::import_model(std::istream& modelStream,
                                                          const ov::SoPtr<ov::IRemoteContext>& context,
                                                          const ov::AnyMap& config) const {
-    OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::import_model");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::OV,
+                            openvino::itt::handle(itt_task_name("Core::import_model", config, nullptr)));
     OPENVINO_ASSERT(context, "Remote context must not be empty.");
-    const auto parsed = parse_device_name_into_config(context->get_device_name(), config);
-    return get_plugin(parsed.m_device_name, parsed.m_config).import_model(modelStream, context, parsed.m_config);
+    auto parsed = parse_device_name_into_config(context->get_device_name(), config);
+    auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
+    return plugin.import_model(modelStream, context, parsed.m_config);
 }
 
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::import_model(const ov::Tensor& compiled_blob,
                                                          const std::string& device_name,
                                                          const ov::AnyMap& config) const {
-    OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::import_model");
-    const auto parsed = parse_device_name_into_config(device_name, config);
-    return get_plugin(parsed.m_device_name, parsed.m_config).import_model(compiled_blob, parsed.m_config);
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::OV,
+                            openvino::itt::handle(itt_task_name("Core::import_model", config, nullptr)));
+    auto parsed = parse_device_name_into_config(device_name, config);
+    auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
+    return plugin.import_model(compiled_blob, parsed.m_config);
 }
 
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::import_model(const ov::Tensor& compiled_blob,
                                                          const ov::SoPtr<ov::IRemoteContext>& context,
                                                          const ov::AnyMap& config) const {
-    OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::import_model");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::OV,
+                            openvino::itt::handle(itt_task_name("Core::import_model", config, nullptr)));
     OPENVINO_ASSERT(context, "Remote context must not be empty.");
-    const auto parsed = parse_device_name_into_config(context->get_device_name(), config);
-    return get_plugin(parsed.m_device_name, parsed.m_config).import_model(compiled_blob, context, parsed.m_config);
+    auto parsed = parse_device_name_into_config(context->get_device_name(), config);
+    auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
+    return plugin.import_model(compiled_blob, context, parsed.m_config);
 }
 
 ov::SupportedOpsMap ov::CoreImpl::query_model(const std::shared_ptr<const ov::Model>& model,
                                               const std::string& device_name,
                                               const ov::AnyMap& config) const {
     OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::query_model");
-    const auto parsed = parse_device_name_into_config(device_name, config);
-    return get_plugin(parsed.m_device_name, parsed.m_config).query_model(model, parsed.m_config);
+    auto parsed = parse_device_name_into_config(device_name, config);
+    auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
+    inject_model_name(plugin, parsed.m_config, nullptr);
+    return plugin.query_model(model, parsed.m_config);
 }
 
 bool ov::CoreImpl::is_hidden_device(const std::string& device_name) const {

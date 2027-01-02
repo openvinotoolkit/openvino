@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -25,6 +25,9 @@ ov::auto_plugin::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& 
       m_context(schedule_context),
       m_scheduler(scheduler) {
     m_inputs_outputs_from_hardware = (model == nullptr);
+    if (m_context && m_context->m_hw_metadata) {
+        set_model_name(m_context->m_hw_metadata->model_name);
+    }
 }
 
 const std::vector<ov::Output<const ov::Node>>& ov::auto_plugin::CompiledModel::outputs() const {
@@ -89,4 +92,3 @@ std::shared_ptr<const ov::auto_plugin::Plugin> ov::auto_plugin::CompiledModel::g
     OPENVINO_ASSERT(auto_plugin);
     return auto_plugin;
 }
-

@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -6,6 +6,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -34,7 +35,8 @@ public:
                   RemoteContextImpl::Ptr context,
                   const ExecutionConfig& config,
                   bool loaded_from_cache,
-                  ov::internal::WeightSharingCtxPtr weightSharingContext = nullptr);
+                  ov::internal::WeightSharingCtxPtr weightSharingContext = nullptr,
+                  const std::optional<std::string>& model_name = std::nullopt);
     ~CompiledModel() override {
         auto streams_executor = std::dynamic_pointer_cast<ov::threading::IStreamsExecutor>(get_task_executor());
         streams_executor->cpu_reset();
@@ -67,6 +69,9 @@ public:
     // v5: oneDNN primitives persist the deterministic attribute (descriptor schema meta=1.2).
     static constexpr uint32_t runtime_requirements_version = 5;
 
+    // Longer model names are not stored in HSM blobs.
+    static constexpr size_t model_name_max_size = 4096;
+
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this
     // feature) instead of misreading their input count. Chosen far larger than any realistic input
@@ -93,11 +98,6 @@ public:
         return m_context;
     }
 
-    // Helper function to return the model name for ITT tracing
-    std::string_view get_model_name() const {
-        return m_model_name;
-    }
-
     const std::vector<std::shared_ptr<Graph>>& get_graphs() const;
     std::shared_ptr<Graph> get_graph(size_t n) const;
 
@@ -112,7 +112,6 @@ private:
     RemoteContextImpl::Ptr m_context;
     ExecutionConfig m_config;
     std::shared_ptr<ov::threading::ITaskExecutor> m_wait_executor;
-    std::string m_model_name;
     std::vector<ov::Output<const ov::Node>> m_inputs;
     std::vector<ov::Output<const ov::Node>> m_outputs;
     // Must outlive m_graphs, whose host-USM buffers can reference this storage.

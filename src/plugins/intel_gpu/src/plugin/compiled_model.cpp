@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -125,7 +125,6 @@ CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
       m_config(config),
       m_wait_executor(std::make_shared<ov::threading::CPUStreamsExecutor>(
           ov::threading::IStreamsExecutor::Config{"Intel GPU plugin wait executor"})),
-      m_model_name(model->get_friendly_name()),
       m_inputs(ov::ICompiledModel::inputs()),
       m_outputs(ov::ICompiledModel::outputs()),
       m_loaded_from_cache(false),
@@ -144,7 +143,8 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                              RemoteContextImpl::Ptr context,
                              const ExecutionConfig& config,
                              const bool loaded_from_cache,
-                             ov::internal::WeightSharingCtxPtr weightSharingContext)
+                             ov::internal::WeightSharingCtxPtr weightSharingContext,
+                             const std::optional<std::string>& model_name)
     : ov::ICompiledModel(nullptr,
                          plugin,
                          context,
@@ -184,6 +184,10 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                        "this device.\n"
                        "  blob:    ", m_runtime_requirements, "\n"
                        "  current: ", build_runtime_requirements(device_info));
+    }
+
+    if (model_name) {
+        set_model_name(*model_name);
     }
 
     {
@@ -319,10 +323,12 @@ void CompiledModel::export_model(std::ostream& model) const {
                                                 !m_config.get_enable_weightless()
                                             ? estimate_encrypted_payload_capacity(*get_graph(0)->get_network()->get_program())
                                             : 0;
+        const auto name = get_model_name();
         hsm::write_model(
             model,
             cache_mode,
             m_runtime_requirements,
+            std::string{name.size() <= model_name_max_size ? name : std::string_view{}},
             [&](cldnn::BinaryOutputBuffer& output) {
                 export_payload(output);
             },
@@ -330,6 +336,7 @@ void CompiledModel::export_model(std::ostream& model) const {
             plaintext_capacity);
         return;
     }
+    // The legacy format is being frozen, so only HSM stores the model name.
     std::unique_ptr<cldnn::BinaryOutputBuffer> ob_ptr =
         encryption_callbacks.encrypt
             ? std::make_unique<cldnn::EncryptedBinaryOutputBuffer>(model, encryption_callbacks.encrypt)
@@ -471,7 +478,7 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
         };
     }
     if (name == ov::model_name) {
-        return decltype(ov::model_name)::value_type {m_model_name};
+        return decltype(ov::model_name)::value_type {std::string(get_model_name())};
     }
     if (name == ov::loaded_from_cache) {
         return decltype(ov::loaded_from_cache)::value_type {m_loaded_from_cache};

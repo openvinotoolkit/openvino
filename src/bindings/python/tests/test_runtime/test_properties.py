@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Copyright (C) 2018-2026 Intel Corporation
+# Copyright (C) 2018-2027 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
@@ -638,6 +638,24 @@ def test_properties_qos_in_config_dict():
     config = dict([props.qos(props.QoS.ECO)])  # noqa: C406
     assert list(config.keys()) == ["QOS"]
     assert config["QOS"].value == props.QoS.ECO
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        dict([props.trace_model_info({"model_name": "from_python"})]),  # noqa: C406
+        {"TRACE_MODEL_INFO": {"model_name": "from_python"}},
+    ],
+)
+def test_properties_trace_model_info(device, config):
+    assert props.trace_model_info == "TRACE_MODEL_INFO"
+    assert props.trace_model_info() == "TRACE_MODEL_INFO"
+
+    core = Core()
+    if props.trace_model_info() not in core.get_property(device, props.supported_properties):
+        pytest.skip(f"{device} does not support the {props.trace_model_info()} property")
+    compiled_model = core.compile_model(get_relu_model(), device, config)
+    assert compiled_model.get_property(props.model_name) == "from_python"
 
 
 # The qos_info tests below need a device that supports QOS (NPU with the command queue QoS driver extension).

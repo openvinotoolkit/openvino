@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "plugin_config.hpp"
@@ -35,7 +35,9 @@ void PluginConfig::set_default() {
         // RO for register only
         std::make_tuple(ov::device::full_name),
         std::make_tuple(ov::device::capabilities),
-        std::make_tuple(ov::supported_properties));
+        std::make_tuple(ov::supported_properties),
+        // Passed through to the devices as a secondary property.
+        std::make_tuple(ov::trace_model_info));
 }
 void PluginConfig::register_property_impl(const ov::AnyMap::value_type& property, ov::PropertyMutability mutability, BaseValidator::Ptr validator) {
     property_validators[property.first] = validator;
@@ -52,6 +54,9 @@ void PluginConfig::set_property(const ov::AnyMap& properties) {
     for (auto& kv : properties) {
         auto& name = kv.first;
         auto& val = kv.second;
+        if (name == ov::trace_model_info.name()) {
+            continue;  // applied per compile and import call only
+        }
         if (is_supported(kv.first)) {
             OPENVINO_ASSERT(property_validators.at(name)->is_valid(val),
                     "Invalid value for property ", name,  ": ", val.as<std::string>());

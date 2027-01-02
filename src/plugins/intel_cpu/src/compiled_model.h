@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -150,6 +150,10 @@ public:
 
     [[nodiscard]] std::string name() const {
         return m_compiled_model->name();
+    }
+
+    [[nodiscard]] std::string model_name() const {
+        return std::string(m_compiled_model->get_model_name());
     }
 
     [[nodiscard]] std::shared_ptr<const ov::ICompiledModel> compiled_model() const {

@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -22,7 +22,7 @@
 
 namespace ov::intel_cpu {
 
-static void formatNodeName(std::string& name) {
+void formatNodeName(std::string& name) {
     std::replace(name.begin(), name.end(), '\\', '_');
     std::replace(name.begin(), name.end(), '/', '_');
     std::replace(name.begin(), name.end(), ' ', '_');
