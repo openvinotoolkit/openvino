@@ -47,7 +47,7 @@ class TestROIAlign(PytorchLayerTest):
                                                  [3, 1, 2, 5, 4]]).astype(np.float32)))
     @pytest.mark.parametrize('output_size', ((4, 5), (3, 2), 3))
     @pytest.mark.parametrize('spatial_scale', (0.5, 1.0))
-    @pytest.mark.parametrize('sampling_ratio', (0, 1))
+    @pytest.mark.parametrize('sampling_ratio', (-1, 0, 1))
     @pytest.mark.parametrize('aligned', (True, False))
     @pytest.mark.nightly
     @pytest.mark.precommit

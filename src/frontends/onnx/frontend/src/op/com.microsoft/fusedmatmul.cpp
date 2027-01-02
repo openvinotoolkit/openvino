@@ -17,12 +17,13 @@ using namespace ov::op;
 
 namespace ov::frontend::onnx::com_microsoft::opset_1 {
 
+// transBatch: [M, batch_dims..., K] -> [batch_dims..., M, K]
 std::vector<size_t> get_transpose_axes(size_t rank) {
     std::vector<size_t> axes(rank);
     std::iota(axes.begin(), axes.end(), 0);
 
     if (rank > 2) {
-        std::rotate(axes.begin() + 1, axes.begin() + 2, axes.begin() + rank - 1);
+        std::rotate(axes.begin(), axes.begin() + 1, axes.end() - 1);
     }
     return axes;
 }

@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 // clang-format off
@@ -3259,7 +3260,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fusedmatmul_2x3) {
     test_case.run();
 }
 
-OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fusedmatmul_2x5x3x6x4_2x6x3x4x7) {
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fusedmatmul_trans_and_transbatch) {
     const auto model = convert_model("com.microsoft/fusedmatmul_trans_and_transbatch_enabled.onnx");
     auto test_case = ov::test::TestCase(model, s_device);
 
@@ -3272,13 +3273,31 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fusedmatmul_2x5x3x6x4_2x6x3x4x
                                        11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f, 17.0f, 18.0f, 19.0f, 20.0f,
                                        21.0f, 22.0f, 23.0f, 24.0f, 25.0f, 26.0f, 27.0f, 28.0f, 29.0f, 30.0f};
 
-    const std::vector<float> expected_output = {87.5f,   200.0f,  312.5f,  95.0f,   220.0f,  345.0f,  102.5f,  240.0f,
-                                                377.5f,  110.0f,  260.0f,  410.0f,  1325.0f, 1687.5f, 2050.0f, 1370.0f,
-                                                1745.0f, 2120.0f, 1415.0f, 1802.5f, 2190.0f, 1460.0f, 1860.0f, 2260.0f};
+    const std::vector<float> expected_output = {167.5f,  592.5f,  1017.5f, 175.0f,  625.0f,  1075.0f, 182.5f,  657.5f,
+                                                1132.5f, 190.0f,  690.0f,  1190.0f, 460.0f,  985.0f,  1510.0f, 480.0f,
+                                                1030.0f, 1580.0f, 500.0f,  1075.0f, 1650.0f, 520.0f,  1120.0f, 1720.0f};
 
-    test_case.add_input<float>(Shape{2, 5, 4}, data_A);
-    test_case.add_input<float>(Shape{2, 3, 5}, data_B);
+    test_case.add_input<float>(Shape{5, 2, 4}, data_A);
+    test_case.add_input<float>(Shape{3, 2, 5}, data_B);
     test_case.add_expected_output<float>(Shape{2, 4, 3}, expected_output);
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fusedmatmul_transbatch_4D) {
+    const auto model = convert_model("com.microsoft/fusedmatmul_transbatch_4D.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    std::vector<float> data(48);
+    std::iota(data.begin(), data.end(), 1.0f);
+
+    const std::vector<float> expected_output = {30.0f,   270.0f,  270.0f,  2814.0f, 174.0f,  798.0f,  798.0f,  3726.0f,
+                                                446.0f,  1454.0f, 1454.0f, 4766.0f, 846.0f,  2238.0f, 2238.0f, 5934.0f,
+                                                1374.0f, 3150.0f, 3150.0f, 7230.0f, 2030.0f, 4190.0f, 4190.0f, 8654.0f};
+
+    test_case.add_input<float>(Shape{2, 2, 3, 4}, data);
+    test_case.add_input<float>(Shape{2, 2, 3, 4}, data);
+    test_case.add_expected_output<float>(Shape{2, 3, 2, 2}, expected_output);
 
     test_case.run();
 }
