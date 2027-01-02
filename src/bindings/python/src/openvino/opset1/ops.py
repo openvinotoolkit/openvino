@@ -758,8 +758,8 @@ def detection_output(
             'nms_threshold': 0.645,
             'normalized': True,
             'clip_before_nms': True,
-            'input_height': [32],
-            'input_width': [32],
+            'input_height': 32,
+            'input_width': 32,
 
         }
 
