@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -467,6 +467,14 @@ TEST_P(SDPAWithInt4KVCacheConfig, smoke_Inference) {
 
 TEST_P(SDPAFusion, Inference) {
     create_model();
+    // Without bf16 support the bf16 hint falls back to f32, and an f32 SDPA is decomposed.
+    if (std::get<0>(GetParam()) == ov::element::bf16) {
+        const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
+        const auto bf16 = std::find(capabilities.cbegin(), capabilities.cend(), ov::device::capability::BF16);
+        if (bf16 == capabilities.cend()) {
+            GTEST_SKIP() << "Device does not support BF16";
+        }
+    }
     run();
 
     check_results();
@@ -779,7 +787,7 @@ TEST_F(SDPABooleanMaskUnsupportedSink, BF16Sink) {
     ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 0);
 }
 
-// GPU_ENABLE_SDPA_MICRO is not a public property, so sdpa_micro is disabled through its environment knob.
+// GPU_ENABLE_SDPA_MICRO is not a public property, so sdpa_ocl is disabled through its environment knob.
 class ScopedSdpaMicroDisabled {
 public:
     ScopedSdpaMicroDisabled() {

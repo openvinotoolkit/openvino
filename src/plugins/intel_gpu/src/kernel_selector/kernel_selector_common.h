@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -19,10 +19,6 @@
 #define EXE_MODE_DEFAULT ""
 #define EXE_MODE_AGE_BASED "-cl-no-subgroup-ifp"
 #define EXE_MODE_NO_PRERA_SCH "-cl-intel-no-prera-scheduling"
-
-namespace micro {
-struct MicroKernelPackage;
-}  // namspace
 
 namespace kernel_selector {
 
@@ -65,7 +61,6 @@ struct KernelCode {
 struct clKernelData {
     KernelCode code;
     KernelParams params;
-    std::vector<std::shared_ptr<micro::MicroKernelPackage>> micro_kernels;
     bool skip_execution = false;
 
     void save(cldnn::BinaryOutputBuffer& ob) const;

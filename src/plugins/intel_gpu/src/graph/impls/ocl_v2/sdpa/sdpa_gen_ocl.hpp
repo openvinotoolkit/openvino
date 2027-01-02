@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -11,9 +11,6 @@
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
-// Nothing here uses it, but the files that include this header first rely on it for the oneDNN
-// headers to precede intel_gpu/runtime/utils.hpp (see the note at the top of paged_attention_opt.cpp).
-#include "micro_utils.hpp"
 #include "ocl_v2/utils/jitter.hpp"
 #include "scaled_dot_product_attention_inst.h"
 #include "sdpa_base.hpp"
@@ -22,7 +19,6 @@
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 class SDPAOclGenerator : public SDPABase {
 public:
     explicit SDPAOclGenerator(bool prefill) : SDPABase("sdpa_ocl", prefill ? "prefill" : "mixed", false), m_is_prefill(prefill) {}
@@ -57,5 +53,4 @@ private:
 
     bool m_is_prefill;
 };
-#endif
 }  // namespace ov::intel_gpu::ocl

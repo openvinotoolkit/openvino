@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -15,12 +15,11 @@ TEST_P(paged_attention_test, basic) {
     execute(p, p.run_reference);
 }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 // The assertion below pins the DPAS MIXED kernel (sdpa_ocl, on its lane), so the test cannot silently run the
-// pa_multi_token fallback. The suite name is kept for existing repro filters.
-class paged_attention_u4_mixed_micro_test : public PagedAttentionTest<paged_attention_test_params> {};
+// pa_multi_token fallback.
+class paged_attention_u4_mixed_sdpa_ocl_test : public PagedAttentionTest<paged_attention_test_params> {};
 
-TEST_P(paged_attention_u4_mixed_micro_test, matches_cpu_reference) {
+TEST_P(paged_attention_u4_mixed_sdpa_ocl_test, matches_cpu_reference) {
     auto p = GetParam();
     const auto backend = tests::expected_dpas_backend(tests::get_test_engine());
     if (backend == tests::dpas_backend::none)
@@ -67,8 +66,8 @@ TEST_P(paged_attention_u4_mixed_micro_test, matches_cpu_reference) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    regression_paged_attention_u4_mixed_micro,
-    paged_attention_u4_mixed_micro_test,
+    regression_paged_attention_u4_mixed_sdpa_ocl,
+    paged_attention_u4_mixed_sdpa_ocl_test,
     ::testing::Values(
         // Keep past_len=34 first so the existing .../0 reproducer remains stable.
         paged_attention_test_params{{{25, 34}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
@@ -148,7 +147,6 @@ INSTANTIATE_TEST_SUITE_P(
         make_h256_mixed_qtile64_params({{128, 300}}, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
         make_h256_mixed_qtile64_params({{63, 200}}, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
         make_h256_mixed_qtile64_params({{65, 200}}, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL)));
-#endif
 
 class paged_attention_u4_swa_tail_test : public PagedAttentionTest<paged_attention_test_params> {};
 
@@ -836,7 +834,7 @@ TEST_P(paged_attention_kv_head_size_uses_sdpa_ocl_test, dispatches_sdpa_ocl) {
     // Off the sdpa_ocl lane the k != v MIXED cases run pa_multi_token, so there is no sdpa_ocl kernel to assert on.
     auto p = GetParam();
     if (!sdpa_ocl_serves_prefill_mixed())
-        GTEST_SKIP() << "sdpa_ocl does not serve PREFILL / MIXED (not Xe2+ or xe_hpg XMX, no oneDNN, or OV_GPU_ENABLE_SDPA_MICRO=0)";
+        GTEST_SKIP() << "sdpa_ocl does not serve PREFILL / MIXED (not Xe2+ or xe_hpg XMX, or OV_GPU_ENABLE_SDPA_MICRO=0)";
 
     ASSERT_TRUE(this->pam.has_value());
 
@@ -1100,7 +1098,7 @@ TEST_P(paged_attention_sink_v2_effect_test, verify_sink_changes_v2_output) {
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_sink_v2_effect, paged_attention_sink_v2_effect_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // Multi-token (prompt) cases that exercise the FlashAttnV2 online-softmax path with sinks.
     // These directly test the HAS_SINK_INPUT code at line 2552 in sdpa_opt.cl.
-    // Platform-independent: forces FA_V2 regardless of HW micro-kernel availability.
+    // Forces FA_V2 (could_use_flashattn_v2) for the opt path.
     paged_attention_test_params{ {{10, 0}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false },
     paged_attention_test_params{ {{128, 0}}, 4, 4, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false },
     // GQA prompt
@@ -2374,17 +2372,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens_accuracy, paged_
     make_gqa_multi_tokens_params({{2, 700}, {16, 40}, {7, 256}}, 12, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
 }));
 
-static paged_attention_test_params without_micro_sdpa(paged_attention_test_params p) {
+static paged_attention_test_params without_sdpa_ocl(paged_attention_test_params p) {
     p.disable_sdpa_micro = true;
     return p;
 }
 
 // Plain multi-token kernel (no GQA, or more than 16 query tokens) with a sliding window over several partitions
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_multi_tokens_sliding_window, paged_attention_gqa_multi_tokens_accuracy_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
-    without_micro_sdpa(with_sliding_window(make_gqa_multi_tokens_params({{6, 1500}}, 8, 8, 64), 200)),
-    without_micro_sdpa(with_sliding_window(make_gqa_multi_tokens_params({{40, 2000}}, 16, 4, 128), 256)),
-    without_micro_sdpa(with_sliding_window(make_gqa_multi_tokens_params({{24, 1000}, {3, 3000}}, 16, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 300)),
-    without_micro_sdpa(with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{24, 3000}}, 32, 8, 128), dflash_token_types({{8, 16}})), 500)),
+    without_sdpa_ocl(with_sliding_window(make_gqa_multi_tokens_params({{6, 1500}}, 8, 8, 64), 200)),
+    without_sdpa_ocl(with_sliding_window(make_gqa_multi_tokens_params({{40, 2000}}, 16, 4, 128), 256)),
+    without_sdpa_ocl(with_sliding_window(make_gqa_multi_tokens_params({{24, 1000}, {3, 3000}}, 16, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 300)),
+    without_sdpa_ocl(with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{24, 3000}}, 32, 8, 128), dflash_token_types({{8, 16}})), 500)),
 }));
 
 INSTANTIATE_TEST_SUITE_P(smoke_cm_small_q, cm_small_q_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
@@ -2463,7 +2461,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_cm_qq_bias, cm_qq_bias_test, ::testing::ValuesIn(
     paged_attention_test_params{ {{8, 34}, {32, 0}, {2, 16}},   2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f, 100.0f, 100.0f}, std::vector<int>{128, 128, 128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8, 0, 2}) },
 }));
 
-// Performance-focused tests with larger sequence lengths, single/multi-subsequences, and CM v.s. OCL/micro path (which is triggered with xattention ON/OFF).
+// Performance-focused tests with larger sequence lengths, single/multi-subsequences, and CM v.s. OCL path (which is triggered with xattention ON/OFF).
 // These tests are not validating correctness (outputs are not checked), but are intended to be run in a performance benchmarking mode to evaluate kernel performance and behavior of the paged attention implementation.
 INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_perf_ocl, paged_attention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // prefill-only
@@ -2948,7 +2946,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_kv_cache_rotation_content, kv_cache_rotation_cont
 }));
 
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 // Which kernel PREFILL and MIXED dispatch: sdpa_ocl on its lane (Xe2+ XMX), the opt kernels elsewhere. The second test goes
 // through program save/load (impl rebuilt from its default ctor + saved stage order), so the dispatch must not depend on
 // params-ctor state; both sides run in one process, so an environment change between them is not covered.
@@ -3018,7 +3015,6 @@ INSTANTIATE_TEST_SUITE_P(
         paged_attention_test_params{ {{1, 34}, {25, 0}, {10, 34}}, 2, 2, 64, 32, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false },                   // i8 BY_CHANNEL MIXED, k != v
         paged_attention_test_params{ {{1, 34}, {25, 0}, {10, 34}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 },  // u4 BY_CHANNEL MIXED
         with_text_token_type_ids(paged_attention_test_params{ {{1, 34}, {25, 0}, {10, 34}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false })));  // f16 MIXED + token_type_ids
-#endif
 
 // GENERATE on the token-major K page of each kind (f16, i8 BY_TOKEN / BY_CHANNEL, u4 BY_CHANNEL) where sdpa_ocl_decode
 // reads it (Xe2+ SG16; xe_hpg runs GENERATE on the opt kernels and skips). The opt kernels read the page too, so the test

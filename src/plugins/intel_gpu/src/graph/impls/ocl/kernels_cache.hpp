@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -58,7 +58,6 @@ public:
         size_t hash_value;
         uint32_t kernels_counter;
         source_code source;
-        source_code micro_headers;
         std::string options;
         bool dump_custom_program;
         bool has_microkernels;
@@ -95,8 +94,6 @@ public:
                     }
                     if (std::find(micro_kernel_include_names.begin(), micro_kernel_include_names.end(), kv.first) == micro_kernel_include_names.end()) {
                         source.push_back(kv.second);
-                    } else {
-                        micro_headers.push_back(kv.second);
                     }
                 }
             }

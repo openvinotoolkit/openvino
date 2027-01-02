@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+﻿// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -6,10 +6,6 @@
 #include "intel_gpu/graph/serialization/string_serializer.hpp"
 #include <sstream>
 #include <string>
-
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-#include "micro_utils.hpp"
-#endif
 
 namespace kernel_selector {
 std::string GetStringEnv(const char* varName) {
@@ -617,12 +613,6 @@ void clKernelData::save(cldnn::BinaryOutputBuffer& ob) const {
     }
 
     ob << params.layerID;
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-    ob << micro_kernels.size();
-    for (const auto& microkernel : micro_kernels) {
-        microkernel->save(ob);
-    }
-#endif
 }
 
 void clKernelData::load(cldnn::BinaryInputBuffer& ib) {
@@ -650,17 +640,6 @@ void clKernelData::load(cldnn::BinaryInputBuffer& ib) {
     }
 
     ib >> params.layerID;
-
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-    size_t n_microkernels;
-    ib >> n_microkernels;
-    micro_kernels.clear();
-    for (size_t i = 0; i < n_microkernels; i++) {
-        auto microkernel = std::make_shared<micro::MicroKernelPackage>();
-        microkernel->load(ib);
-        micro_kernels.push_back(microkernel);
-    }
-#endif
 }
 
 void InternalBuffer::save(cldnn::BinaryOutputBuffer& ob) const {

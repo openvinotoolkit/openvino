@@ -80,7 +80,7 @@ static inline uint ov_nv_wg_smem_base(void){
 //   exp(), so a row of large negative logits comes out as NaN.
 // - The in-warp step shuffles with the full mask 0xffffffff even in a partial last warp and folds in the value the
 //   absent lanes yield (0), so when the work-group size is not a multiple of 32, reduce_min (float, int, uint) of
-//   all-positive inputs and reduce_max (int) of all-negative inputs return 0. pa_tt_bounds calls the int ones.
+//   all-positive inputs and reduce_max (int) of all-negative inputs return 0.
 // The float reduce_add is defined here although the runtime's is correct: the runtime adds the per-warp sums into
 // wg_local_store with atom.shared.add.f32, so the order of the float additions, and with it the low bits of the
 // result, depends on the order the warps arrive in; the version here adds them in a fixed order. The int / uint

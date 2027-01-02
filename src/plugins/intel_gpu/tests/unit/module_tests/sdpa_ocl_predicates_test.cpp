@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Host-only truth tables of the sdpa_ocl lane predicates (paged_attention.hpp) and of the test mirror built on them.
@@ -38,19 +38,13 @@ cldnn::device_info make_info(gpu_arch a, bool immad) {
     i.supports_immad = immad;
     return i;
 }
-constexpr bool kOneDnn =
-#ifdef ENABLE_ONEDNN_FOR_GPU
-    true;
-#else
-    false;
-#endif
 }  // namespace
 
 TEST(SdpaOclPredicates, SelectedTruthTable) {
     for (auto a : kArchs) {
         for (bool immad : kBools) {
             SCOPED_TRACE(testing::Message() << "arch=" << static_cast<int>(a) << " immad=" << immad);
-            const bool want = kOneDnn && immad && (sg16_arch(a) || a == gpu_arch::xe_hpg);
+            const bool want = immad && (sg16_arch(a) || a == gpu_arch::xe_hpg);
             EXPECT_EQ(pa::sdpa_ocl_selected(make_info(a, immad)), want);
         }
     }
@@ -63,8 +57,8 @@ TEST(SdpaOclPredicates, Plain3dOkTruthTable) {
                 SCOPED_TRACE(testing::Message() << "arch=" << static_cast<int>(a) << " immad=" << immad << " dev_type=" << static_cast<int>(t));
                 auto info = make_info(a, immad);
                 info.dev_type = t;
-                // The SG16 arms (xe_hpc and Xe2+), discrete or integrated, on the lane's oneDNN / XMX term; not xe_hpg.
-                const bool want = kOneDnn && immad && sg16_arch(a);
+                // The SG16 arms (xe_hpc and Xe2+), discrete or integrated, on the lane's XMX term; not xe_hpg.
+                const bool want = immad && sg16_arch(a);
                 EXPECT_EQ(pa::sdpa_ocl_plain_3d_ok(info), want);
             }
         }
@@ -90,8 +84,8 @@ TEST(SdpaOclPredicates, DecodeReaderAvailableTruthTable) {
     for (auto a : kArchs) {
         for (bool immad : kBools) {
             SCOPED_TRACE(testing::Message() << "arch=" << static_cast<int>(a) << " immad=" << immad);
-            // The SG16 arms only, not xe_hpg (SG8); the lane's oneDNN term.
-            const bool want = kOneDnn && immad && sg16_arch(a);
+            // The SG16 arms only, not xe_hpg (SG8); the lane's XMX term.
+            const bool want = immad && sg16_arch(a);
             EXPECT_EQ(pa::sdpa_ocl_decode_reader_available(make_info(a, immad)), want);
         }
     }
@@ -101,7 +95,7 @@ TEST(SdpaOclPredicates, ExpectedDpasBackendTruthTable) {
     using tests::dpas_backend;
     // sdpa_ocl on its lane, the opt kernels everywhere else.
     const auto oracle = [](gpu_arch a, bool immad) {
-        if (!kOneDnn || !immad)
+        if (!immad)
             return dpas_backend::none;
         if (sg16_arch(a) || a == gpu_arch::xe_hpg)
             return dpas_backend::ocl;
@@ -113,8 +107,6 @@ TEST(SdpaOclPredicates, ExpectedDpasBackendTruthTable) {
             EXPECT_EQ(tests::expected_dpas_backend_for(make_info(a, immad)), oracle(a, immad));
         }
     }
-    if (!kOneDnn)
-        return;
     // Named rows, for readers.
     const auto fn = [](gpu_arch a, bool immad = true) {
         return tests::expected_dpas_backend_for(make_info(a, immad));

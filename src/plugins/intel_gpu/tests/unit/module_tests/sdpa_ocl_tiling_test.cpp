@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Host-only checks of sdpa_ocl_describe_tiling(), the base tilings supported() admits head sizes with: their invariants
@@ -11,12 +11,9 @@
 #include <utility>
 #include <vector>
 
+#include "impls/ocl_v2/sdpa/sdpa_ocl_hpg.hpp"
 #include "test_utils.h"
-#ifdef ENABLE_ONEDNN_FOR_GPU
-#    include "impls/ocl_v2/sdpa/sdpa_ocl_hpg.hpp"
-#endif
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 namespace {
 using cldnn::gpu_arch;
 using namespace ov::intel_gpu::ocl;
@@ -309,4 +306,3 @@ TEST(SdpaOclTiling, HeadSizeBounds) {
         EXPECT_FALSE(sdpa_ocl_describe_tiling(arch, 64, 1024, t));
     }
 }
-#endif  // ENABLE_ONEDNN_FOR_GPU

@@ -1,9 +1,8 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 // clang-format off
-// First, as in sdpa_opt.cpp: intel_gpu/runtime/utils.hpp before it breaks the oneDNN hash includes.
 #include "sdpa_gen_ocl.hpp"
 // clang-format on
 
@@ -348,12 +347,8 @@ DispatchDataFunc SDPAOptGeneratorFinalization::get_dispatch_data_func() const {
                                                          "heads_num",
                                                          "SDPA: invalid non-positive ",
                                                          " in static dispatch");
-#ifdef ENABLE_ONEDNN_FOR_GPU
             const size_t num_of_partitions =
                 ocl_decode_split ? SDPAOclGenerator::decode_partitions(params) : get_partitions_num(params, SDPAStage::FINALIZATION);
-#else
-            const size_t num_of_partitions = get_partitions_num(params, SDPAStage::FINALIZATION);
-#endif
             const size_t head_size_u =
                 ensure_positive_dim(SDPABase::get_effective_v_head_size(params), "head_size", "SDPA: invalid non-positive ", " in static dispatch");
 

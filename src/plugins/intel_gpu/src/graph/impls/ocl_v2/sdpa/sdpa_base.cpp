@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "sdpa_base.hpp"
@@ -240,7 +240,7 @@ std::pair<int64_t, int64_t> SDPABase::get_gqa_params(const kernel_impl_params& p
         return {broadcast_axis, group_size};
     }
     if (params.is_type<paged_attention>()) {
-        // For micro kernel shared between SDPAs and Paged Attention
+        // For the sdpa_ocl kernel shared between SDPAs and Paged Attention
         auto desc = params.typed_desc<paged_attention>();
         int64_t broadcast_axis = -1;
         int64_t group_size = -1;
@@ -486,7 +486,7 @@ JitConstants SDPABase::get_jit_constants(const kernel_impl_params& params) const
         jit.make("NUM_KV_HEADS", k_num_head);
         jit.make("V_HEAD_SIZE", v_head_size);
     } else if (params.is_type<paged_attention>()) {
-        // For micro/sdpa kernel shared between SDPAs and Paged Attention
+        // For the sdpa_ocl kernel shared between SDPAs and Paged Attention
         auto desc = params.typed_desc<paged_attention>();
         jit.make("IS_CAUSAL", true);
         jit.make("K_HEAD_SIZE", desc->k_head_size);

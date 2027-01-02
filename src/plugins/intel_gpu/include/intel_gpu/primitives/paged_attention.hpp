@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -60,12 +60,7 @@ struct paged_attention : public primitive_base<paged_attention> {
 
     // The sdpa_ocl lane (plain SDPA, PA PREFILL/MIXED). immad is needed: the xe_hpg arch also covers MTL (no XMX).
     static bool sdpa_ocl_selected(const device_info& info) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
         return info.supports_immad && info.arch >= gpu_arch::xe_hpg;
-#else
-        (void)info;
-        return false;
-#endif
     }
 
     // Rank-3 plain SDPA (Q/K/V [B, L, E]) on the sdpa_ocl lane for xe_hpc and Xe2+ (docs/sdpa_ocl.md, "Rank-3 plain SDPA"). On xe_hpg

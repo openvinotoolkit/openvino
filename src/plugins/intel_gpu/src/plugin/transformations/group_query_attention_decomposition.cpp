@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -108,7 +108,7 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
         metadata.should_broadcast_kv = false;
         using GQAQuantType = ov::op::internal::GroupQueryAttentionQuantType;
         const auto& key_type = past_key.get_element_type();
-        // Per-channel compressed KV requires the SDPA micro kernel.
+        // Per-channel compressed KV requires the DPAS SDPA kernel (sdpa_ocl).
         metadata.compressed_kv = node->is_kv_quantized() && (kv_cache_bit_width == 8 || metadata.is_int4_kv) && key_type == past_value.get_element_type() &&
                                  is_supported_compressed_kv_type(key_type) && node->get_k_quant_type() == GQAQuantType::PER_CHANNEL &&
                                  node->get_v_quant_type() == GQAQuantType::PER_CHANNEL && m_sdpa_support_immad;
