@@ -22,30 +22,75 @@ namespace {
 void merge_tier(const NodeContext& context,
                 std::optional<Output<Node>>& target,
                 const Output<Node>& candidate,
-                bool candidate_is_scalar = false) {
+                bool candidate_is_scalar = false,
+                bool preserve_dyn_rank = false) {
     if (!target.has_value()) {
         target = candidate;
     } else {
-        const bool preserve_dyn_rank = !candidate_is_scalar &&
-                                       (target->get_partial_shape().rank().is_dynamic() ||
-                                        candidate.get_partial_shape().rank().is_dynamic());
         Output<Node> tmp_rhs = candidate;
         align_eltwise_input_types(context, *target, tmp_rhs, false, candidate_is_scalar);
         if (preserve_dyn_rank) {
-            // Preserve the broadcasted rank across dynamic-rank merges so a later 0-D operand
-            // cannot treat a merged (0-D, >=1-D) pair as 0-D.
+            // Preserve the broadcasted rank across multiple unknown-rank inputs.
             auto pick_lhs = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
             target = context.mark_node(std::make_shared<v1::Select>(pick_lhs, *target, tmp_rhs));
         }
     }
 }
 
-Output<Node> resolve_joint_clamp_target(const NodeContext& context) {
-    // Match PyTorch's 3-tier ResultTypeState (dim tensors > 0-D tensors > Python scalars):
-    // resolve the joint dtype across x, min, and max before converting any operand.
+Output<Node> resolve_tier_group(const NodeContext& context, const OutputVector& inputs) {
     std::optional<Output<Node>> dim_target;
-    std::optional<Output<Node>> dyn_target;
     std::optional<Output<Node>> zero_target;
+    OutputVector dyn_inputs;
+
+    for (const auto& val : inputs) {
+        const auto rank = val.get_partial_shape().rank();
+        if (rank.is_dynamic()) {
+            dyn_inputs.push_back(val);
+        } else if (rank.get_length() == 0) {
+            merge_tier(context, zero_target, val);
+        } else {
+            merge_tier(context, dim_target, val);
+        }
+    }
+
+    // Fold static 0-D tensors first, then unknown-rank tensors (preserving a single
+    // unknown-rank input's own rank before merging with static >=1-D tensors), then
+    // static >=1-D tensors.
+    std::optional<Output<Node>> joint = zero_target;
+    for (size_t i = 0; i < dyn_inputs.size(); ++i) {
+        auto lhs = dyn_inputs[i];
+        if (!joint.has_value()) {
+            joint = lhs;
+        } else if (i == 0) {
+            Output<Node> rhs = *joint;
+            align_eltwise_input_types(context, lhs, rhs, false, false);
+            joint = lhs;
+        } else {
+            merge_tier(context, joint, lhs, false, true);
+        }
+    }
+    if (dim_target.has_value()) {
+        if (!joint.has_value()) {
+            joint = dim_target;
+        } else {
+            auto lhs = *dim_target;
+            Output<Node> rhs = *joint;
+            align_eltwise_input_types(context, lhs, rhs, false, false);
+            joint = lhs;
+        }
+    }
+    return *joint;
+}
+
+Output<Node> resolve_joint_clamp_target(const NodeContext& context) {
+    // Match PyTorch's ResultTypeState (dim tensors > 0-D tensors > Python scalars, with
+    // higher numeric categories winning regardless of rank). Grouping tensor operands by
+    // numeric category before resolving unknown-rank tiers prevents a higher-rank lower-category
+    // tensor (e.g. rank-1 int32) from leaking rank onto an unknown-rank floating tensor.
+    OutputVector real_inputs;
+    OutputVector int_inputs;
+    OutputVector bool_inputs;
+    OutputVector dyn_type_inputs;
     std::optional<Output<Node>> scalar_target;
 
     const size_t num_inputs = std::min<size_t>(context.get_input_size(), 3);
@@ -57,25 +102,67 @@ Output<Node> resolve_joint_clamp_target(const NodeContext& context) {
         if (is_python_scalar_input(context, i)) {
             merge_tier(context, scalar_target, val);
         } else {
-            const auto rank = val.get_partial_shape().rank();
-            if (rank.is_dynamic()) {
-                merge_tier(context, dyn_target, val);
-            } else if (rank.get_length() == 0) {
-                merge_tier(context, zero_target, val);
+            const auto& et = val.get_element_type();
+            if (et.is_dynamic()) {
+                dyn_type_inputs.push_back(val);
+            } else if (et.is_real()) {
+                real_inputs.push_back(val);
+            } else if (et == element::boolean) {
+                bool_inputs.push_back(val);
             } else {
-                merge_tier(context, dim_target, val);
+                int_inputs.push_back(val);
             }
         }
     }
 
-    std::optional<Output<Node>> joint = dim_target;
-    if (dyn_target.has_value()) {
-        merge_tier(context, joint, *dyn_target);
+    const OutputVector* best_known = nullptr;
+    for (const auto* group : {&real_inputs, &int_inputs, &bool_inputs}) {
+        if (!group->empty()) {
+            best_known = group;
+            break;
+        }
     }
-    if (zero_target.has_value()) {
-        merge_tier(context, joint, *zero_target);
+
+    const auto is_dyn_rank = [](const Output<Node>& v) {
+        return v.get_partial_shape().rank().is_dynamic();
+    };
+    const auto is_static_dim = [](const Output<Node>& v) {
+        const auto rank = v.get_partial_shape().rank();
+        return rank.is_static() && rank.get_length() > 0;
+    };
+    const bool has_dyn_rank = (best_known && std::any_of(best_known->begin(), best_known->end(), is_dyn_rank)) ||
+                              std::any_of(dyn_type_inputs.begin(), dyn_type_inputs.end(), is_dyn_rank);
+    const size_t dyn_type_dyn_rank_count = std::count_if(dyn_type_inputs.begin(), dyn_type_inputs.end(), is_dyn_rank);
+    const bool has_static_dim = (best_known && std::any_of(best_known->begin(), best_known->end(), is_static_dim)) ||
+                                std::any_of(dyn_type_inputs.begin(), dyn_type_inputs.end(), is_static_dim);
+    // Real tensors already have the highest non-complex category, so unknown-type operands
+    // cannot outrank them by category when no static >=1-D operand can mix with a dynamic-rank
+    // unknown-type operand.
+    const bool combine_real = best_known == &real_inputs &&
+                              (dyn_type_dyn_rank_count == 0 || (dyn_type_dyn_rank_count == 1 && !has_static_dim));
+
+    std::optional<Output<Node>> joint;
+    if (!has_dyn_rank || combine_real) {
+        // When safe from cross-category rank leaks, resolve known-category and unknown-type
+        // inputs together in one tier group.
+        OutputVector combined = best_known ? *best_known : OutputVector{};
+        combined.insert(combined.end(), dyn_type_inputs.begin(), dyn_type_inputs.end());
+        if (!combined.empty()) {
+            joint = resolve_tier_group(context, combined);
+        }
+    } else {
+        // Otherwise keep known-category and unknown-type groups separate so a lower-category
+        // tensor cannot leak its rank onto a higher-category unknown tensor. Note: cases with
+        // >=2 unknown-type operands and a dynamic-rank operand outside the combine_real subset
+        // cannot be represented exactly with binary ConvertPromoteTypes ops alone.
+        if (best_known) {
+            joint = resolve_tier_group(context, *best_known);
+        }
+        if (!dyn_type_inputs.empty()) {
+            merge_tier(context, joint, resolve_tier_group(context, dyn_type_inputs));
+        }
     }
-    if (scalar_target.has_value()) {
+    if (scalar_target.has_value() && real_inputs.empty()) {
         merge_tier(context, joint, *scalar_target, joint.has_value());
     }
     FRONT_END_OP_CONVERSION_CHECK(joint.has_value(), "Clamp operation requires at least one non-None input.");
