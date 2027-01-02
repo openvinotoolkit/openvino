@@ -3393,7 +3393,8 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
                                         bool gqa_decomp = false,
                                         const ov::element::Type& zp_et_in = ov::element::dynamic,
                                         bool causal_lower_right = false,
-                                        bool dynamic_shapes = false) {
+                                        bool dynamic_shapes = false,
+                                        bool check_sdpa_ref = false) {
     // The compressed KV path has to work for f16 and bf16 Q/K/V as well. bf16 scales/zero-points are
     // stored as raw ushorts, so the SDPA kernels have to decode them instead of using the storage type.
     constexpr bool is_bf16 = std::is_same_v<T, ov::bfloat16>;
@@ -3647,6 +3648,10 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
 
     if (!per_channel) {
         check_output(make_opt_output(true, ""), "sdpa_opt");
+        // With the DPAS kernel off, SDPARef takes an asymmetric planar cache, as it does any op the DPAS check refuses.
+        if (check_sdpa_ref) {
+            check_output(make_opt_output(false, "sdpa_ref"), "sdpa_ref");
+        }
         return;
     }
     if (per_channel_dpas) {
@@ -3825,19 +3830,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_bf16_per_token,
 // f16 queries on a per-token int4 cache, static and dynamic shapes. sdpa_ocl never runs a per-token int4 cache
 // (SDPAOptImpl::execute()), so the ctor must stage the opt stages for it, not the sdpa_ocl ones: a static prefill with only
 // the sdpa_ocl multi-token stage staged crashed. The cache is asymmetric, as KVCacheCompression makes it: sdpa_ocl refuses a
-// symmetric one anyway (SDPAOclGenerator::supported()). A one-query step is lower-right causal, so it sees every key.
+// symmetric one anyway (SDPAOclGenerator::supported()). SDPARef has to read it too: it takes the cache without XMX and where
+// the DPAS check refuses the op. A one-query step is lower-right causal, so it sees every key.
 struct sdpa_gpu_compressed_kv_int4_per_token_test : public sdpa_gpu_compressed_kv_test_base {};
 
 TEST_P(sdpa_gpu_compressed_kv_int4_per_token_test, compare_with_gpu_dequantized_reference) {
-    // Without XMX, KVCacheCompression interleaves the scales and zero points, so no model builds this planar cache there:
-    // SDPAOpt refuses it, and SDPARef reads a 4-bit cache only per channel.
-    if (!get_test_engine().get_device_info().supports_immad) {
-        GTEST_SKIP() << "non-XMX device: a planar asymmetric KV cache is built on XMX devices only";
-    }
     const auto& p = GetParam();
     for (const bool dynamic_shapes : {false, true}) {
         SCOPED_TRACE(dynamic_shapes ? "dynamic shapes" : "static shapes");
-        run_compressed_kv_sdpa_test<ov::float16>(p, kv_quant_granularity::per_token, false, ov::element::dynamic, p.sequence_length_q == 1, dynamic_shapes);
+        run_compressed_kv_sdpa_test<ov::float16>(p,
+                                                 kv_quant_granularity::per_token,
+                                                 false,
+                                                 ov::element::dynamic,
+                                                 p.sequence_length_q == 1,
+                                                 dynamic_shapes,
+                                                 true);
     }
 }
 

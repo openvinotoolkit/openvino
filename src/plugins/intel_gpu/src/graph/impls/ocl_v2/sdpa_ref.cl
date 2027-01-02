@@ -178,10 +178,10 @@ inline uint FUNC(get_bt_index_value)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uin
 #endif
 
 #define APPLY_SCALE_TO_QUERY 1
-// A per-channel 4-bit cache (the GQA decomposition's) holds two channels per byte, the even one in the low nibble: K/V
-// are indexed at channel / 2 and the nibble is unpacked (i4: two's complement). INPUT1_SIZE_X is head_size / 2 there.
-#define PER_CHANNEL_INT4 (IS_KV_COMPRESSED && COMPRESSED_PER_CHANNEL && IS_INT4_COMPRESSED)
-#if PER_CHANNEL_INT4
+// A 4-bit cache, per channel (the GQA decomposition's) or per token, holds two channels per byte, the even one in the low
+// nibble: K/V are indexed at channel / 2 and the nibble is unpacked (i4: two's complement). INPUT1_SIZE_X is head_size / 2 there.
+#define KV_INT4 (IS_KV_COMPRESSED && IS_INT4_COMPRESSED)
+#if KV_INT4
     #define KV_INT4_VALUE(packed, ch) \
         (IS_INT4_SIGNED ? ((int)(((uint)(uchar)(packed) >> (((ch) & 1) * 4)) & 0xFu) ^ 8) - 8 : (int)(((uint)(uchar)(packed) >> (((ch) & 1) * 4)) & 0xFu))
 #endif
@@ -244,7 +244,7 @@ KERNEL(sdpa_ref)(
     const OUTPUT_COMPUTE_T scale_val = *scale;
 #elif defined(STATIC_SCALE_VALUE)
     const OUTPUT_COMPUTE_T scale_val = TO_OUTPUT_COMPUTE_T(STATIC_SCALE_VALUE);
-#elif PER_CHANNEL_INT4
+#elif KV_INT4
     const OUTPUT_COMPUTE_T scale_val = OUTPUT_COMPUTE_VAL_ONE / sqrt(TO_OUTPUT_COMPUTE_T(K_HEAD_SIZE));
 #else
     const OUTPUT_COMPUTE_T scale_val = OUTPUT_COMPUTE_VAL_ONE / sqrt(TO_OUTPUT_COMPUTE_T(INPUT1_SIZE_X));
@@ -262,7 +262,7 @@ KERNEL(sdpa_ref)(
 #else
                 uint b_idx = b0;
 #endif
-#if PER_CHANNEL_INT4
+#if KV_INT4
                 uint key_offset = FUNC_CALL(get_input1_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1, 0, 0, s, h / 2);
 #else
                 uint key_offset = FUNC_CALL(get_input1_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1, 0, 0, s, h);
@@ -286,7 +286,7 @@ KERNEL(sdpa_ref)(
 #else
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = 0;
 #endif
-#if PER_CHANNEL_INT4
+#if KV_INT4
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE k_val = (KV_INT4_VALUE(k_val_packed, h) - comp_zp) * comp_scale;
 #else
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE k_val = (k_val_packed - comp_zp) * comp_scale;
@@ -390,7 +390,7 @@ KERNEL(sdpa_ref)(
 #else
         uint b_idx = b0;
 #endif
-#if PER_CHANNEL_INT4
+#if KV_INT4
         uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1, 0, 0, s, head_size_idx / 2);
 #else
         uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1, 0, 0, s, head_size_idx);
@@ -408,7 +408,7 @@ KERNEL(sdpa_ref)(
 #else
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = 0;
 #endif
-#if PER_CHANNEL_INT4
+#if KV_INT4
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE value = (KV_INT4_VALUE(value_packed, head_size_idx) - comp_zp) * comp_scale;
 #else
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE value = (value_packed - comp_zp) * comp_scale;
