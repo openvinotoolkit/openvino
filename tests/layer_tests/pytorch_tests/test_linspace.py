@@ -1,4 +1,4 @@
-# Copyright (C) 2018-2026 Intel Corporation
+# Copyright (C) 2018-2027 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
 import platform
@@ -92,3 +92,31 @@ class TestLinspace(PytorchLayerTest):
             ir_version,
             kwargs_to_prepare_input={"end": end, "start": start, "steps": steps}
         )
+
+
+class TestLinspaceScalarArgs(PytorchLayerTest):
+    def _prepare_input(self):
+        return (self.random.randn(1),)
+
+    def create_model(self, start, end, steps, dtype):
+        class aten_linspace_scalar_args(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.start = start
+                self.end = end
+                self.steps = steps
+                self.dtype = dtype
+
+            def forward(self, x):
+                return torch.linspace(self.start, self.end, self.steps, dtype=self.dtype), x
+
+        return aten_linspace_scalar_args(), "aten::linspace"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64, torch.int32, torch.int64, torch.int8])
+    @pytest.mark.parametrize("start,end,steps", [(0, 10, 4), (-2, 1, 5), (1.25, -5.5, 5), (2, 2, 1)])
+    def test_linspace_scalar_args(self, start, end, steps, dtype, ie_device, precision, ir_version):
+        self._test(*self.create_model(start, end, steps, dtype), ie_device, precision, ir_version,
+                   freeze_model=False)
