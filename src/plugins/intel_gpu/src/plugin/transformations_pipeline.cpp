@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -112,6 +112,7 @@
 #include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
 #include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
+#include "plugin/transformations/decompose_cum_sum.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
@@ -1427,6 +1428,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // This runs right before "CommonOptimizations",
         // whose ConstantFolding folds the mask away when indices and depth are constants.
         manager.register_pass<ov::intel_gpu::DecomposeOneHotNonConstValues>();
+        // Integer CumSum runs on the O(N^2) cum_sum_ref kernel, so long axes are split into a blocked scan.
+        manager.register_pass<ov::intel_gpu::DecomposeCumSum>();
 
         // Fuse dynamic padding before CommonOptimizations decomposes its shape arithmetic.
         manager.register_pass<ov::intel_gpu::DynamicSamePaddingFusion>();
