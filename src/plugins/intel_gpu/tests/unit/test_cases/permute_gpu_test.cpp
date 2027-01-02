@@ -26,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <type_traits>
 
@@ -3097,6 +3098,97 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
     }
 }
 
+struct FYAxesStaticExtra {
+    std::optional<padding> pad_input;
+    std::optional<padding> pad_scale;
+    std::optional<padding> pad_output;
+    // The output shape by default.
+    std::optional<ov::Shape> scale_shape;
+};
+
+// Checks the output of a static F-Y swap and whether permute_f_y_axes runs it.
+template <typename T>
+void test_permute_f_y_axes_static(const ov::Shape& shape, bool fuse_multiply, bool expect_f_y_axes, const FYAxesStaticExtra& extra = {}) {
+    SCOPED_TRACE(::testing::Message() << "static shape " << shape << ", type " << ov::element::from<T>());
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto dt = ov::element::from<T>();
+    const auto fmt = format::bfyx;
+    const std::vector<uint16_t> order{0, 2, 1, 3};
+    const ov::Shape out_shape{shape[0], shape[2], shape[1], shape[3]};
+    const ov::Shape scale_shape = extra.scale_shape.value_or(out_shape);
+
+    topology topology;
+    std::map<primitive_id, std::vector<T>> data;
+    std::map<primitive_id, memory::ptr> memories;
+    const auto add_input = [&](const primitive_id& id, const ov::Shape& input_shape, int range, const std::optional<padding>& pad) {
+        memories[id] = engine.allocate_memory(layout{ov::PartialShape(input_shape), dt, fmt});
+        data[id] = std::is_integral<T>::value ? rg.generate_random_1d<T>(memories[id]->count(), 0, 100, 1)
+                                              : rg.generate_random_1d<T>(memories[id]->count(), -range, range);
+        set_values(memories[id], data[id]);
+        topology.add(input_layout(id, memories[id]->get_layout()));
+        if (!pad) {
+            return id;
+        }
+        auto padded = reorder(id + "_padded", input_info(id), fmt, dt);
+        padded.output_paddings = {*pad};
+        topology.add(padded);
+        return id + "_padded";
+    };
+    auto permute_prim = permute("permute", input_info(add_input("input", shape, 8, extra.pad_input)), order);
+    if (extra.pad_output) {
+        permute_prim.output_paddings = {*extra.pad_output};
+    }
+    topology.add(permute_prim);
+    if (fuse_multiply) {
+        topology.add(eltwise("mul", input_info("permute"), input_info(add_input("scale", scale_shape, 2, extra.pad_scale)), eltwise_mode::prod));
+    }
+    topology.add(reorder("out", input_info(fuse_multiply ? "mul" : "permute"), fmt, dt));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    for (const auto& [id, memory] : memories) {
+        network.set_input_data(id, memory);
+    }
+    auto outputs = network.execute();
+
+    // Find the permute by type: it takes the id of the output reorder when they are merged.
+    size_t permutes = 0;
+    for (const auto& id : network.get_executed_primitive_ids()) {
+        const auto inst = network.get_primitive(id);
+        if (inst->get_node().is_type<permute>()) {
+            ++permutes;
+            EXPECT_EQ(inst->get_impl()->get_kernel_name() == "permute_f_y_axes", expect_f_y_axes) << inst->get_impl()->get_kernel_name();
+            EXPECT_EQ(inst->get_node().has_fused_primitives(), fuse_multiply);
+        }
+    }
+    ASSERT_EQ(permutes, 1u);
+
+    const auto& input = data["input"];
+    const auto& scale = data["scale"];
+    const auto in_strides = ov::row_major_strides(shape);
+    const auto out_strides = ov::row_major_strides(out_shape);
+    const auto scale_strides = ov::row_major_strides(scale_shape);
+    cldnn::mem_lock<T, mem_lock_type::read> output_ptr(outputs.at("out").get_memory(), get_test_stream());
+    for (size_t out_idx = 0; out_idx < ov::shape_size(out_shape); ++out_idx) {
+        size_t in_idx = 0;
+        size_t scale_idx = 0;
+        for (size_t d = 0; d < out_shape.size(); ++d) {
+            const size_t idx = out_idx / out_strides[d] % out_shape[d];
+            in_idx += idx * in_strides[order[d]];
+            scale_idx += (scale_shape[d] == 1 ? 0 : idx) * scale_strides[d];
+        }
+        if (!fuse_multiply) {
+            ASSERT_EQ(output_ptr[out_idx], input[in_idx]) << "out_idx " << out_idx;
+            continue;
+        }
+        const float product = static_cast<float>(input[in_idx]) * static_cast<float>(scale[scale_idx]);
+        ASSERT_EQ(output_ptr[out_idx], static_cast<T>(product)) << "out_idx " << out_idx;
+    }
+}
+
 template <typename T>
 void test_permute_f_y_axes_dynamic_all(bool fuse_multiply) {
     // Y dynamic, F a multiple of the tile (LFM3-VL conv block, second Transpose).
@@ -3287,6 +3379,66 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_padded_vector_axis) {
         return ov::Shape{out[0], out[1], out[2], 1};
     };
     test_permute_f_y_axes_padded_operand("broadcast_x", x_dyn_shape, x_shapes, broadcast_x);
+}
+
+TEST(permute_gpu_static, f_y_axes_not_used_for_padded_x) {
+    for (const auto& shape : std::vector<ov::Shape>{{2, 16, 32, 1}, {2, 8, 24, 1}, {2, 18, 34, 1}}) {
+        for (const auto& pad : {padding({0, 0, 0, 0}, {0, 0, 0, 3}), padding({0, 0, 0, 1}, {0, 0, 0, 2})}) {
+            FYAxesStaticExtra padded_input;
+            padded_input.pad_input = pad;
+            test_permute_f_y_axes_static<float>(shape, false, false, padded_input);
+            test_permute_f_y_axes_static<ov::float16>(shape, false, false, padded_input);
+            test_permute_f_y_axes_static<int8_t>(shape, false, false, padded_input);
+            FYAxesStaticExtra padded_output;
+            padded_output.pad_output = pad;
+            test_permute_f_y_axes_static<ov::float16>(shape, false, false, padded_output);
+        }
+    }
+    // These paddings keep the vectors contiguous.
+    FYAxesStaticExtra padded_rows;
+    padded_rows.pad_input = padding({0, 1, 1, 0}, {0, 1, 1, 0});
+    test_permute_f_y_axes_static<float>({2, 16, 32, 1}, false, true, padded_rows);
+    FYAxesStaticExtra padded_copy;
+    padded_copy.pad_input = padding({0, 0, 0, 1}, {0, 0, 0, 2});
+    test_permute_f_y_axes_static<float>({2, 16, 32, 8}, false, true, padded_copy);
+}
+
+// Fused operands are loaded as vectors, so they have to be contiguous and aligned.
+TEST(permute_gpu_static, f_y_axes_fused_padded_operand) {
+    struct Variant {
+        std::string name;
+        ov::Shape shape;
+        padding pad;
+        bool broadcast;  // along the vector axis
+        bool expect_f_y_axes;
+    };
+    const ov::Shape y_shape{2, 16, 32, 1};  // vectors along Y
+    const ov::Shape x_shape{2, 16, 32, 8};  // vectors along X
+    const std::vector<Variant> variants = {
+        {"x == 1, X padding", y_shape, padding({0, 0, 0, 0}, {0, 0, 0, 3}), false, false},
+        {"x == 1, offset 1 along Y", y_shape, padding({0, 0, 1, 0}, {0, 0, 3, 0}), false, false},
+        {"x == 1, row pitch 17", y_shape, padding({0, 0, 0, 0}, {0, 0, 1, 0}), false, false},
+        {"x == 1, offset 4 along Y", y_shape, padding({0, 0, 4, 0}, {0, 0, 0, 0}), false, true},
+        {"x == 1, F padding", y_shape, padding({0, 1, 0, 0}, {0, 1, 0, 0}), false, true},
+        {"x == 1, broadcast along Y", y_shape, padding({0, 0, 1, 0}, {0, 0, 1, 1}), true, true},
+        {"x > 1, offset 1 along X", x_shape, padding({0, 0, 0, 1}, {0, 0, 0, 3}), false, false},
+        {"x > 1, vectors of 2, offset 1 along X", {2, 16, 32, 2}, padding({0, 0, 0, 1}, {0, 0, 0, 1}), false, false},
+        {"x > 1, row pitch 9", x_shape, padding({0, 0, 0, 0}, {0, 0, 0, 1}), false, false},
+        {"x > 1, offset 4 along X", x_shape, padding({0, 0, 0, 4}, {0, 0, 0, 4}), false, true},
+        {"x > 1, Y padding", x_shape, padding({0, 0, 1, 0}, {0, 0, 1, 0}), false, true},
+        {"x > 1, broadcast along X", x_shape, padding({0, 0, 0, 1}, {0, 0, 0, 1}), true, true},
+    };
+    for (const auto& v : variants) {
+        SCOPED_TRACE(v.name);
+        FYAxesStaticExtra extra;
+        extra.pad_scale = v.pad;
+        if (v.broadcast) {
+            extra.scale_shape = ov::Shape{v.shape[0], v.shape[2], v.shape[1], v.shape[3]};
+            (*extra.scale_shape)[v.shape[3] == 1 ? 2 : 3] = 1;
+        }
+        test_permute_f_y_axes_static<float>(v.shape, true, v.expect_f_y_axes, extra);
+        test_permute_f_y_axes_static<ov::float16>(v.shape, true, v.expect_f_y_axes, extra);
+    }
 }
 
 namespace {
