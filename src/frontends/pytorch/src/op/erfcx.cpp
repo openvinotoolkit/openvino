@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -31,9 +31,11 @@ OutputVector translate_erfcx(const NodeContext& context) {
     // For z = |x| (Numerical Recipes erfc fit with exp(-z^2) removed):
     // erfcx(z) = t * exp(P(t)), t = 1 / (1 + 0.5 * z)
     auto z = context.mark_node(std::make_shared<v0::Abs>(x));
-    auto half_z = context.mark_node(std::make_shared<v1::Multiply>(constant(0.5), z));
-    auto denom = context.mark_node(std::make_shared<v1::Add>(constant(1.0), half_z));
-    auto t = context.mark_node(std::make_shared<v1::Divide>(constant(1.0), denom));
+    auto half = constant(0.5);
+    auto one = constant(1.0);
+    auto half_z = context.mark_node(std::make_shared<v1::Multiply>(half, z));
+    auto denom = context.mark_node(std::make_shared<v1::Add>(one, half_z));
+    auto t = context.mark_node(std::make_shared<v1::Divide>(one, denom));
 
     // Horner evaluation, highest order coefficient first
     Output<Node> poly = constant(0.17087277);
@@ -47,7 +49,8 @@ OutputVector translate_erfcx(const NodeContext& context) {
                            1.00002368,
                            -1.26551223}) {
         auto product = context.mark_node(std::make_shared<v1::Multiply>(poly, t));
-        poly = context.mark_node(std::make_shared<v1::Add>(product, constant(c)));
+        auto coefficient = constant(c);
+        poly = context.mark_node(std::make_shared<v1::Add>(product, coefficient));
     }
     auto exp_poly = context.mark_node(std::make_shared<v0::Exp>(poly));
     auto positive = context.mark_node(std::make_shared<v1::Multiply>(t, exp_poly));
@@ -55,10 +58,12 @@ OutputVector translate_erfcx(const NodeContext& context) {
     // Reflection for x < 0: erfcx(x) = 2 * exp(x^2) - erfcx(-x)
     auto square = context.mark_node(std::make_shared<v1::Multiply>(x, x));
     auto exp_square = context.mark_node(std::make_shared<v0::Exp>(square));
-    auto twice = context.mark_node(std::make_shared<v1::Multiply>(constant(2.0), exp_square));
+    auto two = constant(2.0);
+    auto twice = context.mark_node(std::make_shared<v1::Multiply>(two, exp_square));
     auto negative = context.mark_node(std::make_shared<v1::Subtract>(twice, positive));
 
-    auto is_non_negative = context.mark_node(std::make_shared<v1::GreaterEqual>(x, constant(0.0)));
+    auto zero = constant(0.0);
+    auto is_non_negative = context.mark_node(std::make_shared<v1::GreaterEqual>(x, zero));
     auto y = context.mark_node(std::make_shared<v1::Select>(is_non_negative, positive, negative));
 
     if (!context.input_is_none(1)) {
