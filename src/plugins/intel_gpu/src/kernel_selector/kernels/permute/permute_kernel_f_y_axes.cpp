@@ -39,6 +39,10 @@ bool Is3DTranspose(const permute_params& params) {
     return params.inputs[0].X().v > 1 && params.inputs[0].GetLayout() != DataLayout::bfyx;
 }
 
+bool HasXPadding(const DataTensor& t) {
+    return t.X().pad.is_dynamic || t.X().pad.Total() != 0;
+}
+
 size_t GetFeatureBlockSize(const permute_params& params) {
     return std::min(GetDivisor(params.inputs[0].Feature().v), GetDivisor(params.inputs[0].Y().v));
 }
@@ -94,6 +98,34 @@ size_t GetTileWidth(const permute_params& params) {
 
 size_t GetTileSize(const permute_params& params) {
     return std::min(GetTileHeight(params), GetTileWidth(params));
+}
+
+size_t GetVectorSize(const permute_params& params) {
+    return std::min(IsSimpleMemCopyOperation(params) ? GetTileWidth(params) : GetTileSize(params), static_cast<size_t>(4));
+}
+
+// Static version of GetFusedVecLoadCondition.
+bool CanLoadFusedVec(const permute_params& params) {
+    const size_t vector_size = GetVectorSize(params);
+    const bool vec_axis_is_y = params.inputs[0].X().v == 1;
+    for (const auto& fused_op : params.fused_ops) {
+        for (const auto& tensor : fused_op.tensors) {
+            const auto vec_dim = vec_axis_is_y ? tensor.Y() : tensor.X();
+            if (vec_dim.v == 1) {
+                continue;  // read as a scalar
+            }
+            if (!tensor.SimpleLayout() || vec_dim.pitch != 1 || tensor.GetFirstElementOffset() % vector_size != 0) {
+                return false;
+            }
+            // Every row has to start aligned too.
+            for (const auto& dim : tensor.GetDims()) {
+                if (dim.v != 1 && dim.pitch != 1 && dim.pitch % vector_size != 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 // Condition, in terms of the output indices b, f, y and x of one vector, under which FUSED_OPS_VEC may load the fused
@@ -173,7 +205,7 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
 
     const size_t tile_width = GetTileWidth(params);
     const size_t tile_size = GetTileSize(params);
-    const size_t vector_size = IsSimpleMemCopyOperation(params) ? std::min(tile_width, static_cast<size_t>(4)): std::min(tile_size, static_cast<size_t>(4));
+    const size_t vector_size = GetVectorSize(params);
     const size_t j_times = IsSimpleMemCopyOperation(params) ? tile_width / vector_size : tile_size / vector_size;
     const size_t feature_block_size = GetFeatureBlockSize(params);
     jit.AddConstant(MakeJitConstant("BLOCK_SIZE", tile_width));
@@ -282,10 +314,7 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
         // With x == 1 the tile reads and writes VEC_SIZE contiguous Y elements, which X padding would break.
-        const auto has_x_padding = [](const DataTensor& t) {
-            return t.X().pad.is_dynamic || t.X().pad.Total() != 0;
-        };
-        if (in.X().v == 1 && (has_x_padding(in) || has_x_padding(out))) {
+        if (in.X().v == 1 && (HasXPadding(in) || HasXPadding(out))) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
         // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
@@ -320,8 +349,16 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
-    // Accept only supported blocked layouts and SIMD sizes.
-    if (!SimpleLayout(in_layout)) {
+    if (SimpleLayout(in_layout)) {
+        // With x == 1 the vectors are along Y, and X padding would break them.
+        if (in.X().v == 1 && (HasXPadding(in) || HasXPadding(out))) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        if (!CanLoadFusedVec(params)) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+    } else {
+        // Accept only supported blocked layouts and SIMD sizes.
         const auto feature_block_size = GetFeatureBlockSize(params);
         const auto tile_size = GetTileSize(params);
         const auto subgroup_size = Is3DTranspose(params) ? feature_block_size : tile_size;
