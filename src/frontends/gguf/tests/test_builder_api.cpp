@@ -577,7 +577,10 @@ TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
 
         auto translators = get_supported_ops();
         std::map<std::string, size_t> calls;
-        for (const std::string op : {"GGML_OP_DSV4_HC_PRE",
+        for (const std::string op : {"GGML_OP_REPEAT",
+                                     "GGML_OP_MEAN",
+                                     "GGUF_OP_ATTENTION_KEY_LENGTH",
+                                     "GGML_OP_DSV4_HC_PRE",
                                      "GGML_OP_DSV4_HC_POST",
                                      "GGML_OP_GATED_DELTA_NET",
                                      "GGUF_OP_QSA_INDEXER",
@@ -592,6 +595,9 @@ TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
         const auto definition = registry.find(env.context.metadata);
         ASSERT_TRUE(definition);
         const auto model = convert(definition->factory(env.context)->build());
+        EXPECT_EQ(calls["GGML_OP_REPEAT"], 1u);
+        EXPECT_EQ(calls["GGML_OP_MEAN"], 1u);
+        EXPECT_EQ(calls["GGUF_OP_ATTENTION_KEY_LENGTH"], 1u);
         EXPECT_EQ(calls["GGML_OP_DSV4_HC_PRE"], 4u);
         EXPECT_EQ(calls["GGML_OP_DSV4_HC_POST"], 4u);
         EXPECT_EQ(calls["GGML_OP_GATED_DELTA_NET"], 1u);

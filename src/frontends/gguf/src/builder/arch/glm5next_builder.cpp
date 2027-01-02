@@ -6,17 +6,17 @@
 //   per layer:  hc_pre -> RMSNorm -> KDA (linear) or nope MLA with k-pool DSA selection -> hc_post
 //               hc_pre -> RMSNorm -> dense SwiGLU (lead layers) or sigmoid MoE + shared expert -> hc_post
 //   head:       mean over streams -> RMSNorm -> lm_head
-// The NextN (MTP) block is not built. Weight matmuls, norms, the short convs, the delta-rule scan and the FFN
-// blocks go through the shared GGML-op translators; the stream mixing, the KDA gate algebra, MLA attention and
-// the DSA selection mask are emitted as OpenVINO ops directly.
+// The NextN (MTP) block is not built. Keep computations in the shared converters so that
+// conversion extensions can override them, including the stream mixing and attention paths.
 
 #include "glm5next_builder.hpp"
 
 #include <cmath>
-#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/blocks/common.hpp"
@@ -24,41 +24,7 @@
 #include "builder/decoder_config.hpp"
 #include "builder/decoder_metadata.hpp"
 #include "builder/graph_emitter.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/divide.hpp"
-#include "openvino/op/equal.hpp"
-#include "openvino/op/gather.hpp"
-#include "openvino/op/greater.hpp"
-#include "openvino/op/greater_eq.hpp"
-#include "openvino/op/less_eq.hpp"
-#include "openvino/op/logical_and.hpp"
-#include "openvino/op/logical_or.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/maximum.hpp"
-#include "openvino/op/minimum.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/one_hot.hpp"
-#include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/range.hpp"
-#include "openvino/op/reduce_max.hpp"
-#include "openvino/op/reduce_mean.hpp"
-#include "openvino/op/relu.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/select.hpp"
-#include "openvino/op/shape_of.hpp"
-#include "openvino/op/sigmoid.hpp"
-#include "openvino/op/softmax.hpp"
-#include "openvino/op/subtract.hpp"
-#include "openvino/op/tile.hpp"
-#include "openvino/op/topk.hpp"
-#include "openvino/op/transpose.hpp"
-#include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/util/op_types.hpp"
 
 namespace ov::frontend::gguf {
 namespace {
@@ -66,24 +32,7 @@ namespace {
 using ov::element::f32;
 using ov::element::i32;
 using ov::element::i64;
-using Out = ov::Output<ov::Node>;
 constexpr int64_t D = -1;
-
-Out ci64(const std::vector<int64_t>& v) {
-    return ov::op::v0::Constant::create(i64, {v.size()}, v);
-}
-Out cf32(float v) {
-    return ov::op::v0::Constant::create(f32, {}, {v});
-}
-Out reshape(const Out& x, const std::vector<int64_t>& shape) {
-    return std::make_shared<ov::op::v1::Reshape>(x, ci64(shape), true);
-}
-Out transpose(const Out& x, const std::vector<int64_t>& order) {
-    return std::make_shared<ov::op::v1::Transpose>(x, ci64(order));
-}
-Out to_f32(const Out& x) {
-    return x.get_element_type() == f32 ? x : Out(std::make_shared<ov::op::v0::Convert>(x, f32));
-}
 
 class Glm5NextBuilder : public ModelBuilder {
 public:
@@ -120,25 +69,31 @@ public:
         m_emit.value(embd).get_node_shared_ptr()->get_rt_info()["gguf.token_embedding"] = true;
 
         // streams h [1, T, hc * E]
-        Out h = std::make_shared<ov::op::v0::Tile>(reshape(val(embd), {1, -1, m_cfg.n_embd}), ci64({1, 1, m_hc}));
+        const auto rows = blocks::reshape(m_emit, embd, {1, -1, m_cfg.n_embd}, "hc_rows");
+        auto h =
+            m_emit.add_op("GGML_OP_REPEAT", "hc_streams", {rows}, 0, {{"repeats", std::vector<int64_t>{1, 1, m_hc}}});
 
         for (int il = 0; il < m_cfg.n_layer; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
             Mix mix = hc_pre(h, p, "attn");
             auto x = blocks::rms_norm(m_emit, mix.y, p + "attn_norm.weight", p + "attn_norm", m_cfg.rms_eps);
             const auto sub = m_is_mla[il] ? mla(il, x) : kda(il, x);
-            h = hc_post(val(sub), h, mix);
+            h = hc_post(sub, h, mix);
 
             mix = hc_pre(h, p, "ffn");
             x = blocks::rms_norm(m_emit, mix.y, p + "ffn_norm.weight", p + "ffn_norm", m_cfg.rms_eps);
             const auto ffn =
                 m_cfg.layer_is_moe(il) ? blocks::moe_ffn(m_emit, m_cfg, p, x) : blocks::dense_ffn(m_emit, m_cfg, p, x);
-            h = hc_post(val(ffn), h, mix);
+            h = hc_post(ffn, h, mix);
         }
 
-        auto streams = reshape(h, {1, -1, m_hc, m_cfg.n_embd});
-        auto mean = std::make_shared<ov::op::v1::ReduceMean>(streams, ci64({2}), false);  // [1, T, E]
-        auto cur = reg("hc_head", reshape(mean, {1, 1, -1, m_cfg.n_embd}));
+        const auto streams = blocks::reshape(m_emit, h, {1, -1, m_hc, m_cfg.n_embd}, "hc_head_streams");
+        const auto mean = m_emit.add_op("GGML_OP_MEAN",
+                                        "hc_mean",
+                                        {streams},
+                                        0,
+                                        {{"axes", std::vector<int64_t>{2}}, {"keep_dims", false}});
+        auto cur = blocks::reshape(m_emit, mean, {1, 1, -1, m_cfg.n_embd}, "hc_head");
         cur = m_emit.add_op("GGML_OP_GET_ROWS", "hc_head_rows", {cur, "inp_out_ids"});
         cur = blocks::rms_norm(m_emit, cur, "output_norm.weight", "result_norm", m_cfg.rms_eps);
         m_emit.add_weight("output.weight");
@@ -199,18 +154,18 @@ private:
             m_is_mla[il] = static_cast<size_t>(il) < kv.size() ? kv[il] != 0 : true;
     }
 
-    std::string reg(const std::string& name, const Out& v) {
-        OPENVINO_ASSERT(!m_emit.graph()->values->count(name), "[GGUF] glm5next: duplicate value ", name);
-        (*m_emit.graph()->values)[name] = v;
-        return name;
-    }
-    Out val(const std::string& name) {
-        return m_emit.value(name);
-    }
-    Out weight(const std::string& name) {
+    std::string weight(const std::string& name, std::vector<int64_t> shape, const std::string& result) {
         m_emit.add_weight(name);
-        return to_f32(m_emit.value(name));
+        auto input = name;
+        if (m_emit.value(name).get_element_type() != f32)
+            input = m_emit.add_op("GGML_OP_CPY", result + "_f32", {name}, 0, {{"dst_type", f32}});
+        return blocks::reshape(m_emit, input, std::move(shape), result);
     }
+
+    std::string permute(const std::string& input, std::vector<int64_t> order, const std::string& name) {
+        return m_emit.add_op("GGML_OP_PERMUTE", name, {input}, 1, {{"perm", std::move(order)}});
+    }
+
     std::string mm(const std::string& w, const std::string& x, const std::string& name) {
         m_emit.add_weight(w);
         return m_emit.add_op("GGML_OP_MUL_MAT", name, {w, x});
@@ -237,34 +192,36 @@ private:
                 {"sinkhorn_iterations", m_sk_iters}};
     }
 
-    Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
+    Mix hc_pre(const std::string& h, const std::string& p, const std::string& kind) {
         const auto tag = p + "hc_" + kind;
         const auto fn = tag + "_fn.weight";
         m_emit.add_weight(fn);
-        const auto scale = reg(tag + "_scale", reshape(weight(tag + "_scale.weight"), {3}));
-        const auto base = reg(tag + "_base", reshape(weight(tag + "_base.weight"), {(2 + m_hc) * m_hc}));
+        const auto scale = weight(tag + "_scale.weight", {3}, tag + "_scale");
+        const auto base = weight(tag + "_base.weight", {(2 + m_hc) * m_hc}, tag + "_base");
         const auto post = tag + "_post";
         const auto comb = tag + "_comb";
         const auto mixed = m_emit.add_op("GGML_OP_DSV4_HC_PRE",
                                          tag + "_mixed",
-                                         {reg(tag + "_streams", h), fn, scale, base},
+                                         {h, fn, scale, base},
                                          106,
                                          manifold_attributes(),
                                          {post, comb});
         return {blocks::reshape(m_emit, mixed, {1, 1, -1, m_cfg.n_embd}, tag + "_pre"), post, comb};
     }
 
-    Out hc_post(const Out& y, const Out& h, const Mix& mix) {
+    std::string hc_post(const std::string& y, const std::string& h, const Mix& mix) {
         // Paged prefill changes the residual prefix from [1, T] to [T, 1].
-        const auto shape = std::make_shared<ov::op::v3::ShapeOf>(h, ov::element::i64);
-        const auto prefix = std::make_shared<ov::op::v8::Gather>(shape, ci64({0, 1}), ci64({0}));
-        const auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, ci64({m_cfg.n_embd})}, 0);
-        const auto update = reg(mix.y + "_update", std::make_shared<ov::op::v1::Reshape>(y, target, false));
-        return val(m_emit.add_op("GGML_OP_DSV4_HC_POST",
-                                 mix.y + "_out",
-                                 {reg(mix.y + "_residual", h), update, mix.post, mix.comb},
-                                 106,
-                                 manifold_attributes()));
+        const auto update = m_emit.add_op("GGML_OP_RESHAPE",
+                                          mix.y + "_update",
+                                          {y, h},
+                                          0,
+                                          {{"reshape_target", std::vector<int64_t>{0, 0, m_cfg.n_embd}},
+                                           {"shape_axes", std::vector<int64_t>{0, 1, -1}}});
+        return m_emit.add_op("GGML_OP_DSV4_HC_POST",
+                             mix.y + "_out",
+                             {h, update, mix.post, mix.comb},
+                             106,
+                             manifold_attributes());
     }
 
     // ---- KDA (Kimi Delta Attention) ---------------------------------------------------------------------------
@@ -288,8 +245,7 @@ private:
             graph.model_output_names.push_back(cs_out);
             graph.recurrent_states.emplace_back(cs, cs_out);
             // conv weight [d_inner, 1, K] -> [d_inner, K]
-            const auto cw =
-                reg(p + "ssm_conv1d_" + c + "_2d", reshape(weight(p + "ssm_conv1d_" + c + ".weight"), {d_inner, K}));
+            const auto cw = weight(p + "ssm_conv1d_" + c + ".weight", {d_inner, K}, p + "ssm_conv1d_" + c + "_2d");
             auto out = m_emit.add_op("GGML_OP_SSM_CONV",
                                      p + "kda_" + c + "_conv",
                                      {window, cw},
@@ -313,10 +269,10 @@ private:
                                     {p + "kda_f_a", p + "kda_g_a", p + "kda_beta_lin"});
         OPENVINO_ASSERT(std::isfinite(m_kda_lb), "[GGUF] glm5next: KDA without a gate lower bound is not supported");
         const auto f = mm(p + "ssm_f_b.weight", p + "kda_f_a", p + "kda_f_b");
-        const auto bias = reg(p + "kda_bias", reshape(weight(p + "ssm_dt.bias"), {d_inner}));
+        const auto bias = weight(p + "ssm_dt.bias", {d_inner}, p + "kda_bias");
         const auto biased = m_emit.add_op("GGML_OP_ADD", p + "kda_biased", {f, bias});
         const auto heads = blocks::reshape(m_emit, biased, {1, -1, H, Dh}, p + "kda_f_heads");
-        const auto a = reg(p + "kda_a", reshape(weight(p + "ssm_a"), {1, 1, H, 1}));
+        const auto a = weight(p + "ssm_a", {1, 1, H, 1}, p + "kda_a");
         const auto decay = m_emit.add_op("GGML_OP_MUL", p + "kda_decay", {heads, a});
         const auto neg = blocks::scale(m_emit, decay, -1.f, p + "kda_negative");
         const auto sig = m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_sigmoid", {neg});
@@ -347,15 +303,11 @@ private:
 
         // RMSNorm(o) * sigmoid(g_b g_a x), per head
         auto normed = blocks::rms_norm(m_emit, attn, p + "ssm_norm.weight", p + "kda_normed", m_cfg.rms_eps);
-        auto g2 = val(mm(p + "ssm_g_b.weight", p + "kda_g_a", p + "kda_g_b"));
+        const auto g2 = mm(p + "ssm_g_b.weight", p + "kda_g_a", p + "kda_g_b");
         // the gate takes the scan output's own [B, T, H, Dh] shape: [1, T, ...] as built, [tokens, 1, ...] after
         // SDPAToPagedAttention (a fixed {1, -1, H, Dh} would broadcast to [T, T, H, Dh] there)
-        auto g2_like =
-            std::make_shared<ov::op::v1::Reshape>(g2,
-                                                  std::make_shared<ov::op::v3::ShapeOf>(val(normed), ov::element::i64),
-                                                  false);
-        const auto output_gate =
-            m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_output_gate", {reg(p + "kda_like", g2_like)});
+        const auto g2_like = m_emit.add_op("GGML_OP_RESHAPE", p + "kda_like", {g2, normed});
+        const auto output_gate = m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_output_gate", {g2_like});
         const auto gated = m_emit.add_op("GGML_OP_MUL", p + "kda_product", {normed, output_gate});
         const auto merged = blocks::reshape(m_emit, gated, {1, 1, -1, d_inner}, p + "kda_gated");
         return mm(p + "attn_output.weight", merged, p + "kda_out");
@@ -366,13 +318,12 @@ private:
     // growing state. The cache has the [1, heads = 1, Tc, width] layout SparseAttention takes: MakeStateful grows it
     // along axis 2 with Concat(past, current), the form PagedSparseAttentionFusion matches.
     // rows_b1t: this call's rows as [B, 1, T, width] (B = 1 except after SDPAToPagedAttention, where B = tokens).
-    Out cache_rows_bhsd(int il, const std::string& kind, const Out& rows_b1t, int64_t width) {
+    std::string cache_rows_bhsd(int il, const std::string& kind, const std::string& rows_b1t, int64_t width) {
         const std::string c = "cache_" + kind + "_l" + std::to_string(il);
         m_emit.add_input(c, f32, ps({1, 1, D, width}));
-        const auto r = reg(c + "_rows", rows_b1t);
-        auto written = m_emit.add_op("GGML_OP_SET_ROWS", c + "_w", {r, "inp_kv_idx", c});
+        auto written = m_emit.add_op("GGML_OP_SET_ROWS", c + "_w", {rows_b1t, "inp_kv_idx", c});
         m_emit.graph()->model_output_names.push_back(written);
-        return val(written);
+        return written;
     }
 
     // MLA + k-pool DSA: the internal DSAPrepare builds the gated pooled block keys and carries them (and the
@@ -383,82 +334,59 @@ private:
     // (B, T) of this call, from the positions: [1, 1, 1, T] as built, [B, 1, 1, T] after adapt_to_genai, and
     // [tokens, 1, 1, 1] after SDPAToPagedAttention. The builder's activations fold B * T into one row axis; the
     // attention ops need B and T apart so that the paged fusions see tokens on the batch axis.
-    Out batch_tokens() {
-        auto s = std::make_shared<ov::op::v3::ShapeOf>(val("inp_pos"), ov::element::i64);
-        return std::make_shared<ov::op::v8::Gather>(s, ci64({0, 3}), ci64({0}));
-    }
-    // rows [.., B * T, w...] -> [B, T, tail...] (or [B, tail0, T, tail1...] with t_second)
-    Out to_bt(const Out& rows, const std::vector<int64_t>& tail, bool t_second = false) {
-        auto bt = batch_tokens();
-        auto b = std::make_shared<ov::op::v8::Gather>(bt, ci64({0}), ci64({0}));
-        auto t = std::make_shared<ov::op::v8::Gather>(bt, ci64({1}), ci64({0}));
-        ov::OutputVector parts{b};
-        if (t_second) {
-            parts.push_back(ci64({tail[0]}));
-            parts.push_back(t);
-            for (size_t i = 1; i < tail.size(); i++)
-                parts.push_back(ci64({tail[i]}));
-        } else {
-            parts.push_back(t);
-            for (auto d : tail)
-                parts.push_back(ci64({d}));
-        }
-        return std::make_shared<ov::op::v1::Reshape>(rows, std::make_shared<ov::op::v0::Concat>(parts, 0), false);
+    std::string reshape_from_positions(const std::string& rows,
+                                       std::vector<int64_t> target,
+                                       std::vector<int64_t> axes,
+                                       const std::string& name) {
+        return m_emit.add_op("GGML_OP_RESHAPE",
+                             name,
+                             {rows, "inp_pos"},
+                             0,
+                             {{"reshape_target", std::move(target)}, {"shape_axes", std::move(axes)}});
     }
 
-    // [H, B*T, L] -> [H, B, T, L]
-    Out to_bt_heads(const Out& x, int64_t H, int64_t L) {
-        auto bt = batch_tokens();
-        return std::make_shared<ov::op::v1::Reshape>(
-            x,
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ci64({H}), bt, ci64({L})}, 0),
-            false);
-    }
-
-    std::string mla_public_dsa(int il, const std::string& x, const std::string& qr, const Out& q_abs, const Out& C) {
+    std::string mla_public_dsa(int il,
+                               const std::string& x,
+                               const std::string& qr,
+                               const std::string& q_abs,
+                               const std::string& kv) {
         const std::string p = "blk." + std::to_string(il) + ".";
         const int64_t H = m_n_head, Dh = m_hd_mla, Dv = m_hd_v_mla, L = m_kv_lora;
         const int64_t R = m_kpool, Di = m_idx_d, Hi = m_idx_h;
         OPENVINO_ASSERT(m_tail, "[GGUF] glm5next: DSA without the incomplete tail pool is not supported");
         auto& graph = *m_emit.graph();
 
-        auto iq = to_bt(val(mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q")), {Hi, Di});  // [B, T, Hi, Di]
-        auto q_idx = transpose(iq, {0, 2, 1, 3});                                                // [B, Hi, T, Di]
+        const auto projected = mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q");
+        const auto iq = reshape_from_positions(projected, {0, 0, Hi, Di}, {0, 3, -1, -1}, p + "indexer_heads");
+        const auto q_idx = permute(iq, {0, 2, 1, 3}, p + "index_query");
         blocks::grouped_projections(
             m_emit,
             {p + "indexer.attn_k.weight", p + "indexer_compressor_gate.weight", p + "indexer.proj.weight"},
             x,
             {p + "indexer_k_lin", p + "indexer_gate", p + "indexer_w"});
         auto ik = m_emit.add_op("GGML_OP_NORM", p + "indexer_k_ln", {p + "indexer_k_lin"}, 0, {{"eps", m_ln_eps}});
-        Out ikn = std::make_shared<ov::op::v1::Add>(
-            std::make_shared<ov::op::v1::Multiply>(val(ik), reshape(weight(p + "indexer.k_norm.weight"), {Di})),
-            reshape(weight(p + "indexer.k_norm.bias"), {Di}));
-        auto ig = val(p + "indexer_gate");
-        auto raw = to_bt(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ikn, ig}, -1), {2 * Di});  // [B, T, 2Di]
-        auto wts = to_bt(std::make_shared<ov::op::v1::Multiply>(val(p + "indexer_w"),
-                                                                cf32(1.0f / std::sqrt(static_cast<float>(Di * Hi)))),
-                         {Hi});  // [B, T, Hi]
-        // key_length: tokens in the cache after this call = max position + 1
-        auto pos = std::make_shared<ov::op::v0::Convert>(reshape(val("inp_pos"), {-1}), i32);
-        auto key_length =
-            std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::ReduceMax>(pos, ci64({0}), true),
-                                              ov::op::v0::Constant::create(i32, {1}, {1}));
+        const auto gain = weight(p + "indexer.k_norm.weight", {Di}, p + "indexer_gain");
+        const auto offset = weight(p + "indexer.k_norm.bias", {Di}, p + "indexer_offset");
+        const auto scaled = m_emit.add_op("GGML_OP_MUL", p + "indexer_scaled", {ik, gain});
+        const auto ikn = m_emit.add_op("GGML_OP_ADD", p + "indexer_normalized", {scaled, offset});
+        const auto joined =
+            m_emit.add_op("GGML_OP_CONCAT", p + "indexer_joined", {ikn, p + "indexer_gate"}, 0, {{"concat_axis", 0}});
+        const auto raw = reshape_from_positions(joined, {0, 0, 2 * Di}, {0, 3, -1}, p + "index_raw");
+        const auto scores =
+            blocks::scale(m_emit, p + "indexer_w", 1.0f / std::sqrt(static_cast<float>(Di * Hi)), p + "indexer_scores");
+        const auto wts = reshape_from_positions(scores, {0, 0, Hi}, {0, 3, -1}, p + "index_weights");
+        const auto lengths =
+            m_emit.add_op("GGUF_OP_ATTENTION_KEY_LENGTH", p + "key_length", {"inp_pos"}, 0, {{"from_positions", true}});
         const std::string sb = "idx_blocks_l" + std::to_string(il), si = "idx_incomplete_l" + std::to_string(il);
         m_emit.add_input(sb, f32, ps({1, D, Di}));
         m_emit.add_input(si, f32, ps({1, R - 1, 2 * Di}));
         // GGUF ape is ne [Di, R], i.e. an OV [R, Di] tensor; DSAPrepare takes pool_bias [Di, R]
-        auto bias = transpose(reshape(weight(p + "indexer_compressor_ape.weight"), {R, Di}), {1, 0});
-        const auto lengths = reg(p + "key_length", key_length);
+        const auto ape = weight(p + "indexer_compressor_ape.weight", {R, Di}, p + "pool_ape");
+        const auto bias = permute(ape, {1, 0}, p + "pool_bias");
         const auto count = p + "block_count";
         const auto indices = m_emit.add_op("GGUF_OP_QSA_INDEXER",
                                            p + "block_indices",
-                                           {reg(p + "index_query", q_idx),
-                                            reg(p + "index_raw", raw),
-                                            lengths,
-                                            sb,
-                                            si,
-                                            reg(p + "pool_bias", bias),
-                                            reg(p + "index_weights", wts)},
+                                           {q_idx, raw, lengths, sb, si, bias, wts},
                                            106,
                                            {{"key_block_size", R}, {"token_budget", m_idx_topk}},
                                            {count, sb + "_out", si + "_out"});
@@ -467,17 +395,19 @@ private:
             graph.recurrent_states.emplace_back(st, st + "_out");
         }
         // The sparse attention converter consumes and returns token-major activations.
-        const auto query = reg(p + "mla_query", transpose(to_bt_heads(q_abs, H, L), {1, 2, 0, 3}));
-        const auto kv = reg(p + "latent_cache", C);
+        const auto heads = reshape_from_positions(q_abs, {H, 0, 0, L}, {-1, 0, 3, -1}, p + "mla_heads");
+        const auto query = permute(heads, {1, 2, 0, 3}, p + "mla_query");
         const auto att = m_emit.add_op("GGUF_OP_SPARSE_ATTENTION",
                                        p + "mla_attention",
                                        {query, kv, kv, indices, count, lengths},
                                        0,
                                        {{"key_block_size", R}, {"scale", 1.0f / std::sqrt(static_cast<float>(Dh))}});
-        auto o_lat = reshape(transpose(val(att), {2, 0, 1, 3}), {H, -1, L});
-        auto wv_b = reshape(weight(p + "attn_v_b.weight"), {H, Dv, L});
-        auto o = std::make_shared<ov::op::v0::MatMul>(o_lat, wv_b, false, true);  // [H, T, Dv]
-        const auto merged = reg(p + "kqv_out", reshape(transpose(o, {1, 0, 2}), {1, 1, -1, H * Dv}));
+        const auto per_head = permute(att, {2, 0, 1, 3}, p + "mla_per_head");
+        const auto o_lat = blocks::reshape(m_emit, per_head, {H, -1, L}, p + "mla_latent");
+        const auto wv_b = weight(p + "attn_v_b.weight", {H, Dv, L}, p + "mla_wv");
+        const auto o = m_emit.add_op("GGML_OP_MUL_MAT", p + "mla_values", {wv_b, o_lat});
+        const auto tokens = permute(o, {1, 0, 2}, p + "mla_tokens");
+        const auto merged = blocks::reshape(m_emit, tokens, {1, 1, -1, H * Dv}, p + "kqv_out");
         return mm(p + "attn_output.weight", merged, p + "attn_out");
     }
 
@@ -490,17 +420,19 @@ private:
                                    p + "attn_q_a_norm.weight",
                                    p + "q_resid",
                                    m_cfg.rms_eps);
-        auto q = transpose(reshape(val(mm(p + "attn_q_b.weight", qr, p + "q")), {-1, H, Dh}), {1, 0, 2});  // [H, T, Dh]
+        const auto projection = mm(p + "attn_q_b.weight", qr, p + "q");
+        const auto heads = blocks::reshape(m_emit, projection, {-1, H, Dh}, p + "q_heads");
+        const auto q = permute(heads, {1, 0, 2}, p + "q_per_head");
         auto lat = blocks::rms_norm(m_emit,
                                     mm(p + "attn_kv_a_mqa.weight", x, p + "kv_a"),
                                     p + "attn_kv_a_norm.weight",
                                     p + "kv_cmpr",
                                     m_cfg.rms_eps);
-        const auto C = cache_rows_bhsd(il, "k", to_bt(val(lat), {1, L}, true), L);  // [B, 1, Tc, L]
-
-        // absorb wk_b: q_abs[h] = q[h] wk_b[h]^T   (wk_b [H, L, Dh])
-        auto wk_b = reshape(weight(p + "attn_k_b.weight"), {H, L, Dh});
-        auto q_abs = std::make_shared<ov::op::v0::MatMul>(q, wk_b, false, true);  // [H, T, L]
+        const auto rows = reshape_from_positions(lat, {0, 1, 0, L}, {0, -1, 3, -1}, p + "latent_rows");
+        const auto C = cache_rows_bhsd(il, "k", rows, L);
+        // Absorb wk_b: q_abs[h] = q[h] wk_b[h]^T (wk_b [H, L, Dh]).
+        const auto wk_b = weight(p + "attn_k_b.weight", {H, L, Dh}, p + "mla_wk");
+        const auto q_abs = m_emit.add_op("GGML_OP_MUL_MAT", p + "q_abs", {wk_b, q});
         return mla_public_dsa(il, x, qr, q_abs, C);
     }
 

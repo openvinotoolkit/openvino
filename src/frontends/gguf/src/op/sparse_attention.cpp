@@ -28,6 +28,7 @@
 #include "openvino/op/ngram_hash_function.hpp"
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/qsa_indexer.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
@@ -78,10 +79,18 @@ OutputVector translate_rope_cache(const NodeContext& context) {
     return rename_outputs_with_suffix({table(sin_cos.second), table(sin_cos.first)}, context.get_name());
 }
 
-// Number of keys visible to the last query of every sequence of an additive attention mask
+// Native builders can supply zero-based positions for a single sequence. Otherwise,
+// count the keys visible to the last query of every sequence of an additive attention mask
 // [batch, 1, queries, keys]: the valid key count of a causal, right-aligned (left-padded) batch.
 OutputVector translate_attention_key_length(const NodeContext& context) {
     num_inputs_check(context, 1, 1);
+    if (context.get_attribute<bool>("from_positions", false)) {
+        // Single-sequence cache length after this call, including earlier tokens.
+        auto positions = flat_vector(context.get_input(0), element::i32);
+        auto last = std::make_shared<v1::ReduceMax>(positions, i64s({0}), true);
+        auto length = std::make_shared<v1::Add>(last, v0::Constant::create(element::i32, {1}, {1}));
+        return rename_outputs_with_suffix({length}, context.get_name());
+    }
     auto mask = context.get_input(0);
     auto last_row = std::make_shared<v8::Slice>(mask,
                                                 i64s({-1}),

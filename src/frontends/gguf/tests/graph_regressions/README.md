@@ -45,6 +45,10 @@ metadata key prefixes, updating string lengths. The catalog hashes cover these
 derived headers. The SHA-256 of the eight original headers concatenated without
 alignment padding is `9f79c000790889a7f0bd9a70939e746124299131b17963937fc5de1289b94ef0`.
 
+Both GLM aliases now use the registered reshape converter to copy the batch and
+token dimensions directly from the positions tensor. This removes 77 Gather
+nodes and 154 constants from each language graph for both input modes.
+
 The Qwen4Exp Q3_K_M and Q4_0 language graphs now record `dsa_kpool=false`
 on each QSAIndexer. This default selects the existing pooling behavior.
 The attribute participates in the fingerprint for both input modes.
