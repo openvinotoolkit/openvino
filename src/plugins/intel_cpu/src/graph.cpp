@@ -959,21 +959,26 @@ int Graph::RegisterToAllocationContext(int offset, AllocationContext& context) {
         const auto& node = graphNodes[execIndex];
         const auto inputExecIndex = offset;
         // register local sync node idx to global allocation context as well
-        if (syncNodeIdx < syncNodesInds.size() && syncNodesInds[syncNodeIdx] == execIndex) {
+        const bool isSyncNode = syncNodeIdx < syncNodesInds.size() && syncNodesInds[syncNodeIdx] == execIndex;
+        if (isSyncNode) {
             context.syncPoints.push_back(inputExecIndex);
             syncNodeIdx++;
         }
 
         // an offset is the number of nodes in the internal graph minus the current node (-1)
-        offset = node->registerToAllocationContext(inputExecIndex, context);
+        offset = std::max(node->registerToAllocationContext(inputExecIndex, context), inputExecIndex);
         const auto outputExecIndex = offset;
+        // Also register the end of a multi-node sync subgraph so its output edge crosses a sync boundary.
+        if (isSyncNode && outputExecIndex >= 0 && static_cast<size_t>(outputExecIndex) > context.syncPoints.back()) {
+            context.syncPoints.push_back(static_cast<size_t>(outputExecIndex));
+        }
         offset++;
         context.execIndex[node] = {inputExecIndex, outputExecIndex};
     }
 
     context.edges.insert(context.edges.end(), graphEdges.begin(), graphEdges.end());
 
-    return offset - 1;
+    return graphNodes.empty() ? offset : offset - 1;
 }
 
 static void InitEdgeStatus(const std::vector<EdgePtr>& edges) {
