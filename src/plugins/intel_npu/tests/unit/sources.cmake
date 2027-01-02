@@ -36,6 +36,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_gather_zero_point_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_cwi_shared_weight_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_gq2i_zero_point_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_gqi_act_rank_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/duplicate_shared_kv_concat_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dynamic_quantize_accuracy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/failsafe.cpp
@@ -48,9 +49,12 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/insert_vocab_sub128_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kokoro_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kv_cache_block_manager_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/kv_cache_block_manager_test_access.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_block_kv_test_harness.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_compiled_model_factory_options_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_mode_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_prefix_caching_block_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_prefill_f16_inputs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_test_helpers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_u2_vocabulary_host_gather_test.cpp
@@ -114,7 +118,6 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_pipeline.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_infer_request.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_pipeline.cpp
-    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_profiling.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_variable_state.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/online/compiler.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/online/compiler.hpp

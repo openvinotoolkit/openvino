@@ -546,6 +546,150 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_invalid_non_
     EXPECT_THROW(convert_model("dequantize_linear_21_invalid_non_inner_axis.onnx"), ov::Exception);
 }
 
+// Blocked DequantizeLinear-21 with unknown dimensions of X. Expected values come from the ONNX reference evaluator.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_batch) {
+    auto model = convert_model("dequantize_linear_21_dynamic_batch.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(Shape{2, 8},
+                        std::vector<uint8_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25});  // x
+    test_case.add_input(Shape{2, 2}, std::vector<float>{0.5f, 1.0f, 1.5f, 2.0f});                               // scale
+    test_case.add_expected_output<float>(Shape{2, 8},
+                                         std::vector<float>{5.0f,
+                                                            5.5f,
+                                                            6.0f,
+                                                            6.5f,
+                                                            14.0f,
+                                                            15.0f,
+                                                            16.0f,
+                                                            17.0f,
+                                                            27.0f,
+                                                            28.5f,
+                                                            30.0f,
+                                                            31.5f,
+                                                            44.0f,
+                                                            46.0f,
+                                                            48.0f,
+                                                            50.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_after_axis) {
+    auto model = convert_model("dequantize_linear_21_dynamic_after_axis.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(Shape{2, 4, 2},
+                        std::vector<uint8_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25});  // x
+    test_case.add_input(Shape{2, 2, 2}, std::vector<float>{0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f});    // scale
+    test_case.add_expected_output<float>(Shape{2, 4, 2},
+                                         std::vector<float>{5.0f,
+                                                            11.0f,
+                                                            6.0f,
+                                                            13.0f,
+                                                            21.0f,
+                                                            30.0f,
+                                                            24.0f,
+                                                            34.0f,
+                                                            45.0f,
+                                                            57.0f,
+                                                            50.0f,
+                                                            63.0f,
+                                                            77.0f,
+                                                            92.0f,
+                                                            84.0f,
+                                                            100.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_axis) {
+    auto model = convert_model("dequantize_linear_21_dynamic_axis.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(Shape{2, 8},
+                        std::vector<uint8_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25});  // x
+    test_case.add_input(Shape{2, 2}, std::vector<float>{0.5f, 1.0f, 1.5f, 2.0f});                               // scale
+    test_case.add_expected_output<float>(Shape{2, 8},
+                                         std::vector<float>{5.0f,
+                                                            5.5f,
+                                                            6.0f,
+                                                            6.5f,
+                                                            14.0f,
+                                                            15.0f,
+                                                            16.0f,
+                                                            17.0f,
+                                                            27.0f,
+                                                            28.5f,
+                                                            30.0f,
+                                                            31.5f,
+                                                            44.0f,
+                                                            46.0f,
+                                                            48.0f,
+                                                            50.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_axis_not_divisible) {
+    auto model = convert_model("dequantize_linear_21_dynamic_axis.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    // The dimension at axis is known only at inference: 6 is not divisible by block_size=4
+    test_case.add_input(Shape{2, 6}, std::vector<uint8_t>(12, 1));  // x
+    test_case.add_input(Shape{2, 2}, std::vector<float>(4, 1.0f));  // scale
+    test_case.add_expected_output<float>(Shape{2, 6}, std::vector<float>(12, 1.0f));
+    EXPECT_THROW(test_case.run(), ov::Exception);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_all_dims) {
+    auto model = convert_model("dequantize_linear_21_dynamic_all_dims.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(Shape{2, 4, 2},
+                        std::vector<uint8_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25});  // x
+    test_case.add_input(Shape{2, 2, 2}, std::vector<float>{0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f});    // scale
+    test_case.add_input(Shape{2, 2, 2}, std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8});  // zero_point
+    test_case.add_expected_output<float>(Shape{2, 4, 2},
+                                         std::vector<float>{4.5f,
+                                                            9.0f,
+                                                            5.5f,
+                                                            11.0f,
+                                                            16.5f,
+                                                            22.0f,
+                                                            19.5f,
+                                                            26.0f,
+                                                            32.5f,
+                                                            39.0f,
+                                                            37.5f,
+                                                            45.0f,
+                                                            52.5f,
+                                                            60.0f,
+                                                            59.5f,
+                                                            68.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_batch_cw) {
+    auto model = convert_model("dequantize_linear_21_dynamic_batch_cw.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(Shape{2, 4}, std::vector<uint8_t>{10, 11, 12, 13, 14, 15, 16, 17});  // x
+    test_case.add_input(Shape{2, 1}, std::vector<float>{0.5f, 1.0f});                        // scale
+    test_case.add_expected_output<float>(Shape{2, 4},
+                                         std::vector<float>{5.0f, 5.5f, 6.0f, 6.5f, 14.0f, 15.0f, 16.0f, 17.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_opset21_dynamic_batch_invalid_axis) {
+    OV_EXPECT_THROW(convert_model("dequantize_linear_21_dynamic_batch_invalid_axis.onnx"),
+                    ov::Exception,
+                    testing::HasSubstr("cannot be divided by block_size"));
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_dequantize_linear_scalar_ignore_axis) {
     auto model = convert_model("dequantize_linear_scalar_ignore_axis.onnx");
 
@@ -1328,6 +1472,45 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quantize_linear_blocksize) {
     test_case.add_input(std::vector<uint8_t>{128, 189});
 
     test_case.add_expected_output(std::vector<std::uint8_t>{119, 111, 190, 190});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quantize_linear_blocksize_dynamic_batch) {
+    auto model = convert_model("quantization/quantize_linear_blocksize_dynamic_batch.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 4, 1},
+                               {-2.549168109893799f,
+                                -4.794857501983643f,
+                                8.413617134094238f,
+                                6.108623504638672f,
+                                1.5f,
+                                -3.25f,
+                                100.0f,
+                                -7.0f});
+    test_case.add_input<float>(Shape{2, 2, 1}, {0.2800687253475189f, 9.343092918395996f, 0.5f, 0.25f});
+    test_case.add_input<uint8_t>(Shape{2, 2, 1}, {128, 189, 10, 250});
+
+    test_case.add_expected_output<uint8_t>(Shape{2, 4, 1}, {119, 111, 190, 190, 13, 4, 255, 222});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quantize_linear_blocksize_dynamic_batch_no_zero_point) {
+    auto model = convert_model("quantization/quantize_linear_blocksize_dynamic_batch_no_zero_point.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 4, 1},
+                               {-2.549168109893799f,
+                                -4.794857501983643f,
+                                8.413617134094238f,
+                                6.108623504638672f,
+                                1.5f,
+                                -3.25f,
+                                100.0f,
+                                -7.0f});
+    test_case.add_input<float>(Shape{2, 2, 1}, {0.2800687253475189f, 9.343092918395996f, 0.5f, 0.25f});
+
+    test_case.add_expected_output<uint8_t>(Shape{2, 4, 1}, {0, 0, 1, 1, 3, 0, 255, 0});
     test_case.run();
 }
 

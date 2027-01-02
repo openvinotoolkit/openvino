@@ -7,6 +7,7 @@
 #include "test_utils.h"
 #include "random_generator.hpp"
 
+#include <stdexcept>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/pooling.hpp>
 #include <intel_gpu/primitives/mutable_data.hpp>
@@ -167,6 +168,35 @@ VVVF<typename pooling_mode_output<InputT, Mode>::type> reference_pooling(const V
     }
     return result;
 }
+
+// Offsets of the elements of one x-row of a layout. The offset is linear in x for the formats used by the
+// pooling tests (none of them is blocked along x), so the real layout::get_linear_offset() is called only at
+// x = 0, 1, the middle and the last one, and the rest is computed with the stride. If the offset turns out
+// not to be linear, the test fails instead of silently reading a wrong element.
+struct x_row_offsets {
+    x_row_offsets(const cldnn::layout& lay, size_t b, size_t f, size_t z, size_t y, size_t nx) {
+        auto real_offset = [&](size_t x) {
+            return lay.get_linear_offset(cldnn::tensor(cldnn::batch(b), cldnn::feature(f), cldnn::spatial(x, y, z, 0)));
+        };
+        _base = real_offset(0);
+        if (nx > 1) {
+            _stride = real_offset(1) - _base;
+            for (size_t x : {nx / 2, nx - 1}) {
+                if (x > 1 && real_offset(x) != (*this)(x)) {
+                    throw std::runtime_error("Offset is not linear in x");
+                }
+            }
+        }
+    }
+
+    size_t operator()(size_t x) const {
+        return _base + _stride * x;
+    }
+
+private:
+    size_t _base = 0;
+    size_t _stride = 0;
+};
 
 template <typename T>
 VVVF<T> reference_scale_post_op(const VVVF<T>& input, const T& scale, const T& shift) {
@@ -1991,12 +2021,12 @@ public:
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < input_features(); ++fi)
                 for (size_t zi = 0; zi < input_z(); ++zi)
-                    for (size_t yi = 0; yi < input_y(); ++yi)
+                    for (size_t yi = 0; yi < input_y(); ++yi) {
+                        const x_row_offsets row_offset(input_lay, bi, fi, zi, yi, input_x());
                         for (size_t xi = 0; xi < input_x(); ++xi) {
-                            tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, zi, 0));
-                            size_t offset = input_lay.get_linear_offset(coords);
-                            input_flat[offset] = _input[bi][fi][zi][yi][xi];
+                            input_flat[row_offset(xi)] = _input[bi][fi][zi][yi][xi];
                         }
+                    }
         set_values(input_mem, input_flat);
 
         net->set_input_data("input", input_mem);
@@ -2028,10 +2058,10 @@ public:
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < expected[0].size(); ++fi)
                 for (size_t zi = 0; zi < expected[0][0].size(); ++zi)
-                    for (size_t yi = 0; yi < expected[0][0][0].size(); ++yi)
+                    for (size_t yi = 0; yi < expected[0][0][0].size(); ++yi) {
+                        const x_row_offsets row_offset(out_lay, bi, fi, zi, yi, expected[0][0][0][0].size());
                         for (size_t xi = 0; xi < expected[0][0][0][0].size(); ++xi) {
-                            tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, zi, 0));
-                            size_t offset = out_lay.get_linear_offset(coords);
+                            size_t offset = row_offset(xi);
                             auto ref_val = static_cast<float>(expected[bi][fi][zi][yi][xi]);
                             auto actual_val = static_cast<float>(out_ptr[offset]);
                             if (compare_with_tolerance) {
@@ -2043,6 +2073,7 @@ public:
                                     << "at b= " << bi << ", f= " << fi << ", z= " << zi << ", y= " << yi << ", x= " << xi;
                             }
                         }
+                    }
     }
 
     size_t batch_num() { return _input.size(); }
@@ -2197,34 +2228,46 @@ TEST_P(pooling_random_test, avg_u8) {
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), false));
 }
 
+// Builds the grid of pooling_random_test_params with the input size paired with the pool size
+// (instead of a full cross product). The pool size only changes the window loop (a JIT constant) and
+// the input size only changes the output width, so pairing keeps both pool sizes and both
+// odd/even output widths with half of the cases.
+static std::vector<pooling_random_test_params> make_paired_pooling_params(
+    const std::vector<size_t>& batches,
+    const std::vector<size_t>& features,
+    const std::vector<std::pair<std::tuple<size_t, size_t, size_t>, std::tuple<size_t, size_t, size_t>>>& input_pool,
+    const std::tuple<int, int, int>& stride,
+    const std::vector<format::type>& formats) {
+    std::vector<pooling_random_test_params> res;
+    for (auto b : batches)
+        for (auto f : features)
+            for (const auto& ip : input_pool)
+                for (auto fmt : formats)
+                    res.emplace_back(b, f, ip.first, ip.second, stride, std::tuple<int, int, int>(0, 0, 0), fmt);
+    return res;
+}
+
 INSTANTIATE_TEST_SUITE_P(
     smoke_low_precision_2d_spatial,
     pooling_random_test,
-    testing::Combine(testing::Values(1, 2),
-                     testing::Values(3, 8, 19, 64),
-                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 1), std::tuple<size_t, size_t, size_t>(24, 24, 1)),
-                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 1), std::tuple<size_t, size_t, size_t>(2, 2, 1)),
-                     testing::Values(std::tuple<int, int, int>(2, 2, 1)),
-                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
-                     testing::Values(format::yxfb,
-                                     format::bfyx,
-                                     format::b_fs_yx_fsv4,
-                                     format::b_fs_yx_fsv16,
-                                     format::b_fs_yx_fsv32)),
-                    testing::internal::DefaultParamName<pooling_random_test_params>);
+    testing::ValuesIn(make_paired_pooling_params(
+        {1, 2},
+        {3, 8, 19, 64},
+        {{{12, 12, 1}, {4, 4, 1}}, {{24, 24, 1}, {2, 2, 1}}},
+        {2, 2, 1},
+        {format::yxfb, format::bfyx, format::b_fs_yx_fsv4, format::b_fs_yx_fsv16, format::b_fs_yx_fsv32})),
+    testing::internal::DefaultParamName<pooling_random_test_params>);
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_low_precision_3d_spatial,
     pooling_random_test,
-    testing::Combine(testing::Values(1, 2),
-                     testing::Values(3, 8, 27, 64),
-                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 12), std::tuple<size_t, size_t, size_t>(24, 24, 24)),
-                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 4), std::tuple<size_t, size_t, size_t>(2, 2, 2)),
-                     testing::Values(std::tuple<int, int, int>(2, 2, 2)),
-                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
-                     testing::Values(format::bfzyx,
-                                     format::b_fs_zyx_fsv16)),
-                    testing::internal::DefaultParamName<pooling_random_test_params>);
+    testing::ValuesIn(make_paired_pooling_params(
+        {1, 2},
+        {3, 8, 27, 64},
+        {{{12, 12, 12}, {4, 4, 4}}, {{12, 12, 12}, {2, 2, 2}}, {{24, 24, 24}, {4, 4, 4}}, {{24, 24, 24}, {2, 2, 2}}},
+        {2, 2, 2},
+        {format::bfzyx, format::b_fs_zyx_fsv16})),
+    testing::internal::DefaultParamName<pooling_random_test_params>);
 
 INSTANTIATE_TEST_SUITE_P(
     batched_low_precision,
@@ -2348,19 +2391,13 @@ TEST_P(pooling_random_test_fp16_fp32, max_fp32) {
 INSTANTIATE_TEST_SUITE_P(
     smoke_low_precision,
     pooling_random_test_fp16_fp32,
-    testing::Combine(testing::Values(1, 2),
-                     testing::Values(3, 8),
-                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 1), std::tuple<size_t, size_t, size_t>(24, 24, 1)),
-                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 1), std::tuple<size_t, size_t, size_t>(2, 2, 1)),
-                     testing::Values(std::tuple<int, int, int>(2, 2, 1)),
-                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
-                     testing::Values(format::yxfb,
-                                     format::bfyx,
-                                     format::byxf,
-                                     format::b_fs_yx_fsv16,
-                                     format::fs_b_yx_fsv32,
-                                     format::b_fs_yx_fsv32,
-                                     format::b_fs_yx_fsv4)),
+    testing::ValuesIn(make_paired_pooling_params(
+        {1, 2},
+        {3, 8},
+        {{{12, 12, 1}, {4, 4, 1}}, {{24, 24, 1}, {2, 2, 1}}},
+        {2, 2, 1},
+        {format::yxfb, format::bfyx, format::byxf, format::b_fs_yx_fsv16, format::fs_b_yx_fsv32,
+         format::b_fs_yx_fsv32, format::b_fs_yx_fsv4})),
     testing::internal::DefaultParamName<pooling_random_test_params>);
 
 TEST(pooling_forward_gpu, bsv16_fsv16_max_16x16x8x8_input_2x2_pool_2x2_stride)
@@ -3384,42 +3421,120 @@ TEST(pooling_onednn, blocked_rank_3_layout_no_throw_in_calc_dims) {
 #endif   // ENABLE_ONEDNN_FOR_GPU
 
 #ifdef RUN_ALL_MODEL_CACHING_TESTS
-TEST_P(pooling_random_test, max_i8_cached) {
+// The "_cached" tests verify that a compiled pooling network survives export/import. Batch, feature count,
+// spatial size and window size do not influence serialization, so the cached suites keep every data type,
+// pooling mode and format (2D, 3D and batched blocked formats) but use a single representative shape each.
+struct pooling_random_test_cached : public pooling_random_test {};
+struct pooling_random_test_fp16_fp32_cached : public pooling_random_test {};
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_low_precision_2d_spatial,
+    pooling_random_test_cached,
+    testing::Combine(testing::Values(2),
+                     testing::Values(8),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 1)),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 1)),
+                     testing::Values(std::tuple<int, int, int>(2, 2, 1)),
+                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
+                     testing::Values(format::yxfb,
+                                     format::bfyx,
+                                     format::b_fs_yx_fsv4,
+                                     format::b_fs_yx_fsv16,
+                                     format::b_fs_yx_fsv32)),
+                    testing::internal::DefaultParamName<pooling_random_test_params>);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_low_precision_3d_spatial,
+    pooling_random_test_cached,
+    testing::Combine(testing::Values(2),
+                     testing::Values(8),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 12)),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 4)),
+                     testing::Values(std::tuple<int, int, int>(2, 2, 2)),
+                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
+                     testing::Values(format::bfzyx,
+                                     format::b_fs_zyx_fsv16)),
+                    testing::internal::DefaultParamName<pooling_random_test_params>);
+
+INSTANTIATE_TEST_SUITE_P(
+    batched_low_precision,
+    pooling_random_test_cached,
+    testing::Combine(testing::Values(16),
+                     testing::Values(16),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(8, 8, 1)),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(3, 3, 1)),
+                     testing::Values(std::tuple<int, int, int>(1, 1, 1)),
+                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
+                     testing::Values(format::bs_fs_yx_bsv16_fsv16)),
+                    testing::internal::DefaultParamName<pooling_random_test_params>);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_low_precision,
+    pooling_random_test_cached,
+    testing::Combine(testing::Values(2),
+                     testing::Values(8),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 1)),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 1)),
+                     testing::Values(std::tuple<int, int, int>(2, 2, 1)),
+                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
+                     testing::Values(format::fs_b_yx_fsv32)),
+                    testing::internal::DefaultParamName<pooling_random_test_params>);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_low_precision,
+    pooling_random_test_fp16_fp32_cached,
+    testing::Combine(testing::Values(2),
+                     testing::Values(8),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(12, 12, 1)),
+                     testing::Values(std::tuple<size_t, size_t, size_t>(4, 4, 1)),
+                     testing::Values(std::tuple<int, int, int>(2, 2, 1)),
+                     testing::Values(std::tuple<int, int, int>(0, 0, 0)),
+                     testing::Values(format::yxfb,
+                                     format::bfyx,
+                                     format::byxf,
+                                     format::b_fs_yx_fsv16,
+                                     format::fs_b_yx_fsv32,
+                                     format::b_fs_yx_fsv32,
+                                     format::b_fs_yx_fsv4)),
+                    testing::internal::DefaultParamName<pooling_random_test_params>);
+
+TEST_P(pooling_random_test_cached, max_i8) {
     auto test_case = max_pooling_i8_random_test();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
 
-TEST_P(pooling_random_test, max_u8_cached) {
+TEST_P(pooling_random_test_cached, max_u8) {
     auto test_case = max_pooling_u8_random_test();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
 
-TEST_P(pooling_random_test, avg_i8_cached) {
+TEST_P(pooling_random_test_cached, avg_i8) {
     auto test_case = avg_pooling_i8_random_test();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
 
-TEST_P(pooling_random_test, avg_u8_cached) {
+TEST_P(pooling_random_test_cached, avg_u8) {
     auto test_case = avg_pooling_u8_random_test();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
 
-TEST_P(pooling_random_test_fp16_fp32, avg_fp16_cached) {
+TEST_P(pooling_random_test_fp16_fp32_cached, avg_fp16) {
     auto test_case = pooling_random_test_base<ov::float16, pooling_mode::average>();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
 
-TEST_P(pooling_random_test_fp16_fp32, max_fp16_cached) {
+TEST_P(pooling_random_test_fp16_fp32_cached, max_fp16) {
     auto test_case = pooling_random_test_base<ov::float16, pooling_mode::max>();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
 
-TEST_P(pooling_random_test_fp16_fp32, avg_fp32_cached) {
+TEST_P(pooling_random_test_fp16_fp32_cached, avg_fp32) {
     auto test_case = pooling_random_test_base<float, pooling_mode::average>();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
-#endif  // RUN_ALL_MODEL_CACHING_TESTS
-TEST_P(pooling_random_test_fp16_fp32, max_fp32_cached) {
+
+TEST_P(pooling_random_test_fp16_fp32_cached, max_fp32) {
     auto test_case = pooling_random_test_base<float, pooling_mode::max>();
     ASSERT_NO_FATAL_FAILURE(test_case.run_random(GetParam(), true));
 }
+#endif  // RUN_ALL_MODEL_CACHING_TESTS

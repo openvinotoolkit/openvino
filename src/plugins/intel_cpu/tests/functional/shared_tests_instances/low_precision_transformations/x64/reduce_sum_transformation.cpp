@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include "low_precision_transformations/reduce_sum_transformation.hpp"
+#include "utils/precision_support.h"
 
 
 using namespace LayerTestsDefinitions;
@@ -85,12 +86,22 @@ const std::vector<LayerTestsDefinitions::ReduceSumTransformationParam> params = 
     },
 };
 
+std::vector<LayerTestsDefinitions::ReduceSumTransformationParam> reduceParams() {
+    auto result = params;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& param : result) {
+            param.expectedKernelType = "f32";
+        }
+    }
+    return result;
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_LPT, ReduceSumTransformation,
     ::testing::Combine(
         ::testing::ValuesIn(netPrecisions),
         ::testing::Values(ov::PartialShape({ 1, 3, 10, 10 })),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
+        ::testing::ValuesIn(reduceParams())),
     ReduceSumTransformation::getTestCaseName);
 
 }  // namespace
