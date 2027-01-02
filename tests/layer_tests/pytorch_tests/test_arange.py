@@ -194,6 +194,29 @@ class TestArange(PytorchLayerTest):
                                             "ref_value": torch.tensor(1, dtype=dtype).numpy()})
 
 
+class TestArangeConstArgs(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array(0, dtype=np.int64),)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("args", [(2.5,), (0, 2.5), (0.5, 3), (0, 1, 0.3), (0, 1, 0.25),
+                                      (-3, 3, 1.5), (5, 0, -0.5), (1, 2, 0.25), (0, 5), (1, 10, 2)])
+    def test_arange_const_args(self, args, ie_device, precision, ir_version):
+        # Python scalar arguments: the result is float if any of them is a float, int64 otherwise.
+        class aten_arange_const_args(torch.nn.Module):
+            def __init__(self, args):
+                super().__init__()
+                self.args = args
+
+            def forward(self, x):
+                return torch.arange(*self.args) + x
+
+        self._test(aten_arange_const_args(args), "aten::arange", ie_device, precision, ir_version,
+                   trace_model=True, freeze_model=False)
+
+
 class TestArangeLegacy(PytorchLayerTest):
     def _prepare_input(self, end, start=None, step=None, dtype="int64", ref_dtype=None):
         scalars = [x for x in [start, end, step] if x is not None]

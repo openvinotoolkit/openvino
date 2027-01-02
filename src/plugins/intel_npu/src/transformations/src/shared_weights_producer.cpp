@@ -49,8 +49,19 @@ SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_
         shared_weight_sources.push_back(shared_source);
     }
 
-    auto shared_ctx_ptr = SharedWeightsContextExtractor::extract_weight_sharing_context(shared_sources_with_constants);
-    return {std::move(shared_weight_sources), std::move(shared_ctx_ptr)};
+    // Constants already page-aligned in a mapped file are not copied: the context registers their mappings
+    auto shared_ctx_ptr =
+        SharedWeightsContextExtractor::extract_weight_sharing_context(shared_sources_with_constants,
+                                                                      collect_result.already_shared_constants);
+    for (const auto& [source_id, mapped_source] : shared_ctx_ptr->m_cache_sources) {
+        if (const auto mapped_buffer = mapped_source.m_weights.lock()) {
+            logger.info("SHARED_WEIGHTS: registered mapped source buffer: source_id: %llu, ptr: %p, size: %zu",
+                        static_cast<unsigned long long>(source_id),
+                        static_cast<void*>(mapped_buffer->data_as<char>()),
+                        mapped_buffer->size());
+        }
+    }
+    return {std::move(shared_weight_sources), std::move(shared_ctx_ptr), collect_result.statistic.make_view()};
 }
 
 }  // namespace transformations
