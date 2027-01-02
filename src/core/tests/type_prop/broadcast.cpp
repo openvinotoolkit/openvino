@@ -1372,20 +1372,22 @@ shared_ptr<ov::Node> make_shifted_shape_of(const ov::Dimension& dim, int64_t shi
 }
 }  // namespace
 
-TEST(type_prop, broadcast_v3_target_shape_with_negative_lower_bound) {
+using BroadcastBoundTest = TypePropOpTest<ov::op::v3::Broadcast>;
+
+TEST_F(BroadcastBoundTest, target_shape_with_negative_lower_bound) {
     auto arg = ov::op::v0::Constant::create(ov::element::i32, {1}, {1});
     auto target_shape = make_shifted_shape_of({1, 5}, -2);
 
-    auto bc = make_shared<ov::op::v3::Broadcast>(arg, target_shape);
+    auto bc = make_op(arg, target_shape);
 
     EXPECT_EQ(bc->get_output_partial_shape(0), (ov::PartialShape{{0, 3}}));
 }
 
-TEST(type_prop, broadcast_v3_target_shape_with_zero_upper_bound) {
+TEST_F(BroadcastBoundTest, target_shape_with_zero_upper_bound) {
     auto arg = ov::op::v0::Constant::create(ov::element::i32, {1}, {1});
     auto target_shape = make_shifted_shape_of({1, 2}, -2);
 
-    auto bc = make_shared<ov::op::v3::Broadcast>(arg, target_shape);
+    auto bc = make_op(arg, target_shape);
 
     EXPECT_EQ(bc->get_output_partial_shape(0), (ov::PartialShape{0}));
 }
