@@ -3,11 +3,11 @@
 //
 
 #include "common_test_utils/node_builders/constant.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "utils/fusing_test_utils.hpp"
-#include "transformations/rt_info/decompression.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "transformations/rt_info/decompression.hpp"
+#include "utils/fusing_test_utils.hpp"
 #include "utils/general_utils.h"
 
 using namespace CPUTestUtils;
@@ -50,7 +50,8 @@ namespace test {
               |Output|
               --------
 
- * 2. Graph with Transpose. In case of (transpose_b == false), ConvertMatMulToFC() transformation should insert Transpose on weights.
+ * 2. Graph with Transpose. In case of (transpose_b == false), ConvertMatMulToFC() transformation should insert
+ Transpose on weights.
  * It must not fold and must remain in the execution graph.
  * Graph before:
    ------------             ------------
@@ -188,7 +189,8 @@ protected:
         ElementType netType = ElementType::f32;
         ElementType convertOutType = ElementType::f32;
         auto weiConstElemType = origWeiConstElemType;
-        if (intel_cpu::contains_key_value(additionalConfig, {ov::hint::inference_precision.name(), ov::element::bf16})) {
+        if (intel_cpu::contains_key_value(additionalConfig,
+                                          {ov::hint::inference_precision.name(), ov::element::bf16})) {
             convertOutType = inType = outType = netType = ElementType::bf16;
             weiConstElemType = (weiConstElemType != ElementType::f32) ? weiConstElemType : ElementType::bf16;
         } else {
@@ -268,12 +270,20 @@ std::vector<ov::AnyMap> filter_additional_config_bf16() {
 std::vector<CPUSpecificParams> filter_specific_params(bool trySetMlas) {
     std::vector<CPUSpecificParams> specificParams;
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#    if defined(OV_CPU_WITH_KLEIDIAI)
+    if (trySetMlas && ov::with_cpu_arm_sme2()) {
+        specificParams.push_back(CPUSpecificParams{{}, {}, {"kleidiai"}, "kleidiai"});
+    } else {
+        specificParams.push_back(CPUSpecificParams{{}, {}, {"acl"}, "acl"});
+    }
+#    else
     specificParams.push_back(CPUSpecificParams{{}, {}, {"acl"}, "acl"});
+#    endif
 #else
     if (trySetMlas) {
-#ifdef OV_CPU_WITH_MLAS
+#    ifdef OV_CPU_WITH_MLAS
         specificParams.push_back(CPUSpecificParams{{}, {}, {"gemm_mlas"}, "gemm_mlas"});
-#endif
+#    endif
     }
     // try set onednn jit params if we can't or shouldn't use mlas
     if (specificParams.empty()) {
@@ -285,6 +295,14 @@ std::vector<CPUSpecificParams> filter_specific_params(bool trySetMlas) {
     }
 #endif
     return specificParams;
+}
+
+std::vector<CPUSpecificParams> filter_specific_params_rank3() {
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+    return {CPUSpecificParams{{}, {}, {"acl"}, "acl"}};
+#else
+    return filter_specific_params(true);
+#endif
 }
 
 std::vector<CPUSpecificParams> filter_specific_params_bf16() {
@@ -326,22 +344,53 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_BF16,
                          testParams2D_BF16_smoke,
                          MatMulDecompressConvertTest::getTestCaseName);
 
-const auto testParams3D_FP32_smoke = ::testing::Combine(::testing::ValuesIn(inputShapes3D),
-                                                        ::testing::ValuesIn(transposeParams),
-                                                        ::testing::Values(ElementType::f32),
-                                                        ::testing::Values(emptyConfig),
-                                                        ::testing::ValuesIn(filter_specific_params(true)));
+const auto inputShapes3D_rank2 = [] {
+    std::vector<std::vector<InputShape>> shapes;
+    for (const auto& inputShape : inputShapes3D) {
+        if (inputShape[1].second.front().size() == 2) {
+            shapes.push_back(inputShape);
+        }
+    }
+    return shapes;
+}();
+
+const auto inputShapes3D_rank3 = [] {
+    std::vector<std::vector<InputShape>> shapes;
+    for (const auto& inputShape : inputShapes3D) {
+        if (inputShape[1].second.front().size() == 3) {
+            shapes.push_back(inputShape);
+        }
+    }
+    return shapes;
+}();
+
+const auto testParams3D_FP32_smoke_rank2 = ::testing::Combine(::testing::ValuesIn(inputShapes3D_rank2),
+                                                              ::testing::ValuesIn(transposeParams),
+                                                              ::testing::Values(ElementType::f32),
+                                                              ::testing::Values(emptyConfig),
+                                                              ::testing::ValuesIn(filter_specific_params(true)));
 
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_FP32,
                          MatMulDecompressConvertTest,
-                         testParams3D_FP32_smoke,
+                         testParams3D_FP32_smoke_rank2,
+                         MatMulDecompressConvertTest::getTestCaseName);
+
+const auto testParams3D_FP32_smoke_rank3 = ::testing::Combine(::testing::ValuesIn(inputShapes3D_rank3),
+                                                              ::testing::ValuesIn(transposeParams),
+                                                              ::testing::Values(ElementType::f32),
+                                                              ::testing::Values(emptyConfig),
+                                                              ::testing::ValuesIn(filter_specific_params_rank3()));
+
+INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_FP32_Rank3Wei,
+                         MatMulDecompressConvertTest,
+                         testParams3D_FP32_smoke_rank3,
                          MatMulDecompressConvertTest::getTestCaseName);
 
 const auto testParams3D_smoke = ::testing::Combine(::testing::ValuesIn(inputShapes3D),
-                                                        ::testing::ValuesIn(transposeParams),
-                                                        ::testing::Values(ElementType::f16, ElementType::bf16),
-                                                        ::testing::Values(emptyConfig),
-                                                        ::testing::ValuesIn(filter_specific_params(false)));
+                                                   ::testing::ValuesIn(transposeParams),
+                                                   ::testing::Values(ElementType::f16, ElementType::bf16),
+                                                   ::testing::Values(emptyConfig),
+                                                   ::testing::ValuesIn(filter_specific_params(false)));
 
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D,
                          MatMulDecompressConvertTest,
@@ -445,7 +494,8 @@ protected:
         ElementType netType = ElementType::f32;
         ElementType convertOutType = ElementType::f32;
         auto weiConstElemType = origWeiConstElemType;
-        if (intel_cpu::contains_key_value(additionalConfig, {ov::hint::inference_precision.name(), ov::element::bf16})) {
+        if (intel_cpu::contains_key_value(additionalConfig,
+                                          {ov::hint::inference_precision.name(), ov::element::bf16})) {
             convertOutType = inType = outType = netType = ElementType::bf16;
             weiConstElemType = (weiConstElemType != ElementType::f32) ? weiConstElemType : ElementType::bf16;
         } else {
@@ -459,7 +509,8 @@ protected:
         for (auto&& shape : {inShapeFC0, inShapeFC1}) {
             params.push_back(std::make_shared<ov::op::v0::Parameter>(inType, shape));
         }
-        std::shared_ptr<ov::Node> inputWeights = ov::test::utils::make_constant(weiConstElemType, inShapeWeights.get_shape());
+        std::shared_ptr<ov::Node> inputWeights =
+            ov::test::utils::make_constant(weiConstElemType, inShapeWeights.get_shape());
         if (weiConstElemType == ElementType::f16) {
             inputWeights = std::make_shared<ov::op::v0::Convert>(inputWeights, convertOutType);
             mark_as_decompression(inputWeights);
@@ -497,7 +548,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_FP16_2,
 
 }  // namespace
 
-
 /* This test covers NNCF-case when decompression convert has not only MatMul consumer.
  * Graph before:
    ------------             ---------------
@@ -507,7 +557,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_FP16_2,
         |         ---------------------------------
         |         |Convert(decompression f16->f32)|
         |         ---------------------------------
-        |             |                       | 
+        |             |                       |
     ----------------------------        -----------------------
     |MatMul (transposed_b=true)|        |       Result        |
     ----------------------------        -----------------------
@@ -597,14 +647,14 @@ protected:
 
         // Check that Result has correct shape: the same as origin Constant
         const auto results = compiledModel.outputs();
-        const auto result_it = std::find_if(results.cbegin(), results.cend(),
-                                      [](const ov::Output<const ov::Node>& out) {
-                                        return out.get_node()->get_friendly_name() == "ConstantResult";
-                                        });
-        ASSERT_NE(result_it, results.cend())
-            << "Target Result has not been found!";
+        const auto result_it =
+            std::find_if(results.cbegin(), results.cend(), [](const ov::Output<const ov::Node>& out) {
+                return out.get_node()->get_friendly_name() == "ConstantResult";
+            });
+        ASSERT_NE(result_it, results.cend()) << "Target Result has not been found!";
         ASSERT_EQ(result_it->get_partial_shape(), inputDynamicShapes[1])
-            << "Target Result has not origin shape. It has: " << result_it->get_partial_shape() << " but should have origin: " << inputDynamicShapes[1];
+            << "Target Result has not origin shape. It has: " << result_it->get_partial_shape()
+            << " but should have origin: " << inputDynamicShapes[1];
     }
 };
 
