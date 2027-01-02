@@ -92,8 +92,8 @@ def _make_boundary_input():
 
 
 class TestHardshrink(PytorchLayerTest):
-    def _prepare_input(self):
-        return (self.random.randn(2, 4, 16, 16),)
+    def _prepare_input(self, dtype=torch.float32):
+        return (self.random.randn(2, 4, 16, 16, dtype=dtype),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -110,6 +110,7 @@ class TestHardshrink(PytorchLayerTest):
             ie_device,
             precision,
             ir_version,
+            kwargs_to_prepare_input={"dtype": dtype},
             **kwargs,
         )
 
@@ -195,8 +196,8 @@ class TestHardshrinkSpecialFloats(PytorchLayerTest):
 
 
 class TestSoftshrink(PytorchLayerTest):
-    def _prepare_input(self):
-        return (self.random.randn(2, 4, 16, 16),)
+    def _prepare_input(self, dtype=torch.float32):
+        return (self.random.randn(2, 4, 16, 16, dtype=dtype),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -213,6 +214,7 @@ class TestSoftshrink(PytorchLayerTest):
             ie_device,
             precision,
             ir_version,
+            kwargs_to_prepare_input={"dtype": dtype},
             **kwargs,
         )
 

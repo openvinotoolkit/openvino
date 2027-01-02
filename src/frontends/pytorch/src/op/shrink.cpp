@@ -34,21 +34,13 @@ OutputVector translate_hardshrink(const NodeContext& context) {
     }
     lambd = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
 
-    auto x_type = x.get_element_type();
-    Output<Node> x_cmp = x;
-    Output<Node> lambd_cmp = lambd;
-    if (x_type == element::f16 || x_type == element::bf16) {
-        x_cmp = context.mark_node(std::make_shared<v0::Convert>(x, element::f32));
-        lambd_cmp = context.mark_node(std::make_shared<v0::Convert>(lambd, element::f32));
-    }
-
     auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
     zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, x));
 
-    auto abs_x = context.mark_node(std::make_shared<v0::Abs>(x_cmp));
-    auto gt = context.mark_node(std::make_shared<v1::Greater>(abs_x, lambd_cmp));
-    auto is_nan_x = context.mark_node(std::make_shared<v10::IsNaN>(x_cmp));
-    auto is_nan_lambd = context.mark_node(std::make_shared<v10::IsNaN>(lambd_cmp));
+    auto abs_x = context.mark_node(std::make_shared<v0::Abs>(x));
+    auto gt = context.mark_node(std::make_shared<v1::Greater>(abs_x, lambd));
+    auto is_nan_x = context.mark_node(std::make_shared<v10::IsNaN>(x));
+    auto is_nan_lambd = context.mark_node(std::make_shared<v10::IsNaN>(lambd));
     auto is_nan = context.mark_node(std::make_shared<v1::LogicalOr>(is_nan_x, is_nan_lambd));
     auto mask = context.mark_node(std::make_shared<v1::LogicalOr>(gt, is_nan));
     auto res = context.mark_node(std::make_shared<v1::Select>(mask, x, zero));
