@@ -378,4 +378,24 @@ TEST_F(TypePropSegmentMaxTest, no_num_segments_const_segment_ids) {
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{3, Dimension::dynamic(), 81}));
     EXPECT_EQ(op->get_fill_mode(), op::FillMode::ZERO);
 }
+
+TEST_F(TypePropSegmentMaxTest, empty_segment_ids_no_num_segments) {
+    const auto data = std::make_shared<Parameter>(element::f32, PartialShape{0, 4});
+    const auto segment_ids = std::make_shared<Constant>(element::i64, Shape{0}, std::vector<int64_t>{});
+
+    const auto op = make_op(data, segment_ids, op::FillMode::ZERO);
+    op->validate_and_infer_types();
+
+    EXPECT_EQ(op->get_output_element_type(0), element::f32);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{0, 4}));
+}
+
+TEST_F(TypePropSegmentMaxTest, negative_segment_ids) {
+    const auto data = std::make_shared<Parameter>(element::f32, PartialShape{2, 4});
+    const auto segment_ids = std::make_shared<Constant>(element::i64, Shape{2}, std::vector<int64_t>{-1, 0});
+
+    OV_EXPECT_THROW(std::ignore = make_op(data, segment_ids, op::FillMode::ZERO),
+                    ov::NodeValidationFailure,
+                    HasSubstr("segment_ids must be non-negative."));
+}
 }  // namespace ov::test
