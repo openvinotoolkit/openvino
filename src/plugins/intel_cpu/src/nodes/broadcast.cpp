@@ -104,13 +104,21 @@ void Broadcast::getSupportedDescriptors() {
         const auto ndims = repeats.size();
 
         if (broadcastType == NUMPY) {
-            for (size_t i = 0LU; i < srcDims.size(); i++) {
-                const auto srcDim = srcDims[srcDims.size() - 1LU - i];
-                repeats[ndims - 1LU - i] = srcDim ? (repeats[ndims - 1LU - i] / srcDim) : 1;
+            for (size_t dim_idx = 0LU; dim_idx < srcDims.size(); dim_idx++) {
+                const auto src_dim = srcDims[srcDims.size() - 1LU - dim_idx];
+                if (src_dim != 0) {
+                    repeats[ndims - 1LU - dim_idx] /= src_dim;
+                } else {
+                    repeats[ndims - 1LU - dim_idx] = 1;
+                }
             }
         } else if (broadcastType == EXPLICIT) {
-            for (size_t i = 0LU; i < axesMapping.size(); i++) {
-                repeats[axesMapping[i]] = srcDims[i] ? (repeats[axesMapping[i]] / srcDims[i]) : 1;
+            for (size_t dim_idx = 0LU; dim_idx < axesMapping.size(); dim_idx++) {
+                if (srcDims[dim_idx] != 0) {
+                    repeats[axesMapping[dim_idx]] /= srcDims[dim_idx];
+                } else {
+                    repeats[axesMapping[dim_idx]] = 1;
+                }
             }
         }
         needPrepareParamsVar = true;
@@ -148,13 +156,21 @@ void Broadcast::prepareParams() {
     auto dstBlockedDims = getBlockedDims(getBaseMemDescAtOutputPort(0), getChildEdgeAt(0)->getMemory().getStaticDims());
 
     if (broadcastType == NUMPY) {
-        for (size_t i = 0LU; i < srcDims.size(); i++) {
-            const auto srcDim = srcDims[srcDims.size() - 1LU - i];
-            repeats[ndims - 1LU - i] = srcDim ? (repeats[ndims - 1LU - i] / srcDim) : 1;
+        for (size_t dim_idx = 0LU; dim_idx < srcDims.size(); dim_idx++) {
+            const auto src_dim = srcDims[srcDims.size() - 1LU - dim_idx];
+            if (src_dim != 0) {
+                repeats[ndims - 1LU - dim_idx] /= src_dim;
+            } else {
+                repeats[ndims - 1LU - dim_idx] = 1;
+            }
         }
     } else if (broadcastType == EXPLICIT) {
-        for (size_t i = 0; i < getInputShapeAtPort(AXES_MAPPING_IDX).getDims()[0]; i++) {
-            repeats[axesMapping[i]] = srcDims[i] ? (repeats[axesMapping[i]] / srcDims[i]) : 1;
+        for (size_t dim_idx = 0; dim_idx < getInputShapeAtPort(AXES_MAPPING_IDX).getDims()[0]; dim_idx++) {
+            if (srcDims[dim_idx] != 0) {
+                repeats[axesMapping[dim_idx]] /= srcDims[dim_idx];
+            } else {
+                repeats[axesMapping[dim_idx]] = 1;
+            }
         }
 
         VectorDims newSrcBlockedDims = VectorDims(dstBlockedDims.size(), 1);
