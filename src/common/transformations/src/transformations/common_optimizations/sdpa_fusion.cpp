@@ -593,7 +593,7 @@ SDPAFusionMatcherSinks::SDPAFusionMatcherSinks() {
         const auto& k_node = pm.at(k);
         const auto& v_node = pm.at(v);
 
-        if (pm.at(mask).get_partial_shape().rank().get_length() > 4)
+        if (mask_present && pm.at(mask).get_partial_shape().rank().get_length() > 4)
             return false;
 
         auto T = q_node.get_element_type();
