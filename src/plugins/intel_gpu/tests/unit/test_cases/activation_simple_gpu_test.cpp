@@ -747,6 +747,43 @@ TEST(activation_fw_gpu, softplus_negative_tail) {
     run(data_types::f32, input_values);
 }
 
+TEST(activation_fw_gpu, gelu_negative_tail) {
+    auto& engine = get_test_engine();
+    RecordProperty("device", engine.get_device_info().dev_name);
+
+    // 1 + erf(x / sqrt(2)) cancels for x < 0: 0 below about x = -5.5 in f32 and x = -3.7 in f16.
+    // Every expected value below is a normal number of its type.
+    const auto run = [&](data_types data_type, const std::vector<float>& input_values, const auto& typed_inputs, float tolerance) {
+        using ValueType = typename std::decay_t<decltype(typed_inputs)>::value_type;
+        const tensor input_shape{1, 1, static_cast<tensor::value_type>(input_values.size()), 1};
+        auto input = engine.allocate_memory({data_type, format::bfyx, input_shape});
+        set_values(input, typed_inputs);
+
+        topology topology(input_layout("input", input->get_layout()),
+                          activation("gelu", input_info("input"), activation_func::gelu));
+        network network(engine, topology, get_test_default_config(engine));
+        network.set_input_data("input", input);
+        auto output = network.execute().at("gelu").get_memory();
+        mem_lock<ValueType, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), input_values.size());
+
+        for (size_t i = 0; i < input_values.size(); ++i) {
+            const auto x = static_cast<double>(input_values[i]);
+            SCOPED_TRACE(::testing::Message() << ov::element::Type(data_type).get_type_name() << " input " << x);
+            const auto reference = 0.5 * x * std::erfc(-x / std::sqrt(2.0));
+            const auto expected = static_cast<float>(static_cast<ValueType>(reference));
+            const auto actual = static_cast<float>(output_ptr[i]);
+            EXPECT_NEAR(actual, expected, std::abs(expected) * tolerance);
+        }
+    };
+
+    const std::vector<float> f16_values = {-4.0f, -3.75f, -3.5f, -3.25f, -3.0f};
+    const std::vector<float> f32_values = {-12.0f, -10.0f, -8.0f, -6.0f, -5.0f, -4.0f, -3.0f};
+    // f16: the argument x * 0.7071067811865475h is rounded to half, hence the wider tolerance
+    run(data_types::f16, f16_values, std::vector<ov::float16>(f16_values.begin(), f16_values.end()), 2e-2f);
+    run(data_types::f32, f32_values, f32_values, 1e-4f);
+}
+
 template <data_types DataType, typename ValueType>
 void test_swoosh_activation(float offset, float bias, float tolerance) {
     auto& engine = get_test_engine();
