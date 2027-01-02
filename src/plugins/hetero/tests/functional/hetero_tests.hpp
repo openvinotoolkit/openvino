@@ -8,6 +8,7 @@
 #include <memory>
 #include <streambuf>
 #include <string>
+#include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/runtime/core.hpp"
@@ -27,6 +28,9 @@ struct MockHsmImport {
     bool export_not_implemented = false;  //!< export_model throws ov::NotImplemented, like the Auto batch plugin.
 };
 MockHsmImport& mock_hsm_import();
+
+// Model names MOCK0 got in ov::trace_model_info, in the order of its compilations.
+std::vector<std::string>& mock_trace_names();
 
 // Output buffer that collects the written bytes and fails every seek.
 class NonSeekableOutputBuffer : public std::streambuf {

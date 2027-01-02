@@ -272,7 +272,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     // auto-batch settings
     ov::AnyMap compiled_model_config;
     for (const auto& c : full_properties) {
-        if (supported_configKeys.end() != std::find(supported_configKeys.begin(), supported_configKeys.end(), c.first))
+        if (c.first != ov::trace_model_info.name() &&
+            supported_configKeys.end() != std::find(supported_configKeys.begin(), supported_configKeys.end(), c.first))
             compiled_model_config.insert(c);
     }
     ov::SoPtr<ov::ICompiledModel> compiled_model_with_batch;

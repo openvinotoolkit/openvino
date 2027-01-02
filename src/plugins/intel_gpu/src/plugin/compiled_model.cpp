@@ -335,6 +335,7 @@ void CompiledModel::export_model(std::ostream& model) const {
             plaintext_capacity);
         return;
     }
+    // The legacy format is being frozen, so only HSM stores the model name.
     std::unique_ptr<cldnn::BinaryOutputBuffer> ob_ptr =
         encryption_callbacks.encrypt
             ? std::make_unique<cldnn::EncryptedBinaryOutputBuffer>(model, encryption_callbacks.encrypt)

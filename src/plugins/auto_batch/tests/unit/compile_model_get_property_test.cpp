@@ -147,10 +147,14 @@ TEST_P(CompileModelStoredNameTest, StoredNameIsTakenFromHardwareModel) {
             compile_model(MatcherCast<const std::shared_ptr<const ov::Model>&>(_), MatcherCast<const std::string&>(_), _))
         .WillByDefault(Return(m_mock_compile_model));
 
+    const auto trace_info = ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "trace_name"}});
+    m_plugin->set_property({trace_info});
     const ov::AnyMap configs = {{ov::auto_batch_timeout(static_cast<uint32_t>(200))},
-                                {ov::device::priorities("CPU(16)")}};
+                                {ov::device::priorities("CPU(16)")},
+                                {trace_info}};
     const auto compiled = m_plugin->compile_model(m_model, configs);
     EXPECT_EQ(compiled->get_model_name(), "hardware_name");
+    EXPECT_ANY_THROW(compiled->get_property(ov::trace_model_info.name()));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_AutoBatch_BehaviorTests,

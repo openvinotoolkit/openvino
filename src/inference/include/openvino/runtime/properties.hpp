@@ -267,7 +267,7 @@ static constexpr Property<std::string, PropertyMutability::RO> model_name{"NETWO
  * Supported key:
  *  - "model_name": model name reported by ov::model_name and used in profiling markers.
  *    It takes priority over the friendly name of the model and over the name stored in a compiled blob.
- *    It is stored in the exported or cached blob and reported on import or cache hit if no other name is known.
+ *    A device may store it in the exported or cached blob, then it is reported if no other name is known.
  *    The name is used for tracing only and does not affect the cache identity.
  * Pass it to each call: setting it with set_property has no effect.
  * Devices that do not support the property ignore it.
