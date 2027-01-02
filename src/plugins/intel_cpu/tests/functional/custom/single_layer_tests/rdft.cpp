@@ -1,12 +1,23 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "utils/cpu_test_utils.hpp"
+#include "openvino/op/rdft.hpp"
+
+#include <gmock/gmock.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <span>
+#include <utility>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/irdft.hpp"
-#include "openvino/op/rdft.hpp"
+#include "openvino/op/stft.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -591,6 +602,121 @@ INSTANTIATE_TEST_SUITE_P(smoke_RDFT_CPU_4D,
                          RDFTTestCPU,
                          ::testing::Combine(::testing::ValuesIn(precisions), ::testing::ValuesIn(getParams4D())),
                          RDFTTestCPU::getTestCaseName);
+
+enum class RealSignalOp { RDFT, STFT };
+
+using RealSignalBinsParams = std::tuple<RealSignalOp, size_t>;  // operation, signal size
+
+class RealSignalBinsTestCPU : public testing::TestWithParam<RealSignalBinsParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<RealSignalBinsParams>& obj) {
+        const auto& [op, signalSize] = obj.param;
+        return std::string(op == RealSignalOp::RDFT ? "RDFT" : "STFT") + "_signalSize=" + std::to_string(signalSize);
+    }
+};
+
+TEST_P(RealSignalBinsTestCPU, ImaginaryPartIsExactlyZero) {
+    const auto& [op, signalSize] = GetParam();
+    constexpr size_t numSignals = 8;
+    const size_t numBins = signalSize / 2 + 1;
+    const Shape shape{numSignals, signalSize};
+
+    auto param = std::make_shared<ov::op::v0::Parameter>(element::f32, shape);
+    std::shared_ptr<Node> node;
+    if (op == RealSignalOp::RDFT) {
+        node = std::make_shared<ov::op::v9::RDFT>(param, ov::op::v0::Constant::create(element::i64, Shape{1}, {1}));
+    } else {
+        // One frame per signal and a window of ones, so the result is the same as for RDFT
+        auto window = ov::op::v0::Constant::create(element::f32, Shape{signalSize}, {1.0F});
+        auto frame = ov::op::v0::Constant::create(element::i32, Shape{}, {static_cast<int32_t>(signalSize)});
+        node = std::make_shared<ov::op::v15::STFT>(param, window, frame, frame, false);
+    }
+    auto model = std::make_shared<Model>(node, ParameterVector{param});
+
+    auto compiledModel = Core().compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+    auto inferRequest = compiledModel.create_infer_request();
+    const auto input = utils::create_and_fill_tensor_normal_distribution(element::f32, shape, 0, 1, 1);
+    inferRequest.set_input_tensor(input);
+    inferRequest.infer();
+
+    const auto output = inferRequest.get_output_tensor();
+    ASSERT_EQ(output.get_size(), numSignals * numBins * 2);
+    const auto* in = input.data<const float>();
+    const auto* out = output.data<const float>();
+    for (size_t signal = 0; signal < numSignals; signal++) {
+        double dc = 0;
+        double nyquist = 0;
+        for (size_t n = 0; n < signalSize; n++) {
+            const double value = in[signal * signalSize + n];
+            dc += value;
+            nyquist += n % 2 == 0 ? value : -value;
+        }
+        for (const auto& [bin, expected] : {std::pair<size_t, double>{0, dc}, {signalSize / 2, nyquist}}) {
+            const auto* actual = out + (signal * numBins + bin) * 2;
+            SCOPED_TRACE(testing::Message() << "signal " << signal << ", bin " << bin);
+            EXPECT_NEAR(actual[0], expected, 1e-3);
+            // atan2(-0, x) returns -pi for negative x, so the sign of zero matters.
+            EXPECT_EQ(actual[1], 0.0F);
+            EXPECT_FALSE(std::signbit(actual[1]));
+        }
+    }
+}
+
+const std::vector<size_t> evenSignalSizes{6, 16, 20, 30, 254, 400, 512, 1000};
+
+bool usesPluginRDFTTable() {
+#if defined(OPENVINO_ARCH_X86_64)
+    // RDFT uses oneDNN's ISA cap to choose between the plugin and the core reference implementation.
+    return ov::intel_cpu::hasOneDnnAvx2Support();
+#else
+    return true;
+#endif
+}
+
+TEST(smoke_RDFT_CPU_RealSignalBins, ExactQuarterTurnsOnFirstAxis) {
+    if (!usesPluginRDFTTable()) {
+        GTEST_SKIP() << "The core reference implementation bypasses the CPU plugin's DFT table";
+    }
+
+    // The first axis uses a complex DFT. Twenty rows exercise both SIMD blocks and the tail on AVX2 and AVX-512.
+    constexpr size_t rows = 20;
+    auto param = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{rows, 2});
+    auto axes = ov::op::v0::Constant::create(element::i64, Shape{2}, {0, 1});
+    auto rdft = std::make_shared<ov::op::v9::RDFT>(param, axes);
+    auto model = std::make_shared<Model>(rdft, ParameterVector{param});
+    auto compiledModel = Core().compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+    auto request = compiledModel.create_infer_request();
+
+    // An impulse at (rows / 4, 1) gives (-i)^k in column zero and its negative in column one.
+    auto input = request.get_input_tensor();
+    auto* data = input.data<float>();
+    std::fill_n(data, input.get_size(), 0.0F);
+    data[(rows / 4) * 2 + 1] = 1.0F;
+    request.infer();
+
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (Shape{rows, 2, 2}));
+    const auto* out = output.data<const float>();
+    static constexpr std::array<std::pair<float, float>, 4> expected{
+        {{1.0F, 0.0F}, {0.0F, -1.0F}, {-1.0F, 0.0F}, {0.0F, 1.0F}}};
+    for (size_t k = 0; k < rows; ++k) {
+        const auto& [re, im] = expected[k % expected.size()];
+        EXPECT_THAT(std::span(out + 4 * k, 4), testing::ElementsAre(re, im, -re, -im)) << "row " << k;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_RDFT_CPU_RealSignalBins,
+                         RealSignalBinsTestCPU,
+                         ::testing::Combine(::testing::Values(RealSignalOp::RDFT),
+                                            ::testing::ValuesIn(usesPluginRDFTTable() ? evenSignalSizes
+                                                                                      : std::vector<size_t>{16, 512})),
+                         RealSignalBinsTestCPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_STFT_CPU_RealSignalBins,
+                         RealSignalBinsTestCPU,
+                         ::testing::Combine(::testing::Values(RealSignalOp::STFT),
+                                            ::testing::ValuesIn(evenSignalSizes)),
+                         RealSignalBinsTestCPU::getTestCaseName);
 
 }  // namespace
 }  // namespace test
