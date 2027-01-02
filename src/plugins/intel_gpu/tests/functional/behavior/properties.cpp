@@ -187,13 +187,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_ModelName,
                              return std::string(std::get<0>(info.param) ? "Hsm" : "Legacy") + (std::get<1>(info.param) ? "Encrypted" : "Plain");
                          });
 
-TEST_F(TestPropertiesGPU, LongModelNameIsTruncatedInHsmBlob) {
+TEST_F(TestPropertiesGPU, TooLongModelNameIsNotStoredInHsmBlob) {
     ov::Core core;
-    const auto name_config = ov::trace_model_info(std::map<std::string, std::string>{{"model_name", std::string(5000, 'x')}});
-    std::stringstream blob;
-    core.compile_model(model, ov::test::utils::DEVICE_GPU, name_config, ov::intel_gpu::export_hsm_format(true)).export_model(blob);
+    const auto imported_name = [&](const std::string& name) {
+        std::stringstream blob;
+        core.compile_model(model,
+                           ov::test::utils::DEVICE_GPU,
+                           ov::trace_model_info(std::map<std::string, std::string>{{"model_name", name}}),
+                           ov::intel_gpu::export_hsm_format(true))
+            .export_model(blob);
+        return core.import_model(blob, ov::test::utils::DEVICE_GPU).get_property(ov::model_name);
+    };
 
-    EXPECT_EQ(core.import_model(blob, ov::test::utils::DEVICE_GPU).get_property(ov::model_name), std::string(4096, 'x'));
+    EXPECT_EQ(imported_name(std::string(4096, 'x')), std::string(4096, 'x'));
+    EXPECT_EQ(imported_name(std::string(4097, 'x')), "");
 }
 
 TEST_F(TestPropertiesGPU, HsmBlobWithOversizedModelNameIsRejected) {

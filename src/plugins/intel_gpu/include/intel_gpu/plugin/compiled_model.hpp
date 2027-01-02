@@ -68,7 +68,7 @@ public:
     // v4: rope primitive persists config.cos_sin_ndims.
     static constexpr uint32_t runtime_requirements_version = 4;
 
-    // Longer model names are truncated on HSM export.
+    // Longer model names are not stored in HSM blobs.
     static constexpr size_t model_name_max_size = 4096;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting

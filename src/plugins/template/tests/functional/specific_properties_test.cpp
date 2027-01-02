@@ -138,6 +138,19 @@ TEST(ModelNameTest, ModelNameCanBeGivenAsAnyMap) {
     EXPECT_EQ(core->import_model(blob, "TEMPLATE", config).get_property(ov::model_name), "any/id");
 }
 
+TEST(ModelNameTest, ModelNameCanBeGivenAsString) {
+    auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
+    const ov::AnyMap config{{ov::trace_model_info.name(), "{model_name:my model, {v2}}"}};
+    auto compiled = core->compile_model(make_named_model("org/model"), "TEMPLATE", config);
+    EXPECT_EQ(compiled.get_property(ov::model_name), "my model, {v2}");
+}
+
+TEST(ModelNameTest, MalformedModelNameStringIsRejected) {
+    auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
+    const ov::AnyMap config{{ov::trace_model_info.name(), "{key:a,b}"}};
+    EXPECT_THROW(core->compile_model(make_named_model("org/model"), "TEMPLATE", config), ov::Exception);
+}
+
 TEST(ModelNameTest, ExportedBlobKeepsNameAndImportCanOverrideIt) {
     auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
     std::stringstream blob;

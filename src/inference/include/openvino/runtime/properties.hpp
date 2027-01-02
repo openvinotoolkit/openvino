@@ -270,6 +270,7 @@ static constexpr Property<std::string, PropertyMutability::RO> model_name{"NETWO
  *    A device may store it in the exported or cached blob, then it is reported if no other name is known.
  *    The name is used for tracing only and does not affect the cache identity.
  * Pass it to each call: setting it with set_property has no effect.
+ * As a string, only the form "{model_name:<name>}" is accepted.
  * Devices that do not support the property ignore it.
  * @ingroup ov_runtime_cpp_prop_api
  */

@@ -323,11 +323,12 @@ void CompiledModel::export_model(std::ostream& model) const {
                                                 !m_config.get_enable_weightless()
                                             ? estimate_encrypted_payload_capacity(*get_graph(0)->get_network()->get_program())
                                             : 0;
+        const auto name = get_model_name();
         hsm::write_model(
             model,
             cache_mode,
             m_runtime_requirements,
-            std::string{get_model_name().substr(0, model_name_max_size)},
+            std::string{name.size() <= model_name_max_size ? name : std::string_view{}},
             [&](cldnn::BinaryOutputBuffer& output) {
                 export_payload(output);
             },
