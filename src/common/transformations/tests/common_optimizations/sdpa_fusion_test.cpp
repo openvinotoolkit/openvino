@@ -997,6 +997,51 @@ TEST_F(TransformationTestsF, SDPAFusionTest13) {
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
+TEST_F(TransformationTestsF, SDPAFusionTest_SinksWithoutMask) {
+    const PartialShape query_shape{1, 64, 1, 64};
+    const PartialShape key_shape{1, 8, 8, 3, 64};
+    const PartialShape value_shape{1, 8, 8, 3, 64};
+
+    const Shape key_reshaped{1, 64, 3, 64};
+    const Shape value_reshaped{1, 64, 3, 64};
+
+    const Shape sinks_shape{1, 64, 1, 1};
+    std::vector<size_t> sinks_broadcast_shape{1, 64, 1, 1};
+
+    const Shape final_order{0, 2, 1, 3};
+
+    SDPA sdpa(f16, query_shape, key_shape, value_shape);
+    SDPA sdpa_ref(f16, query_shape, key_shape, value_shape);
+
+    {
+        sdpa.set_scale(0.125f);
+        sdpa.set_sinks(sinks_shape, sinks_broadcast_shape, SinksSliceType::Slice);
+
+        sdpa.reshape_k(key_reshaped);
+        sdpa.reshape_v(value_reshaped);
+
+        sdpa.create_pattern_sdpa(true);
+        sdpa.transpose_sdpa(final_order);
+        model = sdpa.build_model();
+        manager.register_pass<ov::pass::SDPAFusion>();
+    }
+
+    {
+        sdpa_ref.set_scale(0.125f);
+        sdpa_ref.set_sinks(sinks_shape, sinks_broadcast_shape);
+
+        sdpa_ref.reshape_k(key_reshaped);
+        sdpa_ref.reshape_v(value_reshaped);
+
+        sdpa_ref.create_reference_sdpa();
+        sdpa_ref.transpose_sdpa(final_order);
+        model_ref = sdpa_ref.build_model();
+    }
+
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
 TEST_F(TransformationTestsF, SDPAFusionTest14) {
     const PartialShape query_shape{1, 64, 1, 64};
     const PartialShape key_shape{1, 8, 8, 3, 64};
