@@ -129,18 +129,23 @@ void SyncInferRequest::copy_tensor_if_needed(const ov::SoPtr<ov::ITensor>& src,
     auto ptrSrc = static_cast<char*>(src->data());
     ptrdiff_t szDst = dst->get_byte_size();
     ptrdiff_t szSrc = src->get_byte_size();
+    // the batched tensor is continuous, so a request tensor with strides is copied through a view of its part
     if (bInput) {
         ptrdiff_t offset = szSrc != szDst ? m_batch_id * szDst / m_batch_size : 0;
         if ((ptrDst + offset) == ptrSrc)
             return;
-        else
+        else if (src->is_continuous())
             memcpy(ptrDst + offset, ptrSrc, szSrc);
+        else
+            src->copy_to(ov::make_tensor(src->get_element_type(), src->get_shape(), ptrDst + offset));
     } else {
         ptrdiff_t offset = szSrc != szDst ? m_batch_id * szSrc / m_batch_size : 0;
         if ((ptrSrc + offset) == ptrDst)
             return;
-        else
+        else if (dst->is_continuous())
             memcpy(ptrDst, ptrSrc + offset, szDst);
+        else
+            ov::make_tensor(dst->get_element_type(), dst->get_shape(), ptrSrc + offset)->copy_to(dst._ptr);
     }
 }
 

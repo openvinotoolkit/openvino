@@ -89,19 +89,28 @@ TEST(smoke_AutoBatchPassThroughTest, OutputsOfFullBatch) {
         requests.push_back(compiled_model.create_infer_request());
     }
 
-    // the second iteration sets other tensors
+    const auto to_dense = [&shape](const ov::Tensor& tensor) {
+        ov::Tensor dense(ov::element::f32, shape);
+        tensor.copy_to(dense);
+        return dense;
+    };
+
+    // the second iteration sets other tensors, which have gaps between the rows
     for (size_t iteration = 0; iteration < 2; ++iteration) {
+        const ov::Shape storage_shape{1, 2, 2, iteration == 0 ? 2u : 4u};
+        const ov::Coordinate begin{0, 0, 0, 0}, end{1, 2, 2, 2};
         std::vector<ov::Tensor> inputs, input_copies, outputs;
         for (size_t i = 0; i < batch_size; ++i) {
             const auto seed = static_cast<int>(iteration * batch_size + i) + 1;
-            inputs.push_back(
+            input_copies.push_back(
                 ov::test::utils::create_and_fill_tensor(ov::element::f32,
                                                         shape,
                                                         ov::test::utils::InputGenerateData(-5, 10, 1, seed)));
-            input_copies.emplace_back(ov::element::f32, shape);
-            inputs[i].copy_to(input_copies[i]);
-            outputs.emplace_back(ov::element::f32, shape);
-            std::fill_n(outputs[i].data<float>(), outputs[i].get_size(), -100.f);
+            inputs.emplace_back(ov::Tensor(ov::element::f32, storage_shape), begin, end);
+            input_copies[i].copy_to(inputs[i]);
+            ov::Tensor output_storage(ov::element::f32, storage_shape);
+            std::fill_n(output_storage.data<float>(), output_storage.get_size(), -100.f);
+            outputs.emplace_back(output_storage, begin, end);
             requests[i].set_input_tensor(inputs[i]);
             requests[i].set_output_tensor(1, outputs[i]);
             requests[i].start_async();
@@ -114,9 +123,9 @@ TEST(smoke_AutoBatchPassThroughTest, OutputsOfFullBatch) {
 
             EXPECT_EQ(requests[i].get_output_tensor(0).data(), inputs[i].data());
             EXPECT_EQ(requests[i].get_output_tensor(1).data(), outputs[i].data());
-            ov::test::utils::compare(input_copies[i], inputs[i], 0.0, 0.0);
-            ov::test::utils::compare(expected[0], requests[i].get_output_tensor(0), 0.0, 0.0);
-            ov::test::utils::compare(expected[1], outputs[i], 0.0, 0.0);
+            ov::test::utils::compare(input_copies[i], to_dense(inputs[i]), 0.0, 0.0);
+            ov::test::utils::compare(expected[0], to_dense(requests[i].get_output_tensor(0)), 0.0, 0.0);
+            ov::test::utils::compare(expected[1], to_dense(outputs[i]), 0.0, 0.0);
             ov::test::utils::compare(expected[2], requests[i].get_output_tensor(2));
         }
     }
