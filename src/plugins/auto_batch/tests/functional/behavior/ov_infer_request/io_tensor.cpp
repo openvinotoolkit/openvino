@@ -1,8 +1,12 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #include "behavior/ov_infer_request/io_tensor.hpp"
+
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 
 using namespace ov::test::behavior;
 
@@ -66,5 +70,56 @@ INSTANTIATE_TEST_SUITE_P(smoke_AutoBatch_BehaviorTests,
                                             ::testing::Values(ov::test::utils::DEVICE_BATCH),
                                             ::testing::ValuesIn(AutoBatchConfigs())),
                          OVInferRequestCheckTensorPrecision::getTestCaseName);
+
+// The instances above run one request, so they end by the batch timeout and never run a full batch.
+TEST(smoke_AutoBatchPassThroughTest, OutputsOfFullBatch) {
+    constexpr size_t batch_size = 4;
+    const ov::Shape shape{1, 2, 2, 2};
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    // outputs: 0 = x (not set), 1 = x (set), 2 = relu(x)
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{param->output(0), param->output(0), relu->output(0)},
+                                             ov::ParameterVector{param});
+    const ov::AnyMap config{{ov::device::priorities.name(), std::string(ov::test::utils::DEVICE_TEMPLATE) + "(4)"},
+                            {ov::auto_batch_timeout(5000)}};
+    auto compiled_model =
+        ov::test::utils::PluginCache::get().core()->compile_model(model, ov::test::utils::DEVICE_BATCH, config);
+    std::vector<ov::InferRequest> requests;
+    for (size_t i = 0; i < batch_size; ++i) {
+        requests.push_back(compiled_model.create_infer_request());
+    }
+
+    // the second iteration sets other tensors
+    for (size_t iteration = 0; iteration < 2; ++iteration) {
+        std::vector<ov::Tensor> inputs, input_copies, outputs;
+        for (size_t i = 0; i < batch_size; ++i) {
+            const auto seed = static_cast<int>(iteration * batch_size + i) + 1;
+            inputs.push_back(
+                ov::test::utils::create_and_fill_tensor(ov::element::f32,
+                                                        shape,
+                                                        ov::test::utils::InputGenerateData(-5, 10, 1, seed)));
+            input_copies.emplace_back(ov::element::f32, shape);
+            inputs[i].copy_to(input_copies[i]);
+            outputs.emplace_back(ov::element::f32, shape);
+            std::fill_n(outputs[i].data<float>(), outputs[i].get_size(), -100.f);
+            requests[i].set_input_tensor(inputs[i]);
+            requests[i].set_output_tensor(1, outputs[i]);
+            requests[i].start_async();
+        }
+        for (size_t i = 0; i < batch_size; ++i) {
+            // shorter than the batch timeout, so it passes only if the requests run as one batch
+            ASSERT_TRUE(requests[i].wait_for(std::chrono::seconds(3)));
+            ov::TensorVector expected(model->get_results().size());
+            ASSERT_TRUE(model->evaluate(expected, {input_copies[i]}));
+
+            EXPECT_EQ(requests[i].get_output_tensor(0).data(), inputs[i].data());
+            EXPECT_EQ(requests[i].get_output_tensor(1).data(), outputs[i].data());
+            ov::test::utils::compare(input_copies[i], inputs[i], 0.0, 0.0);
+            ov::test::utils::compare(expected[0], requests[i].get_output_tensor(0), 0.0, 0.0);
+            ov::test::utils::compare(expected[1], outputs[i], 0.0, 0.0);
+            ov::test::utils::compare(expected[2], requests[i].get_output_tensor(2));
+        }
+    }
+}
 
 }  // namespace
