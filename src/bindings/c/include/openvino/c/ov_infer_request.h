@@ -127,8 +127,8 @@ ov_infer_request_set_input_tensor(ov_infer_request_t* infer_request, const ov_te
  * @note Index of the output preserved accross ov_model_t, ov_compiled_model_t.
  * @note If the output is connected directly to an input (Parameter -> Result), setting it is not required: by default
  * the output is the input tensor; a different tensor gets a copy of the input data and must not share memory with
- * input tensors. Outputs produced by the same
- * operation output may share one tensor. See
+ * input tensors. NPU does not share the input tensor: it copies the data into a separate output.
+ * Outputs produced by the same operation output may share one tensor. See
  * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.
@@ -217,7 +217,8 @@ ov_infer_request_get_input_tensor(const ov_infer_request_t* infer_request, ov_te
 /**
  * @brief Get an output tensor by the index of output tensor.
  * @note If the output is connected directly to an input (Parameter -> Result) and no output tensor was set, the input
- * tensor is returned. Outputs produced by the same operation output may share one tensor. See
+ * tensor is returned. NPU does not share the input tensor: it copies the data into a separate output.
+ * Outputs produced by the same operation output may share one tensor. See
  * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.

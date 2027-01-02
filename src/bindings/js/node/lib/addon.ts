@@ -607,8 +607,9 @@ export interface InferRequest {
    * It gets the output tensor for inference.
    * @remarks
    * If the output is connected directly to an input (Parameter -> Result) and
-   * no output tensor was set, the input tensor is returned. Outputs produced by
-   * the same operation output may share one tensor. See
+   * no output tensor was set, the input tensor is returned. NPU does not share
+   * the input tensor: it copies the data into a separate output. Outputs produced
+   * by the same operation output may share one tensor. See
    * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
    * @param idx An index of the tensor to get.
    * @returns A tensor at the specified index. If the tensor with the specified
@@ -652,8 +653,9 @@ export interface InferRequest {
    * If the output is connected directly to an input (Parameter -> Result),
    * setting it is not required: by default the output is the input tensor;
    * a different tensor gets a copy of the input data and must not share memory
-   * with input tensors. Outputs produced by the
-   * same operation output may share one tensor. See
+   * with input tensors. NPU does not share the input tensor: it copies the data
+   * into a separate output. Outputs produced by the same operation output may
+   * share one tensor. See
    * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
    * @param idx The output tensor index.
    * @param tensor The output tensor. The element type and shape of the tensor

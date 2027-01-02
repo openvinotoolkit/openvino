@@ -301,6 +301,11 @@ can be set in any order, and inference never modifies the input tensor:
      - set to a different tensor
      - The input data is copied into the output tensor on each inference.
 
+.. note::
+
+   NPU is an exception: it does not share the input tensor and copies the data into a separate output
+   tensor, also when the output tensor is not set.
+
 To avoid the copy, do not set such outputs and read them with ``get_output_tensor``.
 An output tensor which is not the input tensor must not share memory with any input tensor.
 Such an output can be detected by checking that ``get_output_tensor(i)`` shares memory with
