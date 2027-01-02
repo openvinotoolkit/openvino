@@ -2,14 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <cmath>
+#include "openvino/op/rdft.hpp"
 
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "utils/cpu_test_utils.hpp"
+#include <gmock/gmock.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <span>
+#include <utility>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/irdft.hpp"
-#include "openvino/op/rdft.hpp"
 #include "openvino/op/stft.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -595,8 +603,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_RDFT_CPU_4D,
                          ::testing::Combine(::testing::ValuesIn(precisions), ::testing::ValuesIn(getParams4D())),
                          RDFTTestCPU::getTestCaseName);
 
-// The DC and the Nyquist bin of a real signal are real numbers. A rounding residue in the imaginary part of the Nyquist
-// bin has a random sign, which makes the phase of this bin jump between pi and -pi.
 enum class RealSignalOp { RDFT, STFT };
 
 using RealSignalBinsParams = std::tuple<RealSignalOp, size_t>;  // operation, signal size
@@ -611,7 +617,7 @@ public:
 
 TEST_P(RealSignalBinsTestCPU, ImaginaryPartIsExactlyZero) {
     const auto& [op, signalSize] = GetParam();
-    const size_t numSignals = 8;
+    constexpr size_t numSignals = 8;
     const size_t numBins = signalSize / 2 + 1;
     const Shape shape{numSignals, signalSize};
 
@@ -647,30 +653,63 @@ TEST_P(RealSignalBinsTestCPU, ImaginaryPartIsExactlyZero) {
         }
         for (const auto& [bin, expected] : {std::pair<size_t, double>{0, dc}, {signalSize / 2, nyquist}}) {
             const auto* actual = out + (signal * numBins + bin) * 2;
-            EXPECT_NEAR(actual[0], expected, 1e-3) << "signal " << signal << ", bin " << bin;
-            EXPECT_EQ(actual[1], 0.0F) << "signal " << signal << ", bin " << bin;
-            EXPECT_FALSE(std::signbit(actual[1])) << "signal " << signal << ", bin " << bin;
+            SCOPED_TRACE(testing::Message() << "signal " << signal << ", bin " << bin);
+            EXPECT_NEAR(actual[0], expected, 1e-3);
+            // atan2(-0, x) returns -pi for negative x, so the sign of zero matters.
+            EXPECT_EQ(actual[1], 0.0F);
+            EXPECT_FALSE(std::signbit(actual[1]));
         }
     }
 }
 
 const std::vector<size_t> evenSignalSizes{6, 16, 20, 30, 254, 400, 512, 1000};
 
-std::vector<size_t> getEvenSignalSizesRDFT() {
+bool usesPluginRDFTTable() {
 #if defined(OPENVINO_ARCH_X86_64)
-    // Without AVX2, RDFT falls back to the core reference implementation. It computes the factors in single precision,
-    // so only the FFT for powers of two is exact there.
-    if (!ov::with_cpu_x86_avx2()) {
-        return {16, 512};
-    }
+    // RDFT uses oneDNN's ISA cap to choose between the plugin and the core reference implementation.
+    return ov::intel_cpu::hasOneDnnAvx2Support();
+#else
+    return true;
 #endif
-    return evenSignalSizes;
+}
+
+TEST(smoke_RDFT_CPU_RealSignalBins, ExactQuarterTurnsOnFirstAxis) {
+    if (!usesPluginRDFTTable()) {
+        GTEST_SKIP() << "The core reference implementation bypasses the CPU plugin's DFT table";
+    }
+
+    // The first axis uses a complex DFT. Twenty rows exercise both SIMD blocks and the tail on AVX2 and AVX-512.
+    constexpr size_t rows = 20;
+    auto param = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{rows, 2});
+    auto axes = ov::op::v0::Constant::create(element::i64, Shape{2}, {0, 1});
+    auto rdft = std::make_shared<ov::op::v9::RDFT>(param, axes);
+    auto model = std::make_shared<Model>(rdft, ParameterVector{param});
+    auto compiledModel = Core().compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+    auto request = compiledModel.create_infer_request();
+
+    // An impulse at (rows / 4, 1) gives (-i)^k in column zero and its negative in column one.
+    auto input = request.get_input_tensor();
+    auto* data = input.data<float>();
+    std::fill_n(data, input.get_size(), 0.0F);
+    data[(rows / 4) * 2 + 1] = 1.0F;
+    request.infer();
+
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (Shape{rows, 2, 2}));
+    const auto* out = output.data<const float>();
+    static constexpr std::array<std::pair<float, float>, 4> expected{
+        {{1.0F, 0.0F}, {0.0F, -1.0F}, {-1.0F, 0.0F}, {0.0F, 1.0F}}};
+    for (size_t k = 0; k < rows; ++k) {
+        const auto& [re, im] = expected[k % expected.size()];
+        EXPECT_THAT(std::span(out + 4 * k, 4), testing::ElementsAre(re, im, -re, -im)) << "row " << k;
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_RDFT_CPU_RealSignalBins,
                          RealSignalBinsTestCPU,
                          ::testing::Combine(::testing::Values(RealSignalOp::RDFT),
-                                            ::testing::ValuesIn(getEvenSignalSizesRDFT())),
+                                            ::testing::ValuesIn(usesPluginRDFTTable() ? evenSignalSizes
+                                                                                      : std::vector<size_t>{16, 512})),
                          RealSignalBinsTestCPU::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_STFT_CPU_RealSignalBins,

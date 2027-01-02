@@ -59,16 +59,15 @@ static constexpr size_t AXES_INDEX = 1;
 static constexpr size_t SIGNAL_SIZE_INDEX = 2;
 static constexpr double PI = 3.14159265358979323846;
 
-// Real and imaginary parts of exp(2 * PI * i * step / N), or of exp(-2 * PI * i * step / N) for the forward transform,
-// for step = 0 ... N - 1. Quarter turns are exact. std::sin(PI) is 1.2e-16 and not 0, and such values leave a rounding
-// residue with a random sign in the imaginary part of the Nyquist bin of a real signal, so the phase of that bin would
-// jump between PI and -PI.
+// Use exact roots at quarter turns. Even the residual in sin(PI) can flip the Nyquist phase from +PI to -PI.
 static std::vector<std::pair<float, float>> dftRoots(size_t N, bool isInverse) {
     static constexpr std::array<std::pair<float, float>, 4> quarterTurns{
         {{1.0F, 0.0F}, {0.0F, 1.0F}, {-1.0F, 0.0F}, {0.0F, -1.0F}}};
     std::vector<std::pair<float, float>> roots(N);
-    for (size_t step = 0; step < N; step++) {
-        auto& root = roots[isInverse ? step : (N - step) % N];
+    for (size_t step = 0; step < N; ++step) {
+        // Reverse the nonzero indices for the forward transform so conjugation preserves positive zeros.
+        const size_t index = isInverse || step == 0 ? step : N - step;
+        auto& root = roots[index];
         if (4 * step % N == 0) {
             root = quarterTurns[4 * step / N];
         } else {
