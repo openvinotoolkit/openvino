@@ -87,6 +87,7 @@ struct multiclass_nms : public primitive_base<multiclass_nms> {
         ob << attrs.background_class;
         ob << attrs.normalized;
         ob << attrs.nms_eta;
+        ob << has_roisnum;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -100,6 +101,7 @@ struct multiclass_nms : public primitive_base<multiclass_nms> {
         ib >> attrs.background_class;
         ib >> attrs.normalized;
         ib >> attrs.nms_eta;
+        ib >> has_roisnum;
     }
 
 protected:

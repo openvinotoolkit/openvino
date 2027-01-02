@@ -3978,8 +3978,8 @@ TEST(prepare_buffer_fusing, in_place_crop_rejected_around_condition) {
         );
         condition::branch b;
         b.inner_program = program::build_program(engine, branch_topo, config, false, false, true);
-        b.input_map.insert({"crop_before0", prefix + "_in0"});
-        b.input_map.insert({"crop_before1", prefix + "_in1"});
+        b.input_map.insert({1, {input_info("crop_before0"), prefix + "_in0"}});
+        b.input_map.insert({2, {input_info("crop_before1"), prefix + "_in1"}});
         b.output_map.insert({0, prefix + "_concat"});
         return b;
     };

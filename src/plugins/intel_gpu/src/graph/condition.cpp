@@ -38,11 +38,11 @@ static std::map<primitive_id, layout> get_out_layout_map(cldnn::network::ptr net
 
 static std::vector<layout> get_output_layouts(std::map<primitive_id, layout>&& outputs, const std::map<size_t, cldnn::primitive_id> &io_output_map) {
     std::vector<layout> out_layouts;
-    for (const auto& io_output : io_output_map) {
-        auto it = outputs.find(io_output.second);
-        if (it != outputs.end()) {
-            out_layouts.push_back(it->second);
-        }
+    for (const auto& [output_index, output_id] : io_output_map) {
+        auto output = outputs.find(output_id);
+        OPENVINO_ASSERT(output != outputs.end(), "Condition branch output ", output_id,
+                        " is not found for output index ", output_index);
+        out_layouts.push_back(output->second);
     }
     OPENVINO_ASSERT(!out_layouts.empty(), "Not found any matched output");
     return out_layouts;
@@ -235,13 +235,12 @@ std::vector<program_node*> condition_node::get_inputs_forwarded_to_outputs() con
             }
             if (node->is_type<input_layout>()) {
                 for (const auto& in : branch.input_map) {
-                    if (in.second != node->id()) {
+                    if (in.second.internal_id != node->id() || in.first >= get_dependencies().size()) {
                         continue;
                     }
-                    for (const auto& dep : get_dependencies()) {
-                        if (dep.first->id() == in.first && std::find(forwarded.begin(), forwarded.end(), dep.first) == forwarded.end()) {
-                            forwarded.push_back(dep.first);
-                        }
+                    auto* dep = get_dependencies()[in.first].first;
+                    if (std::find(forwarded.begin(), forwarded.end(), dep) == forwarded.end()) {
+                        forwarded.push_back(dep);
                     }
                 }
             } else if (node->is_type<condition>()) {

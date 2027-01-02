@@ -11,6 +11,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/util/node_util.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/multiclass_nms_ie_internal.hpp"
 #include "transformations/utils/utils.hpp"
@@ -31,16 +32,6 @@ pass::ConvertMulticlassNmsToMulticlassNmsIE::ConvertMulticlassNmsToMulticlassNms
         }
 
         const auto new_args = nms->input_values();
-
-        // if input shape is dynamic force the output shape must be dynamic too
-        if (nms->get_input_partial_shape(0).is_dynamic() || nms->get_input_partial_shape(1).is_dynamic()) {
-            return false;
-        }
-        if (new_args.size() > 2) {
-            if (nms->get_input_partial_shape(2).is_dynamic()) {
-                return false;
-            }
-        }
 
         // vector of new openvino operations
         NodeVector new_ops;
@@ -64,11 +55,13 @@ pass::ConvertMulticlassNmsToMulticlassNmsIE::ConvertMulticlassNmsToMulticlassNms
 
         if (nms->output(1).get_element_type() != output_1.get_element_type()) {
             output_1 = std::make_shared<v0::Convert>(output_1, nms->output(1).get_element_type());
+            output_1.get_node_shared_ptr()->set_friendly_name(ov::util::make_default_tensor_name(nms->output(1)));
             new_ops.emplace_back(output_1.get_node_shared_ptr());
         }
 
         if (nms->output(2).get_element_type() != output_2.get_element_type()) {
             output_2 = std::make_shared<v0::Convert>(output_2, nms->output(2).get_element_type());
+            output_2.get_node_shared_ptr()->set_friendly_name(ov::util::make_default_tensor_name(nms->output(2)));
             new_ops.emplace_back(output_2.get_node_shared_ptr());
         }
 

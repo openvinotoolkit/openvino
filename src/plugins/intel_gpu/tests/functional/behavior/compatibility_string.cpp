@@ -79,6 +79,40 @@ TEST_F(CompatibilityStringGPU, GenerateAndCheckSupported) {
     ASSERT_EQ(result, ov::CompatibilityCheck::SUPPORTED);
 }
 
+TEST_F(CompatibilityStringGPU, PreviousBlobLayoutRequirementsAreUnsupported) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    ov::CompiledModel compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU));
+
+    auto requirements = compiled_model.get_property(ov::runtime_requirements);
+    const auto schema_version = requirements.find("meta=1.2");
+    ASSERT_NE(schema_version, std::string::npos);
+    const std::string blob_token = "blob=6";
+    const auto blob_version = requirements.find(blob_token);
+    ASSERT_NE(blob_version, std::string::npos);
+    // Remove the whole blob token together with a single adjacent delimiter to keep the
+    // descriptor well-formed (avoid ";;" or leading ';' like "desc=[;rt=...]").
+    const auto blob_len = blob_token.size();
+    auto erase_pos = blob_version;
+    auto erase_len = blob_len;
+    if (erase_pos + erase_len < requirements.size() && requirements[erase_pos + erase_len] == ';') {
+        // Prefer erasing the trailing delimiter: "blob=6;"
+        ++erase_len;
+    } else if (erase_pos > 0 && requirements[erase_pos - 1] == ';') {
+        // Otherwise erase the leading delimiter: ";blob=6"
+        --erase_pos;
+        ++erase_len;
+    }
+    requirements.erase(erase_pos, erase_len);
+
+    ov::CompatibilityCheck result = ov::CompatibilityCheck::NOT_APPLICABLE;
+    OV_ASSERT_NO_THROW(result = core.get_property(ov::test::utils::DEVICE_GPU,
+                                                  ov::compatibility_check,
+                                                  {{ov::runtime_requirements.name(), requirements}}));
+    ASSERT_EQ(result, ov::CompatibilityCheck::UNSUPPORTED);
+}
+
 // Each blob layout change that the descriptor content does not capture moves the outer
 // compatibility schema, so descriptors of a previous layout are reported as UNSUPPORTED:
 //   - meta=1.0 -> 1.1: custom primitives persist their shape-inference operation.
@@ -212,6 +246,16 @@ TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
     {
         std::string corrupted = original;
         corrupted[magic_offset] ^= 0xFF;
+        std::stringstream blob(corrupted);
+        EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
+    }
+
+    // A blob using the previous compiled-model layout must be rejected before its graph payload
+    // is parsed. This protects serialized condition primitives after their payload layout changes.
+    {
+        std::string corrupted = original;
+        const uint32_t previous_version = 5;
+        std::memcpy(&corrupted[version_offset], &previous_version, sizeof(previous_version));
         std::stringstream blob(corrupted);
         EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
     }

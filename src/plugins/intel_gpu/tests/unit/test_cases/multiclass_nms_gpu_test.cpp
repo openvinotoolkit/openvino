@@ -6,6 +6,7 @@
 #include <intel_gpu/primitives/multiclass_nms.hpp>
 #include <intel_gpu/primitives/mutable_data.hpp>
 
+#include "multiclass_nms_inst.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -871,5 +872,74 @@ INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test_blocked_cached,
                      multiclass_nms_test_blocked,
                      ::testing::ValuesIn(getParamsForBlockedLayout<float, int32_t>(true)),
                      PrintToStringParamName());
+
+// A dynamic model compiles the kernel after import, so the imported primitive must still know it has the roisnum input.
+TEST(multiclass_nms_gpu_test, dynamic_three_inputs_export_import) {
+    auto& engine = get_test_engine();
+    const auto param = getMulticlassNmsParams<float, int32_t>()[2];
+    ASSERT_EQ(param.test_name, "three_inputs");
+
+    const layout boxes_layout{ov::PartialShape{static_cast<int64_t>(param.num_classes), static_cast<int64_t>(param.num_boxes), 4},
+                              data_types::f32, format::bfyx};
+    const layout scores_layout{ov::PartialShape{static_cast<int64_t>(param.num_classes), static_cast<int64_t>(param.num_boxes)},
+                               data_types::f32, format::bfyx};
+    const layout roisnum_layout{ov::PartialShape{static_cast<int64_t>(param.num_batches)}, data_types::i32, format::bfyx};
+    auto boxes = engine.allocate_memory(boxes_layout);
+    auto scores = engine.allocate_memory(scores_layout);
+    auto roisnum = engine.allocate_memory(roisnum_layout);
+    set_values(boxes, param.boxes);
+    set_values(scores, param.scores);
+    set_values(roisnum, param.roisnum);
+
+    ov::op::util::MulticlassNmsBase::Attributes attrs;
+    attrs.sort_result_type = param.sort_result_type;
+    attrs.sort_result_across_batch = param.sort_result_across_batch;
+    attrs.output_type = ov::element::i32;
+    attrs.iou_threshold = param.iou_threshold;
+    attrs.score_threshold = param.score_threshold;
+    attrs.nms_top_k = param.nms_top_k;
+    attrs.keep_top_k = param.keep_top_k;
+    attrs.background_class = param.background_class;
+    attrs.nms_eta = param.nms_eta;
+    attrs.normalized = param.normalized;
+
+    multiclass_nms nms("nms", {input_info("boxes"), input_info("scores"), input_info("roisnum")}, attrs);
+    nms.num_outputs = 3;
+    nms.output_data_types = {data_types::f32, data_types::i32, data_types::i32};
+
+    topology topology;
+    topology.add(input_layout("boxes", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+    topology.add(input_layout("scores", layout{ov::PartialShape::dynamic(2), data_types::f32, format::bfyx}));
+    topology.add(input_layout("roisnum", layout{ov::PartialShape::dynamic(1), data_types::i32, format::bfyx}));
+    topology.add(nms);
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto run = [&](bool is_caching_test) {
+        auto net = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+        EXPECT_TRUE(net->get_primitive("nms")->get_impl_params()->typed_desc<multiclass_nms>()->has_roisnum)
+            << "is_caching_test=" << is_caching_test;
+        net->set_input_data("boxes", boxes);
+        net->set_input_data("scores", scores);
+        net->set_input_data("roisnum", roisnum);
+        auto outputs = net->execute();
+        outputs.at("nms").get_memory();  // waits for the execution
+
+        auto inst = net->get_primitive("nms");
+        std::vector<std::vector<float>> result;
+        cldnn::mem_lock<float, mem_lock_type::read> selected_outputs(inst->output_memory_ptr(0), get_test_stream());
+        result.emplace_back(selected_outputs.begin(), selected_outputs.end());
+        for (size_t i = 1; i < 3; ++i) {
+            cldnn::mem_lock<int32_t, mem_lock_type::read> indices(inst->output_memory_ptr(i), get_test_stream());
+            result.emplace_back(indices.begin(), indices.end());
+        }
+        return result;
+    };
+
+    const auto ref = run(false);
+    ASSERT_EQ(ref[2], (std::vector<float>(param.expected_selected_num.begin(), param.expected_selected_num.end())));
+    EXPECT_EQ(run(true), ref);
+}
 
 };  // namespace

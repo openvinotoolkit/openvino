@@ -364,6 +364,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache_sdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/matmul_weights_decompression.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/multiclass_nms_dynamic_consumer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_expert_sort.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_scatter_reduce.cpp

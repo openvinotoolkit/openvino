@@ -847,7 +847,7 @@ TEST(inplace_alias_conflict_external_buffer, sum_dep_is_condition_output) {
             bt.add(activation(out_id, input_info("bin"), f));
             condition::branch b;
             b.inner_program = program::build_program(engine, bt, bcfg, false, false, true);
-            b.input_map.insert({"in2", "bin"});
+            b.input_map.insert({1, {input_info("in2"), "bin"}});
             b.output_map.insert({0, out_id});
             return b;
         };

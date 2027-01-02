@@ -119,8 +119,8 @@ TEST(port_fixes_gpu, condition_multi_output_ports_and_nonzero_dep_port) {
         }
         condition::branch br;
         br.inner_program = program::build_program(eng, bt, bcfg, false, false, true);
-        br.input_map.insert({"vals_prod", "bi0"});
-        br.input_map.insert({"topk", "bi1"});
+        br.input_map.insert({1, {input_info("vals_prod", 0), "bi0"}});
+        br.input_map.insert({2, {input_info("topk", 1), "bi1"}});
         br.output_map.insert({0, "bo0"});
         br.output_map.insert({1, "bo1"});
         return br;
