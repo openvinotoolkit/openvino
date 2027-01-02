@@ -6,10 +6,13 @@
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
+#include "openvino/op/is_nan.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_min.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/op/util/framework_node.hpp"
@@ -122,6 +125,47 @@ OutputVector translate_minimum(const NodeContext& context) {
         context.mutate_input(2, res);
     }
     return {res};
+}
+
+namespace {
+OutputVector translate_fmax_fmin(const NodeContext& context, bool is_max) {
+    num_inputs_check(context, 2, 3);
+    Output<Node> x;
+    Output<Node> y;
+    std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
+    Output<Node> res;
+    if (is_max) {
+        res = context.mark_node(std::make_shared<v1::Maximum>(x, y));
+    } else {
+        res = context.mark_node(std::make_shared<v1::Minimum>(x, y));
+    }
+    if (x.get_element_type().is_dynamic() || x.get_element_type().is_real()) {
+        auto x_for_nan = x;
+        auto y_for_nan = y;
+        if (x.get_element_type().is_dynamic()) {
+            x_for_nan = context.mark_node(std::make_shared<v0::Convert>(x, element::f32));
+            y_for_nan = context.mark_node(std::make_shared<v0::Convert>(y, element::f32));
+        }
+        auto x_nan = context.mark_node(std::make_shared<v10::IsNaN>(x_for_nan));
+        auto y_nan = context.mark_node(std::make_shared<v10::IsNaN>(y_for_nan));
+        res = context.mark_node(std::make_shared<v1::Select>(y_nan, x, res));
+        res = context.mark_node(std::make_shared<v1::Select>(x_nan, y, res));
+    }
+    if (!context.input_is_none(2)) {
+        auto out = context.get_input(2);
+        res = context.mark_node(std::make_shared<v1::ConvertLike>(res, out));
+        context.mutate_input(2, res);
+    }
+    return {res};
+}
+}  // namespace
+
+OutputVector translate_fmax(const NodeContext& context) {
+    return translate_fmax_fmin(context, true);
+}
+
+OutputVector translate_fmin(const NodeContext& context) {
+    return translate_fmax_fmin(context, false);
 }
 
 OutputVector translate_amin(const NodeContext& context) {
