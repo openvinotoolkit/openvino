@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -186,6 +186,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                        "  current: ", build_runtime_requirements(device_info));
     }
 
+    ov::ParameterVector params;
     {
         size_t num_params = 0;
         ib >> num_params;
@@ -218,6 +219,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
             new_param->output(0).get_tensor().set_names(param_names);
             new_param->validate_and_infer_types();
             m_inputs.push_back(new_param->output(0));
+            params.push_back(std::move(new_param));
         }
     }
 
@@ -250,11 +252,19 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                 param_names.emplace(name);
             }
 
-            auto fake_param = ov::op::v0::Parameter(fake_element_type, fake_shape).clone_with_new_inputs({});
-            fake_param->set_friendly_name(fake_name);
-            fake_param->validate_and_infer_types();
+            size_t input_idx = 0;
+            ib >> input_idx;
+            OPENVINO_ASSERT(input_idx <= params.size(), "[GPU] Invalid input index ", input_idx, " of output ", idx, " in compiled blob");
+            std::shared_ptr<ov::Node> source;
+            if (input_idx < params.size()) {
+                source = params[input_idx];
+            } else {
+                source = ov::op::v0::Parameter(fake_element_type, fake_shape).clone_with_new_inputs({});
+                source->set_friendly_name(fake_name);
+                source->validate_and_infer_types();
+            }
 
-            auto new_result = ov::op::v0::Result(fake_param).clone_with_new_inputs({fake_param});
+            auto new_result = ov::op::v0::Result(source).clone_with_new_inputs({source});
             new_result->set_friendly_name(param_name);
             new_result->output(0).get_tensor().set_names(param_names);
             new_result->validate_and_infer_types();
@@ -371,6 +381,7 @@ void CompiledModel::export_payload(cldnn::BinaryOutputBuffer& ob) const {
 
     // Outputs
     {
+        const auto& model_inputs = inputs();
         const auto& results = outputs();
         ob << results.size();
 
@@ -386,6 +397,11 @@ void CompiledModel::export_payload(cldnn::BinaryOutputBuffer& ob) const {
             for (const auto& name : param.get_names()) {
                 ob << name;
             }
+            // index of the input connected directly to the output, the inputs count if there is none
+            const auto input = std::find_if(model_inputs.begin(), model_inputs.end(), [&](const auto& model_input) {
+                return model_input.get_node() == param.get_node()->get_input_node_ptr(0);
+            });
+            ob << static_cast<size_t>(std::distance(model_inputs.begin(), input));
         }
     }
 

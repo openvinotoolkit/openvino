@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -64,7 +64,9 @@ bool Result::evaluate(TensorVector& outputs, const TensorVector& inputs) const {
     } else {
         void* output = outputs[0].data();
         const void* input = inputs[0].data();
-        memcpy(output, input, outputs[0].get_byte_size());
+        if (output != input) {
+            memcpy(output, input, outputs[0].get_byte_size());
+        }
     }
 
     return true;

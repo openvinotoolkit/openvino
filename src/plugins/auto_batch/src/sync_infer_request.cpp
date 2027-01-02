@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -49,6 +49,16 @@ size_t SyncInferRequest::get_batch_size() const {
     return m_batch_size;
 }
 
+std::vector<size_t> SyncInferRequest::get_non_passthrough_output_ids() const {
+    std::vector<size_t> ids;
+    for (size_t id = 0; id < get_outputs().size(); ++id) {
+        if (!get_passthrough_input(id)) {
+            ids.push_back(id);
+        }
+    }
+    return ids;
+}
+
 void SyncInferRequest::share_tensors_with_batched_req(const std::set<std::size_t>& batched_inputs,
                                                       const std::set<std::size_t>& batched_outputs) {
     const auto inputs = get_inputs();
@@ -64,17 +74,17 @@ void SyncInferRequest::share_tensors_with_batched_req(const std::set<std::size_t
     }
 
     const auto& outputs = get_outputs();
-    for (size_t output_id = 0; output_id < outputs.size(); output_id++) {
+    // an output connected to an input is the input tensor unless it is set by the user
+    for (const auto output_id : get_non_passthrough_output_ids()) {
         const auto& output = outputs[output_id];
-        ov::SoPtr<ov::ITensor> res;
         auto batched_tensor = m_batched_request_wrapper->_infer_request_batched->get_tensor(output);
         if (!batched_tensor._so)
             batched_tensor._so = m_batched_request_wrapper->_infer_request_batched._so;
-        res = create_shared_tensor_on_batched_tensor(batched_tensor,
-                                                     output_id,
-                                                     batched_outputs,
-                                                     m_batch_id,
-                                                     m_batch_size);
+        auto res = create_shared_tensor_on_batched_tensor(batched_tensor,
+                                                          output_id,
+                                                          batched_outputs,
+                                                          m_batch_id,
+                                                          m_batch_size);
         set_tensor(output, res);
     }
 }
@@ -84,10 +94,10 @@ void SyncInferRequest::set_tensors_to_another_request(ov::SoPtr<ov::IAsyncInferR
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
         OPENVINO_ASSERT(tensor != nullptr, "The tensor is empty!");
-        auto type = tensor->get_element_type();
         bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
                          std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
+        // another tensor can have the same address but other shape or strides
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr) {
             req->set_tensor(it, tensor);
         }
     }
@@ -95,10 +105,9 @@ void SyncInferRequest::set_tensors_to_another_request(ov::SoPtr<ov::IAsyncInferR
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
         OPENVINO_ASSERT(tensor != nullptr, "The tensor is empty!");
-        auto type = tensor->get_element_type();
         bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
                          std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr) {
             req->set_tensor(it, tensor);
         }
     }
@@ -119,26 +128,38 @@ void SyncInferRequest::copy_tensor_if_needed(const ov::SoPtr<ov::ITensor>& src,
     auto ptrSrc = static_cast<char*>(src->data());
     ptrdiff_t szDst = dst->get_byte_size();
     ptrdiff_t szSrc = src->get_byte_size();
+    // the batched tensor is continuous, so a request tensor with strides is copied through a view of its part
     if (bInput) {
         ptrdiff_t offset = szSrc != szDst ? m_batch_id * szDst / m_batch_size : 0;
         if ((ptrDst + offset) == ptrSrc)
             return;
-        else
+        else if (src->is_continuous())
             memcpy(ptrDst + offset, ptrSrc, szSrc);
+        else
+            src->copy_to(ov::make_tensor(src->get_element_type(), src->get_shape(), ptrDst + offset));
     } else {
         ptrdiff_t offset = szSrc != szDst ? m_batch_id * szSrc / m_batch_size : 0;
         if ((ptrSrc + offset) == ptrDst)
             return;
-        else
+        else if (dst->is_continuous())
             memcpy(ptrDst, ptrSrc + offset, szDst);
+        else
+            ov::make_tensor(dst->get_element_type(), dst->get_shape(), ptrSrc + offset)->copy_to(dst._ptr);
     }
 }
 
 void SyncInferRequest::copy_outputs_if_needed() {
-    for (const auto& it : get_outputs()) {
-        // this request is already in BUSY state, so using the internal functions safely
-        auto dst_tensor = get_tensor(it);
-        copy_tensor_if_needed(m_batched_request_wrapper->_infer_request_batched->get_tensor(it), dst_tensor, false);
+    const auto& outputs = get_outputs();
+    for (size_t output_id = 0; output_id < outputs.size(); output_id++) {
+        // an output which is the input tensor already holds the result, the input must not be written
+        if (!is_passthrough_shared(output_id)) {
+            // this request is already in BUSY state, so using the internal functions safely
+            const auto& output = outputs[output_id];
+            auto dst_tensor = get_tensor(output);
+            copy_tensor_if_needed(m_batched_request_wrapper->_infer_request_batched->get_tensor(output),
+                                  dst_tensor,
+                                  false);
+        }
     }
 }
 

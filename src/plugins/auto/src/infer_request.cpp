@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -62,12 +62,16 @@ ov::auto_plugin::InferRequest::InferRequest(const std::shared_ptr<const ov::auto
             }
             ov::ISyncInferRequest::set_tensor(input, tensor);
         }
-        for (const auto& output : get_outputs()) {
-            auto tensor = m_shared_request->get_tensor(output);
-            if (!tensor._so) {
-                tensor._so = m_shared_request._so;
+        const auto& outputs = get_outputs();
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            // an output connected to an input is the input tensor unless it is set by the user
+            if (!get_passthrough_input(i)) {
+                auto tensor = m_shared_request->get_tensor(outputs[i]);
+                if (!tensor._so) {
+                    tensor._so = m_shared_request._so;
+                }
+                ov::ISyncInferRequest::set_tensor(outputs[i], tensor);
             }
-            ov::ISyncInferRequest::set_tensor(output, tensor);
         }
     }
 }
@@ -101,21 +105,25 @@ void ov::auto_plugin::InferRequest::set_tensors_to_another_request(const SoAsync
     for (const auto &it : get_inputs()) {
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
-        auto type = tensor->get_element_type();
         bool is_remote  = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
             std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type))
+        // another tensor can have the same address but other shape or strides
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr)
             req->set_tensor(it, tensor);
     }
-    for (const auto &it : get_outputs()) {
+    const auto& outputs = get_outputs();
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        const auto& it = outputs[i];
         // this request is already in BUSY state, so using the internal functions safely
         auto tensor = get_tensor(it);
         auto type = tensor->get_element_type();
         bool is_remote  = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) ||
             std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
-        if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
+        if (is_remote || req->get_tensor(it)._ptr != tensor._ptr) {
             // temp workaround for NMS-like operations been converted to static shape with upper bound in gpu plugin
-            if (it.get_partial_shape().is_dynamic() && req->get_tensor(it)->get_size() != 0)
+            // an output connected to an input has the input shape
+            if (it.get_partial_shape().is_dynamic() && req->get_tensor(it)->get_size() != 0 &&
+                !get_passthrough_input(i) && (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)))
                 tensor->set_shape(req->get_tensor(it)->get_shape());
             req->set_tensor(it, tensor);
         }

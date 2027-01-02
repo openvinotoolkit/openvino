@@ -1,7 +1,8 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <thread>
 #include <future>
 
@@ -9,6 +10,7 @@
 #include <common_test_utils/ov_tensor_utils.hpp>
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
 #include "common_test_utils/subgraph_builders/multiple_input_outpput_double_concat.hpp"
 #include "common_test_utils/subgraph_builders/single_split.hpp"
@@ -281,6 +283,152 @@ TEST_P(OVInferRequestIOTensorTest, CheckInferIsNotChangeInput) {
     ov::Tensor input_after_several_infer;
     OV_ASSERT_NO_THROW(input_after_several_infer = req.get_tensor(input));
     ov::test::utils::compare(input_tensor, input_after_several_infer);
+}
+
+namespace {
+const ov::Shape pass_through_shape{1, 3, 2, 2};
+
+// outputs: 0 = x (Parameter -> Result), 1 = relu(x)
+std::shared_ptr<ov::Model> make_passthrough_model(ov::element::Type type = ov::element::f32) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(type, pass_through_shape);
+    auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    return std::make_shared<ov::Model>(ov::OutputVector{param->output(0), relu->output(0)}, ov::ParameterVector{param});
+}
+
+struct PassThroughReference {
+    ov::Tensor input;
+    ov::Tensor input_copy;
+    ov::TensorVector expected;
+};
+
+PassThroughReference make_reference(const std::shared_ptr<ov::Model>& model, int seed) {
+    PassThroughReference ref;
+    ref.input = utils::create_and_fill_tensor(ov::element::f32, pass_through_shape, utils::InputGenerateData(-5, 10, 1, seed));
+    ref.input_copy = ov::Tensor(ref.input.get_element_type(), ref.input.get_shape());
+    ref.input.copy_to(ref.input_copy);
+    ref.expected.resize(model->get_results().size());
+    OPENVINO_ASSERT(model->evaluate(ref.expected, {ref.input}));
+    return ref;
+}
+
+// another seed than the inputs, so an output which is not written is detected
+ov::Tensor make_output_tensor() {
+    return utils::create_and_fill_tensor(ov::element::f32, pass_through_shape, utils::InputGenerateData(0, 10, 1, 3));
+}
+
+void check_reference(const PassThroughReference& ref, const ov::Tensor& out0, const ov::Tensor& out1) {
+    utils::compare(ref.input_copy, ref.input, 0.0, 0.0);  // input is not modified
+    utils::compare(ref.expected[0], out0, 0.0, 0.0);
+    utils::compare(ref.expected[1], out1);
+}
+}  // namespace
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundAfterInput) {
+    auto model = make_passthrough_model();
+    auto request = utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    const auto ref = make_reference(model, 1);
+    auto out0 = make_output_tensor();
+    auto out1 = make_output_tensor();
+
+    request.set_input_tensor(0, ref.input);
+    request.set_output_tensor(0, out0);
+    request.set_output_tensor(1, out1);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    EXPECT_EQ(request.get_output_tensor(0).data(), out0.data());
+    check_reference(ref, out0, out1);
+}
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundByName) {
+    auto model = make_passthrough_model();
+    // the input also gets the output name, as both are one tensor in the model
+    model->get_parameters().front()->output(0).set_names({"pass_through_input"});
+    model->get_results().front()->output(0).set_names({"pass_through_output"});
+    auto request =
+        utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    const auto ref = make_reference(model, 1);
+    auto out0 = make_output_tensor();
+
+    request.set_tensor("pass_through_input", ref.input);
+    request.set_tensor("pass_through_output", out0);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    EXPECT_EQ(request.get_tensor("pass_through_input").data(), ref.input.data());
+    EXPECT_EQ(request.get_tensor("pass_through_output").data(), out0.data());
+    check_reference(ref, out0, request.get_output_tensor(1));
+}
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundBeforeInput) {
+    auto model = make_passthrough_model();
+    auto request = utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    const auto ref = make_reference(model, 1);
+    auto out0 = make_output_tensor();
+    auto out1 = make_output_tensor();
+
+    request.set_output_tensor(0, out0);
+    request.set_output_tensor(1, out1);
+    request.set_input_tensor(0, ref.input);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    EXPECT_EQ(request.get_output_tensor(0).data(), out0.data());
+    check_reference(ref, out0, out1);
+}
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputNotBoundSharesInput) {
+    auto model = make_passthrough_model();
+    auto request = utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    const auto ref = make_reference(model, 1);
+
+    request.set_input_tensor(0, ref.input);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    const auto out0 = request.get_output_tensor(0);
+    EXPECT_EQ(out0.data(), ref.input.data());
+    check_reference(ref, out0, request.get_output_tensor(1));
+}
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputFollowsInputRebind) {
+    auto model = make_passthrough_model();
+    auto request = utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    const auto first = make_reference(model, 1);
+    const auto second = make_reference(model, 2);
+
+    request.set_input_tensor(0, first.input);
+    OV_ASSERT_NO_THROW(request.infer());
+    request.set_input_tensor(0, second.input);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    const auto out0 = request.get_output_tensor(0);
+    EXPECT_EQ(out0.data(), second.input.data());
+    check_reference(second, out0, request.get_output_tensor(1));
+}
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputKeepsInputPrecision) {
+    auto model = make_passthrough_model(ov::element::f64);
+    auto request =
+        utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    // values which change in a lower precision, so a copy to the input through it is detected
+    ov::Tensor tensor(ov::element::f64, pass_through_shape);
+    auto data = tensor.data<double>();
+    for (size_t i = 0; i < tensor.get_size(); ++i) {
+        data[i] = 1.0 + static_cast<double>(i + 1) * 1e-12;
+    }
+    ov::Tensor expected(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(expected);
+
+    request.set_input_tensor(0, tensor);
+    request.set_output_tensor(0, tensor);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    EXPECT_EQ(request.get_output_tensor(0).data(), tensor.data());
+    utils::compare(expected, tensor, 0.0, 0.0);
+
+    ov::Tensor output(tensor.get_element_type(), tensor.get_shape());
+    request.set_output_tensor(0, output);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    utils::compare(expected, tensor, 0.0, 0.0);
+    utils::compare(expected, output, 0.0, 0.0);
 }
 
 std::string OVInferRequestIOTensorSetPrecisionTest::getTestCaseName(const testing::TestParamInfo<OVInferRequestSetPrecisionParams>& obj) {

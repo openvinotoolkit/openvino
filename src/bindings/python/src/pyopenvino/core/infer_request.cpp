@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -468,6 +468,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("name"),
         R"(
             Gets input/output tensor of InferRequest.
+            For outputs, see get_output_tensor(index).
 
             :param name: Name of tensor to get.
             :type name: str
@@ -483,6 +484,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("port"),
         R"(
             Gets input/output tensor of InferRequest.
+            For outputs, see get_output_tensor(index).
 
             :param port: Port of tensor to get.
             :type port: openvino.ConstOutput
@@ -498,6 +500,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("port"),
         R"(
             Gets input/output tensor of InferRequest.
+            For outputs, see get_output_tensor(index).
 
             :param port: Port of tensor to get.
             :type port: openvino.Output
@@ -544,6 +547,12 @@ void regclass_InferRequest(py::module m) {
         R"(
             Gets output tensor of InferRequest.
 
+            If the output is connected directly to an input (Parameter -> Result)
+            and no output tensor was set, the input tensor is returned.
+            NPU does not share the input tensor: it copies the data into a separate output.
+            Outputs produced by the same operation output may share one tensor.
+            See https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
+
             :param idx: An index of tensor to get.
             :type idx: int
             :return: An output Tensor with index idx for the model.
@@ -558,6 +567,7 @@ void regclass_InferRequest(py::module m) {
         },
         R"(
             Gets output tensor of InferRequest.
+            For outputs connected directly to an input, see get_output_tensor(index).
 
             :return: An output Tensor for the model.
                      If model has several outputs, an exception is thrown.
@@ -573,6 +583,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("tensor"),
         R"(
             Sets input/output tensor of InferRequest.
+            Tensors can be set in any order. For outputs, see set_output_tensor(index, tensor).
 
             :param name: Name of input/output tensor.
             :type name: str
@@ -590,6 +601,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("tensor"),
         R"(
             Sets input/output tensor of InferRequest.
+            Tensors can be set in any order. For outputs, see set_output_tensor(index, tensor).
 
             :param name: Name of input/output tensor.
             :type name: str
@@ -607,6 +619,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("tensor"),
         R"(
             Sets input/output tensor of InferRequest.
+            Tensors can be set in any order. For outputs, see set_output_tensor(index, tensor).
 
             :param port: Port of input/output tensor.
             :type port: openvino.ConstOutput
@@ -624,6 +637,7 @@ void regclass_InferRequest(py::module m) {
         py::arg("tensor"),
         R"(
             Sets input/output tensor of InferRequest.
+            Tensors can be set in any order. For outputs, see set_output_tensor(index, tensor).
 
             :param port: Port of input/output tensor.
             :type port: openvino.Output
@@ -675,6 +689,13 @@ void regclass_InferRequest(py::module m) {
         R"(
             Sets output tensor of InferRequest.
 
+            If the output is connected directly to an input (Parameter -> Result),
+            setting it is not required; a different tensor gets a copy of the input data
+            and must not share memory with input tensors.
+            NPU does not share the input tensor: it copies the data into a separate output.
+            Outputs produced by the same operation output may share one tensor.
+            See https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
+
             :param idx: Index of output tensor.
             :type idx: int
             :param tensor: Tensor object. The element_type and shape of a tensor
@@ -691,6 +712,7 @@ void regclass_InferRequest(py::module m) {
         R"(
             Sets output tensor of InferRequest with single output.
             If model has several outputs, an exception is thrown.
+            For outputs connected directly to an input, see set_output_tensor(index, tensor).
 
             :param tensor: Tensor object. The element_type and shape of a tensor
                            must match the model's output element_type and shape.

@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -65,7 +65,8 @@ public:
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     // v4: rope primitive persists config.cos_sin_ndims.
     // v5: oneDNN primitives persist the deterministic attribute (descriptor schema meta=1.2).
-    static constexpr uint32_t runtime_requirements_version = 5;
+    // v6: outputs persist the index of the input connected directly to them.
+    static constexpr uint32_t runtime_requirements_version = 6;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

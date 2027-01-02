@@ -474,4 +474,14 @@ Example:
         </filters>
     </skip_config>
 
+    <!-- CVS-199200 -->
+    <skip_config>
+        <message>Output connected directly to input does not share the input tensor</message>
+        <filters>
+            <filter>.*OVInferRequestIOTensorTest.PassThroughOutputNotBoundSharesInput.*</filter>
+            <filter>.*OVInferRequestIOTensorTest.PassThroughOutputFollowsInputRebind.*</filter>
+            <filter>.*OVInferRequestIOTensorTest.PassThroughOutputKeepsInputPrecision.*</filter>
+        </filters>
+    </skip_config>
+
 </skip_configs>

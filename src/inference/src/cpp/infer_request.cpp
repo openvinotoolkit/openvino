@@ -1,11 +1,13 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #include "openvino/runtime/infer_request.hpp"
 
+#include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "itt.hpp"
@@ -37,16 +39,20 @@ namespace {
 inline bool getPort(ov::Output<const ov::Node>& res_port,
                     const std::string& name,
                     const std::vector<std::vector<ov::Output<const ov::Node>>>& vector_ports) {
+    std::optional<ov::Output<const ov::Node>> found;
     for (const auto& ports : vector_ports) {
-        for (const auto& port : ports) {
-            const auto& names = port.get_names();
-            if (names.find(name) != names.end()) {
-                res_port = port;
-                return true;
-            }
+        const auto port = std::find_if(ports.begin(), ports.end(), [&](const ov::Output<const ov::Node>& port) {
+            // an input also has the names of outputs connected directly to it, which identify these outputs
+            return port.get_names().contains(name) && (!found || port.get_names() != found->get_names());
+        });
+        if (port != ports.end()) {
+            found = *port;
         }
     }
-    return false;
+    if (found) {
+        res_port = *found;
+    }
+    return found.has_value();
 }
 
 }  // namespace
