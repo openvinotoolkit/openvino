@@ -1,4 +1,4 @@
-# Copyright (C) 2018-2026 Intel Corporation
+# Copyright (C) 2018-2027 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 #
 
@@ -59,6 +59,12 @@ ov_add_test_target(
             OV UNIT RUNTIME
         CHECK_SOURCES_LISTED
 )
+
+# Dispatch groups load candidate libraries at runtime, which only shared builds support.
+if(BUILD_SHARED_LIBS)
+    add_dependencies(${TARGET_NAME} mock_dispatch_candidate_a)
+    target_compile_definitions(${TARGET_NAME} PRIVATE OV_TEST_DISPATCH_MOCKS)
+endif()
 
 # fix LTO add_symbol_to_partition_1 issue
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})

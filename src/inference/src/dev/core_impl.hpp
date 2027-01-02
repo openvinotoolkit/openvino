@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -200,7 +200,7 @@ private:
             CreatePluginEngineFunc* m_plugin_create_func = nullptr;
         };
         std::vector<Candidate> m_candidates{Candidate{}};  // always non-empty
-        bool m_is_bundled_gpu_group = false;
+        bool m_is_bundled_group = false;                   // only such a group may skip probing candidates
 
         // Per-descriptor (per device name), shared across candidates.
         std::vector<std::filesystem::path> m_list_of_extensions{};
@@ -249,7 +249,8 @@ private:
     // Canonical dispatch table per dispatch-group device name, lazily built on first use.
     struct DispatchState {
         std::vector<DispatchEntry> entries;
-        bool complete = false;
+        std::vector<std::shared_ptr<void>> libraries;  // probed handles, until get_plugin takes them
+        size_t probed_count = 0;                       // < candidate count if the first one was definitive
     };
     mutable std::map<std::string, DispatchState> m_dispatch_map;
 
@@ -283,22 +284,20 @@ private:
     bool is_hidden_device(const std::string& device_name) const;
     void register_plugin_in_registry_unsafe(const std::string& device_name, PluginDescriptor& desc);
 
-    // Merged device list of a dispatch group, probing the candidates on first use and caching it
-    // in m_dispatch_map. The optional output retains freshly probed libraries for immediate
-    // plugin construction, without caching their handles. Caller holds the mutex.
-    std::vector<DispatchEntry>& get_or_build_dispatch_entries_unsafe(
-        const std::string& device_name,
-        const PluginDescriptor& desc,
-        std::vector<std::shared_ptr<void>>* probe_libraries = nullptr,
-        bool allow_early_exit = false) const;
+    // Merged device list of all candidates of a dispatch group, cached in m_dispatch_map.
+    // Caller holds the mutex.
+    std::vector<DispatchEntry>& get_or_build_dispatch_entries_unsafe(const std::string& device_name,
+                                                                     const PluginDescriptor& desc) const;
+
+    // As above for the default device of a bundled group: a definitive first candidate ends probing.
+    std::vector<DispatchEntry>& get_or_build_default_dispatch_entries_unsafe(const std::string& device_name,
+                                                                             const PluginDescriptor& desc) const;
 
     // Candidate index serving device_id (empty = default): argmax(score), ties -> registry order.
     // Builds m_dispatch_map[device_name] on first use. nullopt if none serves it; caller holds mutex.
     std::optional<size_t> resolve_dispatch_winner_unsafe(const std::string& device_name,
                                                          const PluginDescriptor& desc,
-                                                         const std::string& device_id,
-                                                         std::vector<std::shared_ptr<void>>* probe_libraries = nullptr,
-                                                         bool allow_early_exit = false) const;
+                                                         const std::string& device_id) const;
 
     // Dispatch-aware get_plugin: resolves the winner for config's device id, or behaves like
     // get_plugin(plugin_name) for a single-candidate name.
