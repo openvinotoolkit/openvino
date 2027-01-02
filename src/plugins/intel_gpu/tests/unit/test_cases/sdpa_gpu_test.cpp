@@ -3824,7 +3824,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_bf16_per_token,
 
 // f16 queries on a per-token int4 cache, static and dynamic shapes. sdpa_ocl never runs a per-token int4 cache
 // (SDPAOptImpl::execute()), so the ctor must stage the opt stages for it, not the sdpa_ocl ones: a static prefill with only
-// the sdpa_ocl multi-token stage staged crashed. A one-query step is lower-right causal, so it sees every key.
+// the sdpa_ocl multi-token stage staged crashed. The cache is asymmetric, as KVCacheCompression makes it: sdpa_ocl refuses a
+// symmetric one anyway (SDPAOclGenerator::supported()). A one-query step is lower-right causal, so it sees every key.
 struct sdpa_gpu_compressed_kv_int4_per_token_test : public sdpa_gpu_compressed_kv_test_base {};
 
 TEST_P(sdpa_gpu_compressed_kv_int4_per_token_test, compare_with_gpu_dequantized_reference) {
@@ -3837,7 +3838,7 @@ TEST_P(sdpa_gpu_compressed_kv_int4_per_token_test, compare_with_gpu_dequantized_
 
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_per_token,
                          sdpa_gpu_compressed_kv_int4_per_token_test,
-                         ::testing::Values(sdpa_test_params{128, 8, 2, 128, 128, 1, 4, false}, sdpa_test_params{128, 8, 2, 1, 300, 1, 4, false}),
+                         ::testing::Values(sdpa_test_params{128, 8, 2, 128, 128, 1, 4, true}, sdpa_test_params{128, 8, 2, 1, 300, 1, 4, true}),
                          sdpa_gpu_compressed_kv_int4_per_token_test::PrintToStringParamName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_bf16_int8_zp,
