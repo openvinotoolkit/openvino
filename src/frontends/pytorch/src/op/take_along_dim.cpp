@@ -31,10 +31,15 @@ OutputVector translate_take_along_dim(const NodeContext& context) {
         axis = context.const_input<int64_t>(2);
         // OpenVINO GatherElements requires to have equal dims between index and input except specified axis
         // while PyTorch requires to have them broadcastable
-        auto axis_node = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {axis}));
+        Output<Node> axis_node = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {axis}));
         auto const_1 = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {1}));
         auto const_0 = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {0}));
         auto x_shape = context.mark_node(std::make_shared<ov::op::v3::ShapeOf>(x, element::i32));
+        if (axis < 0) {
+            // ScatterUpdate does not support negative indices, so normalize a negative axis.
+            auto x_rank = context.mark_node(std::make_shared<ov::op::v3::ShapeOf>(x_shape, element::i32));
+            axis_node = normalize_axis(context, axis_node, x_rank);
+        }
         auto broadcast_shape =
             context.mark_node(std::make_shared<ov::op::v3::ScatterUpdate>(x_shape, axis_node, const_1, const_0));
         index = context.mark_node(

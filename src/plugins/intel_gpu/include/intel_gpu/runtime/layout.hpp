@@ -380,7 +380,7 @@ struct layout {
 
     std::vector<ov::Dimension::value_type> get_ordered_dims() const;
 
-    std::vector<size_t> get_dims_order() const;
+    const std::vector<size_t>& get_dims_order() const;
 
     layout convert_to_weights_layout(bool is_grouped) const;
 

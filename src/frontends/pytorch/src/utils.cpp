@@ -759,6 +759,11 @@ Output<Node> get_input_with_floating_type(const NodeContext& context, size_t idx
     return x;
 }
 
+Output<Node> scalar_of_same_type(const NodeContext& context, const Output<Node>& like, double value) {
+    auto constant = context.mark_node(v0::Constant::create(element::f64, Shape{}, {value}));
+    return context.mark_node(std::make_shared<v1::ConvertLike>(constant, like));
+}
+
 element::Type get_input_element_type(const NodeContext& context, size_t idx) {
     auto type = context.get_input(static_cast<int>(idx)).get_element_type();
     if (type.is_dynamic()) {
@@ -947,9 +952,27 @@ Output<Node> masked_fill(ov::pass::NodeRegistry& rg,
 
 Output<Node> masked_select(const NodeContext& context, const Output<Node>& data, const Output<Node>& mask) {
     auto input_order = context.mark_node(v0::Constant::create(element::i32, Shape{2}, {1, 0}));
-    auto nonzero = context.mark_node(std::make_shared<v3::NonZero>(mask));
+    const auto& data_pshape = data.get_partial_shape();
+    if (data_pshape.is_static() && data_pshape.rank().get_length() > 0 && data_pshape == mask.get_partial_shape()) {
+        // shapes are known to be equal, no broadcasting needed
+        auto nonzero = context.mark_node(std::make_shared<v3::NonZero>(mask));
+        auto masked_id = context.mark_node(std::make_shared<v1::Transpose>(nonzero, input_order));
+        return context.mark_node(std::make_shared<v8::GatherND>(data, masked_id));
+    }
+    // data and mask only need to be broadcastable, so expand both to their common shape
+    auto mask_shape = context.mark_node(std::make_shared<v3::ShapeOf>(mask, element::i32));
+    auto expanded_data =
+        context.mark_node(std::make_shared<v3::Broadcast>(data, mask_shape, BroadcastType::BIDIRECTIONAL));
+    auto data_shape = context.mark_node(std::make_shared<v3::ShapeOf>(expanded_data, element::i32));
+    auto expanded_mask =
+        context.mark_node(std::make_shared<v3::Broadcast>(mask, data_shape, BroadcastType::BIDIRECTIONAL));
+    // flatten to 1D: keeps row-major order and supports 0-d inputs, GatherND needs data of rank >= 1
+    auto minus_one = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {-1}));
+    auto flat_data = context.mark_node(std::make_shared<v1::Reshape>(expanded_data, minus_one, false));
+    auto flat_mask = context.mark_node(std::make_shared<v1::Reshape>(expanded_mask, minus_one, false));
+    auto nonzero = context.mark_node(std::make_shared<v3::NonZero>(flat_mask));
     auto masked_id = context.mark_node(std::make_shared<v1::Transpose>(nonzero, input_order));
-    return context.mark_node(std::make_shared<v8::GatherND>(data, masked_id));
+    return context.mark_node(std::make_shared<v8::GatherND>(flat_data, masked_id));
 }
 
 std::pair<Output<Node>, Output<Node>> build_multi_head_attention(const NodeContext& context,
