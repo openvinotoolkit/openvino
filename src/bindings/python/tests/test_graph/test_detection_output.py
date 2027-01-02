@@ -54,6 +54,8 @@ def test_detection_output(int_dtype, fp_dtype, op_name):
     assert node.get_friendly_name() == op_name
     assert node.get_output_size() == 1
     assert list(node.get_output_shape(0)) == [1, 1, 256, 7]
+    assert node.get_input_height() == 32
+    assert node.get_input_width() == 32
 
 
 @pytest.mark.parametrize(
