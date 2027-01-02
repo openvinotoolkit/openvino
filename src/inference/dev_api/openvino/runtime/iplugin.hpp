@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -309,7 +309,7 @@ inline constexpr DeviceCompatibilityScore PROBE_SCORE_SERVABLE = 1;
 inline constexpr DeviceCompatibilityScore PROBE_SCORE_CAPABLE = 50;
 /// Ideal runtime for this device.
 inline constexpr DeviceCompatibilityScore PROBE_SCORE_PREFERRED = 100;
-/// Definitive winner for this device in the bundled GPU group; does not certify group inventory.
+/// Definitive winner for this device in a bundled group; does not certify group inventory.
 inline constexpr DeviceCompatibilityScore PROBE_SCORE_ULTIMATE = 255;
 
 /**

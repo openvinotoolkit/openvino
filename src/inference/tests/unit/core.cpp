@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -9,6 +9,7 @@
 #include <fstream>
 #include <thread>
 
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "dev/core_impl.hpp"
@@ -138,6 +139,34 @@ TEST(CoreTests_dispatch_group, Unregistered_device_has_zero_candidates) {
     ov::CoreImpl core;
     EXPECT_EQ(core.get_registered_candidate_count("NOT_REGISTERED"), 0u);
 }
+
+#ifdef OV_TEST_DISPATCH_MOCKS
+// A registry next to its libraries, loaded by absolute path, is bundled. Probing mock_engine throws, it has no probe.
+TEST(CoreTests_dispatch_group, Bundled_group_skips_probing_only_after_definitive_candidate) {
+    const auto dir = ov::util::make_path(ov::test::utils::getExecutableDirectory());
+    const auto lib = [&](const std::string& name) {
+        return ov::util::make_plugin_library_name(dir, name + OV_BUILD_POSTFIX).string();
+    };
+    const auto xml = dir / (ov::test::utils::generateTestFilePrefix() + "_bundled_plugins.xml");
+    std::ofstream(xml) << "<ie><plugins><plugin name=\"FAKE\"><location>" << lib("mock_dispatch_candidate_a")
+                       << "</location><location>" << lib("mock_engine") << "</location></plugin></plugins></ie>";
+    const auto core = std::make_shared<ov::CoreImpl>();
+    core->register_plugins_in_registry(xml, true);
+    const auto tag = [&] {
+        return core->get_property("FAKE", "MOCK_CANDIDATE_TAG", {}).as<std::string>();
+    };
+
+    {
+        const ov::test::utils::ScopedEnvVar enumeration("MOCK_DISPATCH_A_ENUM", "0,aa,100");
+        OV_EXPECT_THROW(std::ignore = tag(), ov::Exception, ::testing::HasSubstr("enumeration probe"));
+    }
+    // The failed resolution cached nothing, so the first candidate is probed again.
+    const ov::test::utils::ScopedEnvVar enumeration("MOCK_DISPATCH_A_ENUM", "0,aa,255");
+    EXPECT_EQ(tag(), "A");
+
+    std::ignore = std::filesystem::remove(xml);
+}
+#endif
 
 TEST(CoreTests_get_plugin_path_from_xml, Use_abs_path_as_is) {
     auto xml_path = std::filesystem::path("path_to_plugins.xml");

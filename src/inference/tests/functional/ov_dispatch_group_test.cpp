@@ -1,4 +1,4 @@
-// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2027 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 // Functional tests for ov::Core's device-name dispatch: two candidate libraries registered
@@ -31,6 +31,7 @@ constexpr int INCOMPATIBLE = 0;
 constexpr int SERVABLE = 1;
 constexpr int CAPABLE = 50;
 constexpr int PREFERRED = 100;
+constexpr int ULTIMATE = 255;
 
 void set_env(const std::string& name, const std::string& value) {
 #    ifdef _WIN32
@@ -158,6 +159,18 @@ TEST_F(DispatchGroupTest, tie_resolves_to_registry_order) {
     ov::Core core;
     core.register_plugins(xml_path.string());
     EXPECT_EQ(resolved_tag(core), "A");
+}
+
+// Only a bundled group may skip probing, a user-registered one probes every candidate.
+TEST_F(DispatchGroupTest, custom_group_probes_every_candidate) {
+    const auto no_probe_lib =
+        ov::util::make_plugin_library_name(ov::util::make_path(ov::test::utils::getExecutableDirectory()),
+                                           std::string("mock_engine") + OV_BUILD_POSTFIX);
+    write_registry({candidate_lib("a"), no_probe_lib});
+    script("0,aa," + std::to_string(ULTIMATE), "");
+    ov::Core core;
+    core.register_plugins(xml_path.string());
+    OV_EXPECT_THROW(std::ignore = resolved_tag(core), ov::Exception, ::testing::HasSubstr("enumeration probe"));
 }
 
 // INCOMPATIBLE(0) is excluded even if listed first; the other candidate serves the device.
