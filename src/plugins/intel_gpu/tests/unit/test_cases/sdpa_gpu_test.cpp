@@ -3829,6 +3829,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_int4_bf16_per_token,
 struct sdpa_gpu_compressed_kv_int4_per_token_test : public sdpa_gpu_compressed_kv_test_base {};
 
 TEST_P(sdpa_gpu_compressed_kv_int4_per_token_test, compare_with_gpu_dequantized_reference) {
+    // Without XMX, KVCacheCompression interleaves the scales and zero points, so no model builds this planar cache there:
+    // SDPAOpt refuses it, and SDPARef reads a 4-bit cache only per channel.
+    if (!get_test_engine().get_device_info().supports_immad) {
+        GTEST_SKIP() << "non-XMX device: a planar asymmetric KV cache is built on XMX devices only";
+    }
     const auto& p = GetParam();
     for (const bool dynamic_shapes : {false, true}) {
         SCOPED_TRACE(dynamic_shapes ? "dynamic shapes" : "static shapes");
