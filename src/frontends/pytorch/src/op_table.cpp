@@ -94,6 +94,7 @@ OP_CONVERTER(translate_empty_fx);
 OP_CONVERTER(translate_empty_like);
 OP_CONVERTER(translate_erf);
 OP_CONVERTER(translate_erfc);
+OP_CONVERTER(translate_erfcx);
 OP_CONVERTER(translate_expand);
 OP_CONVERTER(translate_expand_as);
 OP_CONVERTER(translate_exp);
@@ -787,6 +788,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::softmax", op::translate_softmax},
         {"aten::softplus", op::translate_softplus},
         {"aten::sort", op::translate_sort},
+        {"aten::special_erfcx", op::translate_erfcx},
+        {"aten::special_erfcx.out", op::translate_erfcx},
         {"aten::special_expit",
          op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Sigmoid>, 1>},
         {"aten::special_xlogy", op::translate_xlogy},
