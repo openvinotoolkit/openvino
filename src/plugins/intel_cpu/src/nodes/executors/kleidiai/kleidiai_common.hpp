@@ -639,21 +639,21 @@ public:
         } else {
             const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
             const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
-            const size_t req_lhs_bytes =
-                kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr);
             std::vector<uint8_t> fallback_lhs_buf;
             uint8_t* lhs_packed = nullptr;
-            if (lhsPackedMem && lhsPackedMem->getSize() >= req_lhs_bytes) {
-                lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
-            } else {
-                fallback_lhs_buf.resize(req_lhs_bytes);
-                lhs_packed = fallback_lhs_buf.data();
-            }
             bool layoutValid = false;
             const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
                 layoutValid = hasCompatiblePackedLayout(mopaInterface.get_n_step());
                 if (!layoutValid) {
                     return;
+                }
+                const size_t req_lhs_bytes =
+                    kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr);
+                if (lhsPackedMem && lhsPackedMem->getSize() >= req_lhs_bytes) {
+                    lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
+                } else {
+                    fallback_lhs_buf.resize(req_lhs_bytes);
+                    lhs_packed = fallback_lhs_buf.data();
                 }
                 kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
                                                    K,

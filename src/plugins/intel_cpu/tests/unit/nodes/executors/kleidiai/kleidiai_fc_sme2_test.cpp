@@ -560,15 +560,24 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
                                              (nanSource == KleidiAIFCNanSource::Weights && col == nanWeightN) ||
                                              (nanSource == KleidiAIFCNanSource::Bias && col == nanBiasN);
                     float expected = biasData[col];
+                    float magnitude = std::abs(biasData[col]);
                     for (size_t reduction = 0; reduction < k; ++reduction) {
                         // Keep multiply and add separate so FP_CONTRACT does not fuse overflow terms into FMA.
                         const float product = src[row * k + reduction] * weightData[reduction * n + col];
                         expected += product;
+                        magnitude += std::abs(product);
                     }
+                    const float value = actual[row * n + col];
                     if (shouldBeNan || std::isnan(expected)) {
-                        EXPECT_TRUE(std::isnan(actual[row * n + col]));
+                        EXPECT_TRUE(std::isnan(value));
+                    } else if (!std::isfinite(expected)) {
+                        EXPECT_EQ(value, expected);
                     } else {
-                        EXPECT_EQ(actual[row * n + col], expected);
+                        // The SME2 kernel fuses multiply and add, so finite values can differ by rounding.
+                        EXPECT_TRUE(std::isfinite(value));
+                        const float tolerance =
+                            static_cast<float>(k) * std::numeric_limits<float>::epsilon() * magnitude;
+                        EXPECT_NEAR(value, expected, tolerance);
                     }
                 }
             }
