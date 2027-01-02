@@ -193,7 +193,7 @@ public:
      * @note If the output is connected directly to an input (Parameter -> Result), setting it is not required: by
      * default the output is the input tensor; a different tensor gets a copy of the input data and must not share
      * memory with input tensors. Outputs produced by the
-     * same operation output share one tensor. See
+     * same operation output may share one tensor. See
      * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
      * @param idx Index of the output tensor.
      * @param tensor Reference to the output tensor. The type of the tensor must match the model output element type and
@@ -254,7 +254,7 @@ public:
     /**
      * @brief Gets an output tensor for inference.
      * @note If the output is connected directly to an input (Parameter -> Result) and no output tensor was set,
-     * the input tensor is returned. Outputs produced by the same operation output share one tensor. See
+     * the input tensor is returned. Outputs produced by the same operation output may share one tensor. See
      * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
      *
      * @param idx Index of the tensor to get.

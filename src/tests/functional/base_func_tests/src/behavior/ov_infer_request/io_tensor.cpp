@@ -339,6 +339,25 @@ TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundAfterInput) {
     check_reference(ref, out0, out1);
 }
 
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundByName) {
+    auto model = make_passthrough_model();
+    // the input also gets the output name, as both are one tensor in the model
+    model->get_parameters().front()->output(0).set_names({"pass_through_input"});
+    model->get_results().front()->output(0).set_names({"pass_through_output"});
+    auto request =
+        utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    const auto ref = make_reference(model, 1);
+    auto out0 = make_output_tensor();
+
+    request.set_tensor("pass_through_input", ref.input);
+    request.set_tensor("pass_through_output", out0);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    EXPECT_EQ(request.get_tensor("pass_through_input").data(), ref.input.data());
+    EXPECT_EQ(request.get_tensor("pass_through_output").data(), out0.data());
+    check_reference(ref, out0, request.get_output_tensor(1));
+}
+
 TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundBeforeInput) {
     auto model = make_passthrough_model();
     auto request = utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();

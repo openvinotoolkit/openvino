@@ -310,8 +310,9 @@ and the input tensor is not empty.
 .. note::
 
    Outputs produced by the same operation output (several ``Result`` nodes connected to one port,
-   other than a model input) share one tensor slot. Setting a tensor for one of them also changes
-   the tensor returned for the others. Set the same tensor for all of them or for none of them.
+   other than a model input) may share one tensor, depending on the device. Setting a tensor for one
+   of them can also change the tensor returned for the others. Set the same tensor for all of them or
+   for none of them.
 
 
 Infer Request Use Scenarios
