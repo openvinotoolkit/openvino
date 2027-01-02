@@ -154,7 +154,7 @@ TEST_P(InferRequest_IOTensor_Test, can_infer_after_io_realloc) {
     OV_ASSERT_NO_THROW(req.get_tensor(output));
 }
 
-TEST_P(InferRequest_IOTensor_Test, pass_through_output_not_bound_on_reused_worker) {
+TEST_P(InferRequest_IOTensor_Test, pass_through_output_on_reused_worker) {
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
     auto model = std::make_shared<ov::Model>(ov::OutputVector{param}, ov::ParameterVector{param});
     auto compiled_model = core.compile_model(model, target_device, property);
@@ -174,6 +174,19 @@ TEST_P(InferRequest_IOTensor_Test, pass_through_output_not_bound_on_reused_worke
 
     EXPECT_EQ(input.get_shape(), shape);
     EXPECT_EQ(unbound.get_output_tensor().data(), input.data());
+
+    // a set output is not resized to the output shape which the worker had before, user memory cannot grow
+    for (uint32_t i = 0; i < compiled_model.get_property(ov::optimal_number_of_infer_requests); ++i) {
+        OV_ASSERT_NO_THROW(unbound.infer());
+    }
+    std::vector<float> values{7.0f, 8.0f};
+    std::vector<float> memory(values.size());
+    bound.set_input_tensor(ov::Tensor(ov::element::f32, {2}, values.data()));
+    bound.set_output_tensor(ov::Tensor(ov::element::f32, {2}, memory.data()));
+    OV_ASSERT_NO_THROW(bound.infer());
+
+    EXPECT_EQ(bound.get_output_tensor().data(), memory.data());
+    EXPECT_EQ(memory, values);
 }
 
 namespace {

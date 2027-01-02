@@ -121,9 +121,9 @@ void ov::auto_plugin::InferRequest::set_tensors_to_another_request(const SoAsync
             std::dynamic_pointer_cast<ov::IRemoteTensor>(req->get_tensor(it)._ptr);
         if (is_remote || req->get_tensor(it)->data(type) != tensor->data(type)) {
             // temp workaround for NMS-like operations been converted to static shape with upper bound in gpu plugin
-            // an output which is the input tensor keeps the input shape
+            // an output connected to an input has the input shape
             if (it.get_partial_shape().is_dynamic() && req->get_tensor(it)->get_size() != 0 &&
-                !is_passthrough_shared(i))
+                !get_passthrough_input(i))
                 tensor->set_shape(req->get_tensor(it)->get_shape());
             req->set_tensor(it, tensor);
         }
